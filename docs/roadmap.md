@@ -68,8 +68,8 @@
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
 | PMU / 低功耗管理 | `PMU` | light/deep sleep、HP 电源域、唤醒源 |
-| LP 核（ULP RISC-V） | `LP_SYS` / `LP_PERI` / `LP_INTR` | 固件加载、启动、共享内存 |
-| LP 引脚模型 | `LP_IO_MUX` / `LP_GPIO` | **全部 LP 外设的总前置** |
+| LP 核（ULP RISC-V） | `LP_SYS` / `LP_PERI` / `LP_INTR` | 固件加载、启动、共享内存；方案见 [lp-core.md](lp-core.md) |
+| LP 引脚模型 | `LP_IO_MUX` / `LP_GPIO` | **全部 LP 外设的总前置**；LP 核本身不依赖它 |
 | LP 外设 | `LP_UART` / `LP_I2C0` / `LP_I2S0` / `LP_ADC` / `LP_TIMER` / `LP_WDT` / `LP_TOUCH` | 寄存器布局与 HP 版兼容，补引脚后可复用驱动 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | 睡眠寄存器备份 | `PAU` | — |
@@ -112,7 +112,8 @@
 TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有寄存器块：
 
 - **AXI 性能监测器**（TRM 第 23 章）：9 个监测端口、2 个监测单元。
-- **LP 信箱控制器**（TRM 第 24 章）：16 个 32 位消息寄存器，LP CPU ↔ HP CPU 通信。
+- **LP 信箱控制器**（TRM 第 24 章）：16 个 32 位消息寄存器，LP CPU ↔ HP CPU 通信；
+  手写寄存器块的使用方式见 [lp-core.md §5.2](lp-core.md#52-缺口)。
 - **权限控制 PMS/APM**（TRM 第 21 章）：机器/用户模式访问控制。
 
 补法：等 SVD 补块，或按 `emac.svd` 先例手写寄存器定义合并进 PAC。TRNG 与 VAD 不属于
@@ -120,11 +121,13 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 
 ## 3. 关键依赖
 
+- **LP 核 bring-up** → 可先于 LP 引脚模型独立完成（只用 LP SRAM 与 PMU 唤醒），
+  再向 LP 外设与独立运行扩展；方案见 [lp-core.md](lp-core.md)。
 - **LP 引脚模型** → 所有 LP 外设（LP UART/I2C/I2S/ADC/TIMER/TOUCH）与 VAD。
 - ~~**AXI_DMA** → SPI 的 DMA、PARL_IO、AES/SHA 的 DMA 路径。~~ 已完成（`AxiDma`），
   SPI 的 DMA 已用上，PARL_IO / AES / SHA 需要各自的驱动。
 - **UHCI** → UART0/1 高速收发。
-- **PMU + PAU** → 低功耗与 LP 核唤醒。
+- **PMU + PAU** → 低功耗与 LP 核的独立运行模式；协处理器模式只需 PMU 唤醒路径。
 - **加密套件 + TRNG** → TLS 与安全启动。
 
 ## 4. 推荐节奏
@@ -138,14 +141,15 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 | 4 | ~~GDMA-AHB~~ | 已完成：mem2mem 逐字节校验通过 |
 | 5 | ~~SPI/SD、ADC/TSENS、PWM 家族~~ | 已完成：各自示例通过 |
 | 6 | ~~双 HP 核~~ | 已完成：`multicore` 示例跨核互踢与加锁计数通过 |
-| 7 | LP 引脚模型 | LP 外设可复用现有驱动 |
-| 8 | 低功耗（PMU / LP 核 / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |
-| 9 | 加密套件 + TRNG | TLS / 安全启动前提 |
-| 10 | ~~AXI_DMA~~ → ~~SPI DMA~~ / PARL_IO / AES / SHA | SPI DMA 已完成；其余各自示例 |
-| 11 | 调试与监测（TRACE / PVT / ASSIST_DEBUG / AXI_ICM / BITSCRAMBLER） | 按需补齐 |
+| 7 | LP 核 bring-up（[lp-core.md](lp-core.md)） | `lp_hello` 心跳示例 |
+| 8 | LP 引脚模型 | LP 外设可复用现有驱动 |
+| 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |
+| 10 | 加密套件 + TRNG | TLS / 安全启动前提 |
+| 11 | ~~AXI_DMA~~ → ~~SPI DMA~~ / PARL_IO / AES / SHA | SPI DMA 已完成；其余各自示例 |
+| 12 | 调试与监测（TRACE / PVT / ASSIST_DEBUG / AXI_ICM / BITSCRAMBLER） | 按需补齐 |
 
-阶段 0–6 完成后，HAL 具备「接串口就能调试、接按键就能交互」的最小闭环；7–8 补齐低功耗
-路径；9 起是安全与高速外设；10–11 按需求推进。
+阶段 0–6 完成后，HAL 具备「接串口就能调试、接按键就能交互」的最小闭环；7 先补 LP 核
+bring-up，8–9 补齐 LP 外设与低功耗路径；10 起是安全与高速外设；11–12 按需求推进。
 
 ## 5. 完成标准
 
