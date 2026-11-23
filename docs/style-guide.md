@@ -17,7 +17,7 @@ esp32p4/                 # 工作区根
 ├── esp32p4-rt/          # 运行时：_start、trap、link.x、CSR/asm
 ├── esp32p4-macro/       # 过程宏：#[main]
 ├── esp32p4-examples/    # 独立二进制示例（blink）
-├── docs/                # 设计/启动说明（本文件、boot.md）
+├── docs/                # 设计/启动说明（本文件、boot.md、lp-core.md、usage.md、system.md）
 └── xtask/               # 构建辅助（cargo xtask gen-pac）
 ```
 
