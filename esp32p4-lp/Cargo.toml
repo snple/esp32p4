@@ -1,0 +1,29 @@
+[package]
+name = "esp32p4-lp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ESP32-P4 LP core: runtime, LP-side HAL and the HP-side controller"
+keywords = ["esp32p4", "riscv", "lp-core", "ulp", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
+publish = false
+
+[package.metadata.docs.rs]
+targets = ["riscv32imafc-unknown-none-elf"]
+
+[features]
+## Implement `defmt::Format` for the public types.
+defmt = ["dep:defmt"]
+
+[dependencies]
+esp32p4-pac.workspace = true
+defmt = { workspace = true, optional = true }
+
+[lints.cargo]
+# The PAC is only used by the HP-side half of the crate.
+unused_dependencies = "allow"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(lp_target)'] }

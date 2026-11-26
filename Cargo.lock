@@ -196,6 +196,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32p4-lp"
+version = "0.1.0"
+dependencies = [
+ "defmt",
+ "esp32p4-pac",
+]
+
+[[package]]
 name = "esp32p4-macro"
 version = "0.1.0"
 dependencies = [
