@@ -289,11 +289,12 @@ espflash save-image --chip esp32p4 \
 
 尚未实现：
 
+- LP 引脚模型与 LP 外设驱动（LP 核本身已完成，见 [`esp32p4-lp`](../esp32p4-lp/)）
 - 中断嵌套与优先级分级、其它外设中断
-- LP UART / LP I2C / LP SPI / LP RMT（需先补 LP GPIO 矩阵/焊盘模型；LP DMA 也在这条线上）
+- LP UART / LP I2C / LP SPI / LP RMT（需先补 LP 引脚模型；LP DMA 也在这条线上）
 - EMAC 中断驱动、TX/RX 校验和卸载、PTP 时间戳、MII/RGMII 接口
 - 阻塞式 socket API（当前是 smoltcp 的事件/轮询风格）、DHCP 服务端
 - USB OTG FS/HS 主机与设备栈
-- LP 核与低功耗（方案见 [`lp-core.md`](lp-core.md)）
+- 低功耗睡眠与 LP 核的独立运行模式（协处理器模式已完成，方案见 [`lp-core.md`](lp-core.md)）
 - trap 入口尚未保存 FPU 寄存器上下文（当前不使能可恢复中断）
 

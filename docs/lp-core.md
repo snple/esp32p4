@@ -3,7 +3,8 @@
 本文是 ESP32-P4 低功耗处理器（TRM 称 **LP CPU**，部分文档称 ULP RISC-V）的落地
 方案：已经确认了哪些硬件事实、当前仓库缺什么、按什么顺序补、每步怎么验收。
 
-> **状态**：方案，尚未实现。代码落地后本文随实现更新。
+> **状态**：P1/P2 已在 ESP32-P4 v3.2 上验证通过（启动、心跳、信箱 ping-pong、
+> LP GPIO 闪灯、停核），代码在 [`esp32p4-lp`](../esp32p4-lp/)。
 >
 > **证据标记**：引用「TRM」「IDF」「PAC」的条目是已核对的事实；标注「必须在 P0
 > 上板确认」的条目是由现有代码或手册推导出的结论，尚需硬件验证。
@@ -64,17 +65,17 @@ LP 镜像的约定：
 - 支持的异常：指令访问错误、非法指令、断点、加载访问错误、原子非对齐、存储访问
   错误（TRM 表 5.4-2）。
 
-**启动地址有两个候选，必须在 P0 上板确认：**
+**启动地址（已上板确认，ESP32-P4 v3.2）：**
 
-| 路径 | 写入 | 说明 |
+| 路径 | 写入 | 结果 |
 |------|------|------|
-| 直接启动（推荐默认） | `LP_SYS.lp_core_boot_addr = 0x5010_8080` | IDF 的 `skip_lp_rom_boot` 路径写的就是复位向量地址；向量表由复位代码写入 `mtvec` |
-| 直接启动（对照） | `LP_SYS.lp_core_boot_addr = 0x5010_8000` | 若硬件按「寄存器值 + 0x80」取指，则用这个值 |
-| 经 LP ROM | `lp_core_boot_addr = 0x5010_0000`，`boot_addr_hp_lp = 0x5010_8080` | ROM 完成初始化后跳到应用复位向量 |
+| 直接启动（默认） | `lp_core_boot_addr = 0x5010_8080` | 通过 |
+| 直接启动（对照） | `lp_core_boot_addr = 0x5010_8000` | 也通过 |
+| 经 LP ROM | `lp_core_boot_addr = 0x5010_0000`，`boot_addr_hp_lp = 0x5010_8080` | 也通过 |
 
-TRM 的表述是「从 `LP_CORE_BOOT_ADDR` 指定的地址偏移 0x80 开始取指」，字面上有歧义。
-IDF 的 `skip_lp_rom_boot` 实测路径写 `0x5010_8080`，因此把它作为首选；P0 同时验证
-`0x5010_8000`，以上板结果为准。
+三种写法都进入了同一段复位向量，说明这颗 die 在取指前会把地址落到镜像基址的
+`+0x80`（低 7 位不参与）。默认仍用 `Direct`（写复位向量地址），与 IDF 的
+`skip_lp_rom_boot` 一致；`Config::boot` 保留另外两种作为对照。
 
 走 LP ROM 时还有一个已知坑：ROM 会初始化 LP UART，如果 LP UART 时钟未上电可能卡住。
 IDF 通过 `LP_SYS.LP_STORE9` bit0 关闭该初始化。直接启动没有这个问题。
@@ -248,16 +249,28 @@ LP SRAM 0x5010_8000
              │ 独立 crate，目标 riscv32imac-unknown-none-elf
 ```
 
-### 6.1 crate 划分
+### 6.1 实现形态（已落地）
 
-| crate | 作用 | 目标 |
-|-------|------|------|
-| `esp32p4-lp-rt` | LP 启动、向量表、trap、`lp-link.x`、`memory.x` | `riscv32imac-unknown-none-elf` |
-| `esp32p4-lp-hal` | LP 侧外设封装：GPIO/UART/I2C/TIMER/WDT/ADC/TSENS/信箱/PMU | 同上 |
-| `esp32p4-lp-abi` | HP/LP 共用的 `repr(C)` 共享结构、命令码、内存常量 | 双目标 |
-| `esp32p4-lp-examples` | LP 固件 bin：`lp_hello`、`lp_pingpong`、`lp_blink` | 同上 |
-| `esp32p4-hal` 新增 | `lp_core.rs`、`lp_mailbox.rs` | `riscv32imafc` |
-| `xtask` 新增 | `lp-build`：编译 LP bin + ELF 拍平 | host |
+刻意只加了一个 crate：`esp32p4-lp` 按目标拆模块，而不是拆 crate。
+
+| 模块 | 作用 | 目标 |
+|------|------|------|
+| `abi` / `regs` | 共享窗口 ABI、LP 寄存器视图（两边共用） | 双目标 |
+| `lp` | `start`（向量表、`_start`、trap）、`mailbox`、`gpio`、`delay`、默认 panic | `riscv32imac-unknown-none-elf` |
+| `hp` | `LpCore`（加载/启动/停止/异常/复位原因）与 `LpMailbox` | `riscv32imafc` |
+| — | 演示固件不在这里，见下一行的独立 crate | — |
+| `esp32p4-lp-examples` | 三份演示固件（`src/*.rs`，在 `Cargo.toml` 里逐个声明为 `[[bin]]`），独立 workspace，只依赖 `esp32p4-lp`，编 HP 示例时自动构建 | `riscv32imac` |
+| `lp-link.x` | LP 镜像布局（向量表 0x80 + 栈 + 共享窗口） | — |
+
+库本身不编译、不内嵌任何固件：`LpCore` 只接受调用方给的 ELF 或扁平镜像。固件是普通的
+Cargo 目标——`esp32p4-lp` 的 build script 在 `riscv32imac` 下把 `lp-link.x` 挂给本包的
+二进制和示例，所以 `cargo build -p esp32p4-lp --target riscv32imac-unknown-none-elf
+直接产出可加载的 ELF。`esp32p4-examples` 的 build script 在编 HP 代码时用嵌套 `cargo`
+（独立 target 目录 `target/lp-build`，避免抢锁）编 `esp32p4-lp-examples`，拷到
+`OUT_DIR/lp-images` 并通过 `ESP32P4_LP_IMAGES` 交给示例。
+
+固件 crate 必须是独立 workspace：同一个 workspace 里，IDE 分析和 `--workspace` 构建都会用
+HP 目标，`cfg(lp_target)` 不成立，`esp32p4_lp::lp` 直接看不见。
 
 LP 侧先直接用 `esp32p4-pac` 写 MVP；`esp32p4-lp-hal` 从第一个 LP 外设
 （LP GPIO）开始补。
@@ -320,22 +333,27 @@ impl LpCore {
 
 ### 6.4 LP 侧入口
 
+一个 LP 镜像就是一个普通 Cargo 目标，不定义 `_start`，也不装 panic handler：它们由
+`esp32p4-lp` 的 `lp` 模块在 LP 目标下提供。
+
 ```rust
-// esp32p4-lp-examples/src/bin/lp_hello.rs
-#[lp_main]
-fn main() -> ! {
+// esp32p4-lp-examples/src/lp_hello.rs
+#![no_std]
+#![no_main]
+
+use esp32p4_lp::abi::{LP_SHARED_ADDR, LpShared};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
-    shared.magic = LP_MAGIC;
-    shared.state = LpState::Running as u32;
+    shared.publish_running();
+    let mut beat = 0u32;
     loop {
-        shared.heartbeat = shared.heartbeat.wrapping_add(1);
-        // 可选：WFI 等中断
+        beat = beat.wrapping_add(1);
+        shared.set_heartbeat(beat);
     }
 }
 ```
-
-`#[lp_main]` 可以放在 `esp32p4-macro` 里；P1 也可以先用
-`#[unsafe(no_mangle)] pub extern "C" fn main() -> !`，避免过程宏依赖。
 
 ## 7. 跨核通信
 
@@ -442,7 +460,7 @@ P3 之后。
 | 阶段 | 内容 | 依赖 | 验收 |
 |------|------|------|------|
 | **P0** | 硬件探针：直接启动 vs ROM、`CK_EN_LP_RAM`/`CK_EN_LP_CORE`、启动/停止、魔术字 | 板子 | HP 读到 LP 写的魔术字 |
-| **P1** | `esp32p4-lp-rt` + `lp-link.x` + `xtask lp-build` + HP `LpCore` + `lp_hello` | P0 | HP 打印 LP 心跳计数 |
+| **P1** | `esp32p4-lp` 的 LP 运行时 + `lp-link.x` + `lp-build` + HP `LpCore` + `lp_hello` | P0 | HP 打印 LP 心跳计数 |
 | **P2** | `LP_MAILBOX` PAC 块 + 共享 ABI + 双向中断 + `lp_pingpong` | P1 | 1000 次 ping-pong 无丢包 |
 | **P3** | LP 睡眠请求、HP 唤醒、唤醒源、异常上报、`lp_sleep_wake` | P1/P2、PMU | 睡眠-唤醒计数正确 |
 | **P4** | LP 引脚模型 + LP GPIO + `lp_blink` | P1 | LP 独立闪灯，HP 不参与 |
@@ -456,37 +474,36 @@ P0 结论出来后并行推进。
 
 ## 11. 构建与验证
 
-1. `rust-toolchain.toml` 增加 `riscv32imac-unknown-none-elf` 目标。
-2. `xtask` 增加 `lp-build`：
+`rust-toolchain.toml` 已包含 `riscv32imac-unknown-none-elf`。
+
+单个固件（普通 Cargo 构建）：
 
 ```bash
-cargo xtask lp-build --bin lp_hello --release
+cd esp32p4-lp-examples && cargo build
+# -> ../target/lp-build/riscv32imac-unknown-none-elf/debug/lp_hello (ELF)
 ```
 
-它完成：
+编 HP 示例时固件自动构建（嵌套 cargo，独立 target 目录）：
 
-- 编译 `esp32p4-lp-examples` 到
-  `target/riscv32imac-unknown-none-elf/release/lp_hello`；
-- 解析 ELF 的 `SHF_ALLOC` 段，按地址拍平并从 `0x5010_8000` 填充空洞；
-- 输出 `esp32p4-examples/lp-images/lp_hello.bin`（加入 `.gitignore`）。
+```bash
+cargo run --bin lp_core
+```
 
-3. HP 示例：
+HP 侧只需要把 ELF 交给加载器：
 
 ```rust
-static LP_IMAGE: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/lp-images/lp_hello.bin"));
+static LP_IMAGE: &[u8] = include_bytes!(concat!(env!("ESP32P4_LP_IMAGES"), "/lp_hello.elf"));
+lp.load_elf(LP_IMAGE)?;
 ```
 
-4. 验证命令：
+验证命令：
 
 ```bash
-cargo check -p esp32p4-lp-rt -p esp32p4-lp-hal -p esp32p4-lp-examples \
-  --target riscv32imac-unknown-none-elf
-cargo xtask lp-build --bin lp_hello --release
-cargo run --bin lp_hello
-cargo clippy --workspace
+cargo check -p esp32p4-lp --target riscv32imafc-unknown-none-elf
+cargo clippy -p esp32p4-lp --target riscv32imafc-unknown-none-elf -- -D warnings
+(cd esp32p4-lp-examples && cargo clippy -- -D warnings)
+(cd esp32p4-lp-examples && cargo fmt -- --check)
 cargo fmt --all -- --check
-cargo xtask gen-pac --check   # 改了 SVD/PAC 时
 ```
 
 ## 12. 风险与未决问题

@@ -16,10 +16,12 @@
 | [`esp32p4-macro`](esp32p4-macro/) | **过程宏**：`#[main]` |
 | [`esp32p4-hal`](esp32p4-hal/) | **HAL**：时钟树、GPIO / IO MUX、UART（含 UHCI DMA）、I2C 主机/从机、SPI 主机/从机（GPSPI2/3，含 GDMA-AXI 收发）、SD 卡主机（SDHOST）、ADC、温度传感器、GDMA（GDMA-AHB 与 GDMA-AXI）与描述符链、SYSTIMER 延时/单调时钟/闹钟、定时器组与看门狗、复位、封装内 PSRAM、USB Serial/JTAG、以太网 MAC、同步 TCP/IP |
 | [`esp32p4-usb`](esp32p4-usb/) | **USB 栈**：DWC OTG 全速/高速控制器的设备模式与主机模式驱动（slave 模式、轮询）；协议层全部在跨仓库共享的 [`usb-stack`](../../rp2350/usb-stack)（设备状态机、标准请求、class、主机枚举与控制/bulk/interrupt 传输、HID 键盘） |
+| [`esp32p4-lp`](esp32p4-lp/) | **LP 核**：LP 启动代码/向量表/trap、LP GPIO 与信箱、共享内存 ABI，以及 HP 侧 `LpCore`/`LpMailbox`；LP 固件放在 [`esp32p4-lp-examples`](esp32p4-lp-examples/)（独立 workspace，目标 riscv32imac），编 HP 代码时自动构建 |
 | [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、USB HID 主机 |
 | [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac` |
 
-依赖方向是单向的：`macro` / `rt` → `pac` → `esp32p4` / `esp32p4-usb` → `examples`。
+依赖方向是单向的：`macro` / `rt` → `pac` → `esp32p4` / `esp32p4-usb` → `examples`；
+`esp32p4-lp` 只依赖 `pac`。
 
 ## 快速开始
 
@@ -47,6 +49,7 @@ cargo run --bin blink
 - `usb_cdc` / `usb_host_hid` — USB 设备与主机
 - `emac` / `net_tcp_echo` — 以太网与 TCP/IP
 - `multicore` — 双 HP 核
+- `lp_core` — LP 核启动、心跳与信箱 ping-pong
 
 完整列表和逐项说明见 [`docs/usage.md`](docs/usage.md#示例)。
 
@@ -63,9 +66,9 @@ cargo run --bin blink
 
 已实现 PAC、启动/trap、双 HP 核、GPIO/中断、UART/I2C/SPI/SD、ADC/TSENS、
 GDMA-AHB/AXI 与 DW_GDMA、LEDC/RMT/PCNT/MCPWM、CAN、I2S、USB、EMAC/smoltcp、
-PSRAM/MMU/cache、eFuse、时钟/定时器/看门狗。
+PSRAM/MMU/cache、eFuse、时钟/定时器/看门狗、LP 核（启动 + 信箱，LP 外设待补）。
 
-尚未实现 LP 核与低功耗、LP 外设、中断嵌套、完整的 USB OTG 主机/设备栈、EMAC 的
+尚未实现 LP 引脚模型与 LP 外设、低功耗睡眠、中断嵌套、完整的 USB OTG 主机/设备栈、EMAC 的
 MII/校验和/PTP、运行时 Flash 读写、eFuse 编程等。完整列表见
 [`docs/system.md`](docs/system.md#当前范围) 与 [`docs/roadmap.md`](docs/roadmap.md)。
 

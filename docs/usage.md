@@ -15,6 +15,7 @@ USB、网络、DMA、PWM 和定时器。
 | `clock` | 打印时钟树与 CPLL/SPLL 状态，并对照 `SYSTIMER`（晶振）和 APB 实测 CPU 频率与 `PLL_F80M` |
 | `tcm` | 用 `#[tcmfunc]`/`#[ramfunc]` 把代码放进 8 KB scratchpad / SRAM，并打印落点 |
 | `multicore` | 启动第二个 HP 核：两核各 10 万次加锁计数、双向互踢中断、各自读到自己的 core id、每核独立的 machine timer |
+| `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、单向传输、双向拷贝的已知限制 |
@@ -2145,3 +2146,136 @@ one_shot.set_target(Instant::now() + Duration::from_secs(5));
 `cargo xtask gen-pac` 再用它**替换**厂商的 TIMG0/TIMG1。于是 `T1CONFIG`…`T1LOAD`
 和 `WDTx` 一样都是 PAC 的寄存器类型与访问器，HAL 里没有裸指针读写。
 
+## LP 核（LP CPU）
+
+[`esp32p4-lp`](../esp32p4-lp/) 同时包含 LP 侧运行时和 HP 侧控制器，只有一个 crate：
+
+| 目标 | 模块 | 内容 |
+|------|------|------|
+| `riscv32imafc-unknown-none-elf` | `LpCore` / `LpMailbox` | 加载镜像、启动/停止、异常与复位原因、信箱 |
+| `riscv32imac-unknown-none-elf` | `lp` | `_start`、向量表、trap、LP GPIO、信箱、粗延时 |
+
+LP 示例单独成 crate：[`esp32p4-lp-examples`](../esp32p4-lp-examples/)，只有 `src/*.rs`，
+每个镜像在 `Cargo.toml` 里声明成一个 `[[bin]]`，只依赖 `esp32p4-lp`。它是**独立的 workspace**，`.cargo/config.toml` 把 target 钉成
+`riscv32imac-unknown-none-elf`——否则主 workspace 的分析/构建会用 HP 目标，看不到 LP 侧代码。
+
+LP 镜像固定在 LP SRAM：`0x5010_8000` 起是 32 项向量表，`0x5010_8080` 是复位向量，
+栈顶 `0x5010_FC00`，最后 1 KB 是共享窗口。布局由
+[`lp-link.x`](../esp32p4-lp/lp-link.x) 定义，加载器会清零整块 32 KB 再拷贝。
+
+```rust
+let mut lp = LpCore::init(dp.LP_PERI, dp.LP_SYS, dp.PMU, &dp.LP_AON_CLKRST, Config::default());
+lp.load_elf(include_bytes!("../lp_hello.elf"))?;  // 直接给链接好的 ELF
+lp.start()?;                                     // 写入启动地址、PMU 唤醒、等待握手
+
+let shared = lp.shared();
+defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
+```
+
+共享窗口是一组单写者字段（`abi::LpShared`）：LP 写 `magic`/`state`/`heartbeat`/
+`fault_*`，HP 写 `cmd`/`arg0`/`arg1`。LP SRAM 不保证跨核原子访问，控制面因此不用锁，
+需要队列时把数据放 L2 SRAM 并做 cache 维护。
+
+信箱有 16 个 32 位消息寄存器：写任何一个都会同时置位两边 raw 位，所以每边只使能、
+只清除自己消费的消息。约定消息 0 是 HP→LP 命令、消息 1 是 LP→HP 应答。
+
+启动地址有两种解释（TRM 说"寄存器值 + 0x80"，IDF 直接写复位向量），
+`Config::boot` 提供 `Direct` / `BasePlusOffset` / `LpRom` 三种，默认 `Direct`
+（写 `0x5010_8080`）。在 ESP32-P4 v3.2 上三种写法都能启动，见
+[`lp-core.md` §2.2](lp-core.md#22-启动与中断)。
+
+`lp_core` 示例的四项检查都已在 v3.2 上通过：心跳（约 5.7M 次/秒，40 MHz 时钟）、
+100 次信箱 ping-pong、LP GPIO2 每 500 ms 翻转、停核后状态变 `Sleeping`。
+
+### 编译 LP 固件
+
+LP 固件是普通的 Cargo 目标，只是换一个 target：`esp32p4-lp` 的 build script 会为
+`riscv32imac-unknown-none-elf` 挂上 `lp-link.x`，向量表、复位向量和栈都由链接脚本摆好。
+
+编译 HP 程序时它会自动被编出来——Cargo 没有跨 target 的依赖，所以
+`esp32p4-examples/build.rs` 自己驱动一次嵌套 `cargo`：
+
+```text
+cargo build --manifest-path esp32p4-lp-examples/Cargo.toml
+    --target riscv32imac-unknown-none-elf --bins --release
+    --target-dir target/lp-build
+```
+
+嵌套构建用自己的 target 目录（`target/lp-build`），不会和父构建抢锁；产物拷到本 crate 的
+`OUT_DIR/lp-images` 并通过 `ESP32P4_LP_IMAGES` 交给示例。所以：
+
+```bash
+cargo run --bin lp_core      # 一条命令：先编 LP 固件，再编 HP 程序并烧写
+```
+
+改 `esp32p4-lp/src`、`esp32p4-lp-examples/src` 或 `lp-link.x` 都会触发重新编译。
+
+只编固件（不看 HP 代码）：
+
+```bash
+cd esp32p4-lp-examples
+cargo build
+# -> ../target/lp-build/riscv32imac-unknown-none-elf/debug/lp_hello (ELF)
+```
+
+在这个目录里直接用编辑器/rust-analyzer 打开，分析的就是 LP 目标，`esp32p4_lp::lp`
+是可见的；在主 workspace 里打开只会看到 HP 那一半。
+
+自己的固件就照 `esp32p4-lp-examples` 建一个 crate：
+
+```toml
+# my-lp/Cargo.toml
+[package]
+name = "my-lp"
+edition = "2024"
+
+[dependencies]
+esp32p4-lp = { path = ".../esp32p4-lp" }
+```
+
+```rust
+// my-lp/build.rs：为目标挂上链接脚本
+fn main() {
+    if std::env::var("TARGET").unwrap_or_default().starts_with("riscv32imac") {
+        println!("cargo:rustc-link-arg=-T<路径>/esp32p4-lp/lp-link.x");
+        println!("cargo:rustc-link-arg=--nmagic");
+    }
+}
+```
+
+```rust
+// my-lp/src/main.rs
+#![no_std]
+#![no_main]
+
+use esp32p4_lp::abi::{LP_SHARED_ADDR, LpShared};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> ! {
+    let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
+    shared.publish_running();
+    loop { /* ... */ }
+}
+```
+
+```toml
+# .cargo/config.toml：目标与链接脚本
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+rustflags = ["-C", "link-arg=-T<路径>/esp32p4-lp/lp-link.x", "-C", "link-arg=--nmagic"]
+```
+
+自己的应用要自动编译 LP 固件时，在应用的 build script 里做同样的事：跑上面那条嵌套
+`cargo`，把产物拷进 `OUT_DIR`，再 `cargo:rustc-env=LP_IMAGE_DIR=...`，源码里
+`include_bytes!(concat!(env!("LP_IMAGE_DIR"), "/my-lp.elf"))`。
+
+HP 侧加载：
+
+```rust
+lp.load_elf(include_bytes!("../my-lp.elf"))?;  // 复制 SHF_ALLOC 段
+// 或者 lp.load(&flat_binary)?  // 已经拍平过的镜像
+```
+
+`LpCore::load` 也接受已经拍平的二进制，二者选一即可。库本身不含任何预编译固件。

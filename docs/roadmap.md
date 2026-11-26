@@ -68,7 +68,7 @@
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
 | PMU / 低功耗管理 | `PMU` | light/deep sleep、HP 电源域、唤醒源 |
-| LP 核（ULP RISC-V） | `LP_SYS` / `LP_PERI` / `LP_INTR` | 固件加载、启动、共享内存；方案见 [lp-core.md](lp-core.md) |
+| ~~LP 核（ULP RISC-V）~~ | `LP_SYS` / `LP_PERI` / `LP_INTR` | 已完成并在 v3.2 上验证（[`esp32p4-lp`](../esp32p4-lp/)）：加载、启动/停止、共享内存、信箱、LP GPIO |
 | LP 引脚模型 | `LP_IO_MUX` / `LP_GPIO` | **全部 LP 外设的总前置**；LP 核本身不依赖它 |
 | LP 外设 | `LP_UART` / `LP_I2C0` / `LP_I2S0` / `LP_ADC` / `LP_TIMER` / `LP_WDT` / `LP_TOUCH` | 寄存器布局与 HP 版兼容，补引脚后可复用驱动 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
@@ -121,8 +121,7 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 
 ## 3. 关键依赖
 
-- **LP 核 bring-up** → 可先于 LP 引脚模型独立完成（只用 LP SRAM 与 PMU 唤醒），
-  再向 LP 外设与独立运行扩展；方案见 [lp-core.md](lp-core.md)。
+- ~~**LP 核 bring-up**~~ → 已完成（`esp32p4-lp`）；后续 LP 外设与独立运行仍依赖 LP 引脚模型与 PMU 深睡。
 - **LP 引脚模型** → 所有 LP 外设（LP UART/I2C/I2S/ADC/TIMER/TOUCH）与 VAD。
 - ~~**AXI_DMA** → SPI 的 DMA、PARL_IO、AES/SHA 的 DMA 路径。~~ 已完成（`AxiDma`），
   SPI 的 DMA 已用上，PARL_IO / AES / SHA 需要各自的驱动。
@@ -141,7 +140,7 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 | 4 | ~~GDMA-AHB~~ | 已完成：mem2mem 逐字节校验通过 |
 | 5 | ~~SPI/SD、ADC/TSENS、PWM 家族~~ | 已完成：各自示例通过 |
 | 6 | ~~双 HP 核~~ | 已完成：`multicore` 示例跨核互踢与加锁计数通过 |
-| 7 | LP 核 bring-up（[lp-core.md](lp-core.md)） | `lp_hello` 心跳示例 |
+| 7 | ~~LP 核 bring-up（[lp-core.md](lp-core.md)）~~ | 已完成：`lp_core` 示例（心跳 + 信箱 ping-pong + LP GPIO 闪灯），v3.2 实机通过 |
 | 8 | LP 引脚模型 | LP 外设可复用现有驱动 |
 | 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |
 | 10 | 加密套件 + TRNG | TLS / 安全启动前提 |
