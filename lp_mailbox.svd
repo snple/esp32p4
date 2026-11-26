@@ -1,0 +1,902 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<device schemaVersion="1.1">
+  <vendor>ESPRESSIF SYSTEMS (SHANGHAI) CO., LTD.</vendor>
+  <vendorID>ESPRESSIF</vendorID>
+  <name>ESP32-P4</name>
+  <version>2</version>
+  <description>ESP32-P4 LP mailbox (extracted from the TRM)</description>
+  <peripherals>
+    <peripheral>
+      <name>LP_MB</name>
+      <description>LP mailbox controller (TRM chapter 24)</description>
+      <groupName>LP_MB</groupName>
+      <baseAddress>0x50118000</baseAddress>
+      <registers>
+        <register>
+          <name>MB_MESSAGE%s</name>
+          <description>Message register %s, one 32-bit word per channel</description>
+          <addressOffset>0x0</addressOffset>
+          <dim>16</dim>
+          <dimIncrement>0x4</dimIncrement>
+          <size>0x20</size>
+          <access>read-write</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>DATA</name>
+              <description>Message payload</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>32</bitWidth>
+              <access>read-write</access>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_LP_INT_RAW</name>
+          <description>LP interrupt raw status</description>
+          <addressOffset>0x40</addressOffset>
+          <size>0x20</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_LP_INT_ST</name>
+          <description>LP interrupt status after the enable mask</description>
+          <addressOffset>0x44</addressOffset>
+          <size>0x20</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_LP_INT_ENA</name>
+          <description>LP interrupt enable</description>
+          <addressOffset>0x48</addressOffset>
+          <size>0x20</size>
+          <access>read-write</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_LP_INT_CLR</name>
+          <description>LP interrupt clear</description>
+          <addressOffset>0x4c</addressOffset>
+          <size>0x20</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_HP_INT_RAW</name>
+          <description>HP interrupt raw status</description>
+          <addressOffset>0x50</addressOffset>
+          <size>0x20</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_HP_INT_ST</name>
+          <description>HP interrupt status after the enable mask</description>
+          <addressOffset>0x54</addressOffset>
+          <size>0x20</size>
+          <access>read-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_HP_INT_ENA</name>
+          <description>HP interrupt enable</description>
+          <addressOffset>0x58</addressOffset>
+          <size>0x20</size>
+          <access>read-write</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_HP_INT_CLR</name>
+          <description>HP interrupt clear</description>
+          <addressOffset>0x5c</addressOffset>
+          <size>0x20</size>
+          <access>write-only</access>
+          <resetValue>0x00000000</resetValue>
+          <fields>
+            <field>
+              <name>MESSAGE0</name>
+              <description>Message 0 was written by the other core</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE1</name>
+              <description>Message 1 was written by the other core</description>
+              <bitOffset>1</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE2</name>
+              <description>Message 2 was written by the other core</description>
+              <bitOffset>2</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE3</name>
+              <description>Message 3 was written by the other core</description>
+              <bitOffset>3</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE4</name>
+              <description>Message 4 was written by the other core</description>
+              <bitOffset>4</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE5</name>
+              <description>Message 5 was written by the other core</description>
+              <bitOffset>5</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE6</name>
+              <description>Message 6 was written by the other core</description>
+              <bitOffset>6</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE7</name>
+              <description>Message 7 was written by the other core</description>
+              <bitOffset>7</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE8</name>
+              <description>Message 8 was written by the other core</description>
+              <bitOffset>8</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE9</name>
+              <description>Message 9 was written by the other core</description>
+              <bitOffset>9</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE10</name>
+              <description>Message 10 was written by the other core</description>
+              <bitOffset>10</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE11</name>
+              <description>Message 11 was written by the other core</description>
+              <bitOffset>11</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE12</name>
+              <description>Message 12 was written by the other core</description>
+              <bitOffset>12</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE13</name>
+              <description>Message 13 was written by the other core</description>
+              <bitOffset>13</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE14</name>
+              <description>Message 14 was written by the other core</description>
+              <bitOffset>14</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+            <field>
+              <name>MESSAGE15</name>
+              <description>Message 15 was written by the other core</description>
+              <bitOffset>15</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>MB_REG_CLK_EN</name>
+          <description>Register clock gate</description>
+          <addressOffset>0x60</addressOffset>
+          <size>0x20</size>
+          <access>read-write</access>
+          <resetValue>0x00000001</resetValue>
+          <fields>
+            <field>
+              <name>CLK_EN</name>
+              <description>1: the register clock runs freely; 0: gated</description>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+              <access>read-write</access>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>

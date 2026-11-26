@@ -5,14 +5,19 @@
 //! external crystal or ~150 kHz from the RC oscillator), so this is a
 //! wall-clock timer, not a cycle counter.
 //!
-//! Two details cost time on the board: `BUF0` is a snapshot that only moves
-//! when the `UPDATE` command (bit 28, not bit 0) runs, and comparator 0 only
-//! fires while `TAR_EN0` is set.
+//! Three details cost time on the board:
+//!
+//! - `BUF0` is a snapshot that only moves when the `UPDATE` command (bit 28,
+//!   not bit 0) runs;
+//! - comparator 0 only fires while `TAR_EN0` is set;
+//! - the flag for comparator 0 is in `INT_RAW`/`INT_ENA`/`INT_CLR`, not in the
+//!   `LP_INT_*` bank. TRM 19.6 is explicit: `INT_*` is "target time 0" and
+//!   `LP_INT_*` is "target time 1", and only `tar0` is programmed here.
 
 use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER,
     lp_aon_clkrst::LpAonclkrstLpRstEn,
-    lp_timer::{LpIntClr, LpIntEna, MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
+    lp_timer::{IntClr, IntEna, MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
 };
 
 use crate::lp::clock;
@@ -40,6 +45,7 @@ impl LpTimer {
             .modify_bits(|v| v | esp32p4_pac::lp_timer::Date::CLK_EN);
         timer.int_clr.write_bits(u32::MAX);
         timer.lp_int_clr.write_bits(u32::MAX);
+        timer.int_ena.write_bits(0);
         timer.lp_int_ena.write_bits(0);
         Self
     }
@@ -84,31 +90,29 @@ impl LpTimer {
             .tar0_high
             .modify_bits(|v| v | Tar0High::MAIN_TIMER_TAR_EN0);
         timer.int_clr.write_bits(u32::MAX);
-        timer.lp_int_clr.write_bits(u32::MAX);
         timer
-            .lp_int_ena
-            .modify_bits(|v| v | LpIntEna::MAIN_TIMER_LP_INT_ENA);
+            .int_ena
+            .modify_bits(|v| v | IntEna::SOC_WAKEUP_INT_ENA);
     }
 
     /// Disables comparator 0's interrupt.
     pub fn disarm(&self) {
         let timer = timer();
         timer
-            .lp_int_ena
-            .modify_bits(|v| v & !LpIntEna::MAIN_TIMER_LP_INT_ENA);
-        timer.lp_int_clr.write_bits(LpIntClr::MAIN_TIMER_LP_INT_CLR);
+            .int_ena
+            .modify_bits(|v| v & !IntEna::SOC_WAKEUP_INT_ENA);
+        timer.int_clr.write_bits(IntClr::SOC_WAKEUP_INT_CLR);
     }
 
-    /// The comparator's own interrupt flags, for diagnostics.
+    /// The comparator's own interrupt flags, for diagnostics. The comparator 0
+    /// bank sits in the low byte, the comparator 1 bank (unused) eight bits up.
     pub fn word_interrupts(&self) -> u32 {
-        timer().lp_int_raw.read_bits()
+        timer().int_raw.read_bits() | (timer().lp_int_raw.read_bits() << 8)
     }
 
     /// Clears the comparator 0 flag.
     pub fn clear_interrupt(&self) {
-        timer()
-            .lp_int_clr
-            .write_bits(LpIntClr::MAIN_TIMER_LP_INT_CLR);
+        timer().int_clr.write_bits(IntClr::SOC_WAKEUP_INT_CLR);
     }
 }
 

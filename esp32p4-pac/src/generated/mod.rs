@@ -1365,6 +1365,18 @@ peripheral!(PSRAM_MSPI1, psram_mspi1::RegisterBlock, 0x5008f000);
 /// PSRAM MSPI controller 1 (direct-mode transactions)
 pub mod psram_mspi1;
 
+/// LP mailbox controller (TRM chapter 24)
+pub struct LP_MB {
+    _marker: PhantomData<*const ()>,
+}
+
+unsafe impl Send for LP_MB {}
+
+peripheral!(LP_MB, lp_mb::RegisterBlock, 0x50118000);
+
+/// LP mailbox controller (TRM chapter 24)
+pub mod lp_mb;
+
 // ============================================================================
 // Peripherals - All device peripherals
 // ============================================================================
@@ -1561,6 +1573,8 @@ pub struct Peripherals {
     pub PSRAM_MSPI0: PSRAM_MSPI0,
     /// PSRAM MSPI controller 1 (direct-mode transactions)
     pub PSRAM_MSPI1: PSRAM_MSPI1,
+    /// LP mailbox controller (TRM chapter 24)
+    pub LP_MB: LP_MB,
 }
 
 impl Peripherals {
@@ -1675,6 +1689,7 @@ impl Peripherals {
                 TIMG1: TIMG1::steal(),
                 PSRAM_MSPI0: PSRAM_MSPI0::steal(),
                 PSRAM_MSPI1: PSRAM_MSPI1::steal(),
+                LP_MB: LP_MB::steal(),
             }
         }
     }

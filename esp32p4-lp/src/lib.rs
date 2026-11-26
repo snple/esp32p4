@@ -30,9 +30,10 @@
 pub use esp32p4_pac;
 
 pub mod abi;
-pub mod regs;
+pub mod mailbox;
 
 pub use abi::{LpShared, LpState};
+pub use mailbox::Mailbox;
 
 #[cfg(not(lp_target))]
 mod elf;

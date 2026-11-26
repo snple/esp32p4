@@ -13,7 +13,7 @@
 //! | 0 | GPIO: `1` when the pad read back high after driving it high |
 //! | 1 | GPIO: times polling `LP_GPIO_STATUS` found the pin's bit raised |
 //! | 2 | GPIO interrupt: edges counted by the handler |
-//! | 3 | UART: byte received on the self-loop, `0x100` when nothing arrived |
+//! | 3 | UART: byte received on the internal loop-back, `0x100` when nothing arrived |
 //! | 4 | I2C: `1` NACK, `2` other error, `3` acknowledged |
 //! | 5 | LP timer: comparator matches counted |
 //! | 6 | LP watchdog: stage 0 interrupts counted |
@@ -37,8 +37,11 @@ use esp32p4_lp::lp::wdt::LpWdt;
 
 /// Single pad used for both GPIO read-back and the edge interrupt.
 const GPIO_PIN: u8 = 5;
-/// Single pad used for both UART TXD and RXD on the matrix route.
-const LOOP_PIN: u8 = 6;
+/// UART pair for both routes: TXD on GPIO14, RXD on GPIO15. The IO MUX direct
+/// function and the matrix are exercised separately, and both need the two
+/// pads wired together.
+const UART_TX_PIN: u8 = 14;
+const UART_RX_PIN: u8 = 15;
 const I2C_SCL_PIN: u8 = 3;
 const I2C_SDA_PIN: u8 = 4;
 
@@ -171,11 +174,11 @@ fn check_gpio_interrupt() -> (u32, u32) {
     (seen, GPIO_EDGES.load(Ordering::Relaxed))
 }
 
-/// Sends one byte inside the peripheral and one through the pad.
+/// Sends one byte inside the peripheral and one over the matrix.
 ///
 /// `(internal_loopback_byte, pad_loopback_byte, status)`.
 fn check_uart() -> (u32, u32, u32) {
-    let mut uart = LpUart::new(LOOP_PIN, LOOP_PIN);
+    let mut uart = LpUart::new(UART_TX_PIN, UART_RX_PIN);
 
     uart.set_loopback(true);
     uart.write(&[0x5a]);

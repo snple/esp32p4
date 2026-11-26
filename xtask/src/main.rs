@@ -96,10 +96,11 @@ fn gen_pac(
 
     // Some peripherals are incomplete in the vendor SVD: the Ethernet MAC block
     // is missing entirely (see `xtask/gen_emac.py`), both timer groups lack
-    // their second counter (see `xtask/gen_timg.py`), and the two PSRAM MSPI
-    // controllers are absent altogether. Fragments carry the full definition
-    // and replace the vendor's peripheral of the same name.
-    for fragment in ["emac.svd", "timg.svd", "psram_mspi.svd"] {
+    // their second counter (see `xtask/gen_timg.py`), the two PSRAM MSPI
+    // controllers are absent altogether, and so is the LP mailbox (see
+    // `xtask/gen_lp_mailbox.py`). Fragments carry the full definition and
+    // replace the vendor's peripheral of the same name.
+    for fragment in ["emac.svd", "timg.svd", "psram_mspi.svd", "lp_mailbox.svd"] {
         let path = root.join(fragment);
         if !path.exists() {
             continue;
@@ -170,7 +171,7 @@ fn check_generated(device: &types::SvdDevice, output_path: &Path) -> Result<()> 
     let _ = std::fs::remove_dir_all(&tmp);
     result?;
 
-    println!("✓ Generated PAC is up to date with esp32p4.svd and emac.svd");
+    println!("✓ Generated PAC is up to date with esp32p4.svd and its fragments");
     Ok(())
 }
 

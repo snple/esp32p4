@@ -156,11 +156,11 @@ fn check_blink(lp: &mut LpCore<'_>) {
     // The LP image owns LP GPIO2; watching its output register proves the image
     // is executing the GPIO path, and the board's LED shows the pad routing.
     const LED: u32 = 1 << 2;
-    let mut last = esp32p4_lp::regs::lp_gpio().out.read() & LED != 0;
+    let mut last = lp_gpio_out() & LED != 0;
     let mut transitions = 0u32;
     for _ in 0..60 {
         delay::delay_ms(50);
-        let now = esp32p4_lp::regs::lp_gpio().out.read() & LED != 0;
+        let now = lp_gpio_out() & LED != 0;
         if now != last {
             transitions += 1;
             last = now;
@@ -189,4 +189,13 @@ fn report(name: &str, ok: bool) {
     } else {
         defmt::error!("{}: FAIL", name);
     }
+}
+
+/// The LP GPIO output register, as seen from the HP side.
+///
+/// The LP image owns the pin; this side only watches its output bit, because a
+/// changing bit is what proves the LP image is running the GPIO path.
+fn lp_gpio_out() -> u32 {
+    // SAFETY: a fixed MMIO block, read-only from here.
+    unsafe { (&*esp32p4_pac::LP_GPIO::PTR).out.read_bits() }
 }

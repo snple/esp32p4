@@ -21,7 +21,6 @@ use crate::abi::{
     LP_IMAGE_BASE, LP_IMAGE_RESET_VECTOR, LP_MAX_IMAGE_LEN, LP_SHARED_ADDR, LP_SRAM_SIZE, LpShared,
     LpState,
 };
-use crate::regs::mailbox;
 
 /// Wakeup-source bit for "the HP core asked for it" (`PMU_LP_CPU_WAKEUP_EN`).
 pub const WAKEUP_HP_CPU: u32 = 1 << 22;
@@ -430,63 +429,7 @@ fn copy_bytes(address: usize, bytes: &[u8]) {
 /// Writing message `n` raises raw bit `n` in both cores' banks; the HP core
 /// enables and clears the messages the LP core sends (by convention message 1 is
 /// the reply and message 2 an event).
-pub struct LpMailbox {
-    regs: &'static crate::regs::MailboxBlock,
-}
-
-impl LpMailbox {
-    /// Gate the mailbox clock on.
-    ///
-    /// [`LpCore::init`] already released the block from reset; calling this
-    /// after it is enough.
-    pub fn init() -> Self {
-        let regs = mailbox();
-        regs.reg_clk_en.set(1);
-        Self { regs }
-    }
-
-    /// Write message `index`.
-    pub fn send(&self, index: usize, value: u32) {
-        assert!(index < self.regs.message.len(), "no such mailbox message");
-        self.regs.message[index].write(value);
-    }
-
-    /// Read message `index`.
-    pub fn receive(&self, index: usize) -> u32 {
-        assert!(index < self.regs.message.len(), "no such mailbox message");
-        self.regs.message[index].read()
-    }
-
-    /// Messages waiting for the HP core.
-    pub fn pending(&self) -> u16 {
-        self.regs.hp_int_raw.read() as u16
-    }
-
-    /// Messages waiting for the LP core.
-    pub fn pending_lp(&self) -> u16 {
-        self.regs.lp_int_raw.read() as u16
-    }
-
-    /// Clear HP-side raw bits.
-    pub fn clear(&self, mask: u16) {
-        self.regs.hp_int_clr.write(mask as u32);
-    }
-
-    /// Clear LP-side raw bits.
-    pub fn clear_lp(&self, mask: u16) {
-        self.regs.lp_int_clr.write(mask as u32);
-    }
-
-    /// Enable HP-side interrupt bits.
-    pub fn enable(&self, mask: u16) {
-        self.regs.hp_int_ena.set(mask as u32);
-    }
-
-    /// Enable LP-side interrupt bits.
-    pub fn enable_lp(&self, mask: u16) {
-        self.regs.lp_int_ena.set(mask as u32);
-    }
-}
+pub type LpMailbox = crate::mailbox::Mailbox;
 
 /// The shared window address, re-exported for examples.
 pub const SHARED_ADDR: usize = LP_SHARED_ADDR;
