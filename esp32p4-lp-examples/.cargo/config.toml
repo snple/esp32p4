@@ -1,0 +1,7 @@
+# The LP images are always built for the LP core, so pin the target here: plain
+# `cargo build` in this directory works, and an editor that opens this folder
+# analyses the code for the right target.
+[build]
+target = "riscv32imac-unknown-none-elf"
+# Share the main workspace's target tree instead of nesting another one.
+target-dir = "../target/lp-build"

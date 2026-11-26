@@ -1,5 +1,9 @@
 [workspace]
 resolver = "2"
+# The LP firmware is built for `riscv32imac`, so it is its own workspace: a
+# shared one would make IDE analysis and `--workspace` builds use the HP target
+# and fail on the LP-only code.
+exclude = ["esp32p4-lp-examples"]
 members = [
     "xtask",
     "esp32p4-pac",

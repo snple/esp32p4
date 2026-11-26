@@ -1,0 +1,44 @@
+[package]
+name = "esp32p4-lp-examples"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/snple/esp32p4.git"
+description = "LP core demo images for ESP32-P4"
+keywords = ["esp32p4", "riscv", "lp-core", "ulp", "no-std"]
+categories = ["embedded", "hardware-support", "no-std"]
+publish = false
+
+# Its own workspace: the images only build for `riscv32imac`, and mixing that
+# into the main workspace would make IDE analysis use the HP target.
+[workspace]
+
+# Only binaries. Files directly under `src/` are modules, not targets, so each
+# image is named explicitly; `cargo build --bins` then builds all of them.
+[[bin]]
+name = "lp_hello"
+path = "src/lp_hello.rs"
+
+[[bin]]
+name = "lp_pingpong"
+path = "src/lp_pingpong.rs"
+
+[[bin]]
+name = "lp_blink"
+path = "src/lp_blink.rs"
+
+[dependencies]
+esp32p4-lp = { path = "../esp32p4-lp" }
+
+# Same shape as the main workspace: a firmware image wants no unwinder and no
+# debug info.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+debug = 0
