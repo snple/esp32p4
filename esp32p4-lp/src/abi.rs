@@ -5,7 +5,7 @@
 //!
 //! | Field | Writer |
 //! |-------|--------|
-//! | `magic`, `version`, `state`, `heartbeat`, `wake_count`, `fault_cause`, `fault_pc`, `result` | LP core |
+//! | `magic`, `version`, `state`, `heartbeat`, `wake_count`, `fault_cause`, `fault_pc`, `result`, `slot0..15` | LP core |
 //! | `cmd`, `arg0`, `arg1` | HP core |
 //!
 //! The ESP32-P4 only guarantees cross-core *atomic* accesses on L2 SRAM, not on
@@ -29,6 +29,10 @@ pub const LP_SHARED_LEN: usize = 0x400;
 pub const LP_MAX_IMAGE_LEN: usize = LP_SHARED_ADDR - LP_IMAGE_BASE;
 /// Version written by the LP image into [`LpShared`].
 pub const LP_ABI_VERSION: u32 = 1;
+/// Number of diagnostic slots an LP image can leave for the HP side.
+pub const LP_SHARED_SLOTS: usize = 16;
+/// Offset of the first diagnostic slot.
+const SLOTS_OFFSET: usize = 48;
 /// Written by the LP image once it reaches its `main`.
 pub const LP_MAGIC: u32 = 0x4c50_4142; // "LPAB"
 
@@ -266,6 +270,25 @@ impl LpShared {
         self.set_fault_cause(cause);
         self.set_fault_pc(pc);
         self.set_state(LpState::Fault);
+    }
+
+    /// Diagnostic slot `index`, written by the LP image.
+    ///
+    /// Slots carry whatever a test image wants to report — a measured count, a
+    /// bitmask of checks or a captured byte — and the HP side decides how to
+    /// read them. Keeping them separate from `result` means an image can leave
+    /// several measurements behind instead of one summary word.
+    #[inline]
+    pub fn slot(self, index: usize) -> u32 {
+        assert!(index < LP_SHARED_SLOTS, "only 16 diagnostic slots exist");
+        self.read(SLOTS_OFFSET + 4 * index)
+    }
+
+    /// Diagnostic slot setter, for the LP image.
+    #[inline]
+    pub fn set_slot(self, index: usize, value: u32) {
+        assert!(index < LP_SHARED_SLOTS, "only 16 diagnostic slots exist");
+        self.write(SLOTS_OFFSET + 4 * index, value)
     }
 
     /// Whether the LP image has handed control to `main`.

@@ -275,3 +275,8 @@ required-features = ["defmt"]
 name = "lp_core"
 path = "src/lp_core.rs"
 required-features = ["defmt"]
+
+[[bin]]
+name = "lp_peripherals"
+path = "src/lp_peripherals.rs"
+required-features = ["defmt"]
