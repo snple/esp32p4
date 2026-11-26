@@ -50,6 +50,7 @@ cargo run --bin blink
 - `emac` / `net_tcp_echo` — 以太网与 TCP/IP
 - `multicore` — 双 HP 核
 - `lp_core` — LP 核启动、心跳与信箱 ping-pong
+- `lp_peripherals` — LP 引脚模型、GPIO 中断、UART/I2C/TIMER/WDT 自检（结果见 usage.md）
 
 完整列表和逐项说明见 [`docs/usage.md`](docs/usage.md#示例)。
 

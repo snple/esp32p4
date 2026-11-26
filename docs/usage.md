@@ -16,6 +16,7 @@ USB、网络、DMA、PWM 和定时器。
 | `tcm` | 用 `#[tcmfunc]`/`#[ramfunc]` 把代码放进 8 KB scratchpad / SRAM，并打印落点 |
 | `multicore` | 启动第二个 HP 核：两核各 10 万次加锁计数、双向互踢中断、各自读到自己的 core id、每核独立的 machine timer |
 | `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
+| `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、单向传输、双向拷贝的已知限制 |
@@ -2186,6 +2187,56 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 
 `lp_core` 示例的四项检查都已在 v3.2 上通过：心跳（约 5.7M 次/秒，40 MHz 时钟）、
 100 次信箱 ping-pong、LP GPIO2 每 500 ms 翻转、停核后状态变 `Sleeping`。
+
+### LP 外设与引脚模型
+
+`lp` 模块按能力拆开，全部只在 `riscv32imac-unknown-none-elf` 下编译：
+
+| 模块 | 内容 |
+|------|------|
+| `gpio` | 引脚模型：`LpPin<Input/Output/OpenDrain/Analog>`、上下拉、驱动强度、迟滞/保持、LP GPIO 矩阵路由（14 个输入信号、16 个输出选择） |
+| `interrupt` | LP 中断分发：注册 `fn()`、按中断 ID 使能、`LP_INTR.STATUS` 驱动的派发 |
+| `uart` | LP UART：矩阵或 IO MUX 引脚、波特率按 `LP_PERI_CLK` 计算、阻塞收发 |
+| `i2c` | LP I2C 主机：命令列表、100 kHz 时序、`write`/`read`/`probe` |
+| `timer` | LP TIMER：48 位计数器与比较器 0 中断 |
+| `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
+| `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
+
+LP 引脚模型的三个要点，都是上板核对出来的：
+
+- pad 的 `LP_PAD_MUX_SEL` 必须是 1（归 LP GPIO 矩阵管），`FUN_SEL` 用 1（LP_GPIO）；
+- 输入路径要显式打开 `LP_PAD_FUN_IE`，否则引脚恒读 0；
+- 外设信号走矩阵：`LP_GPIO_FUNCn_OUT_SEL = 信号号`（输出使能交给外设），
+  `LP_GPIO_FUNCn_IN_SEL = 引脚号`，另外 `16`/`24` 表示恒 0/恒 1。
+
+中断路径和标准 RISC-V 不同，容易踩坑：LP CPU 的中断是向量式的，`mtvec + 4 * n`
+是第 `n` 号中断的入口，**并且 `mie` 的第 `n` 位使能第 `n` 号中断**（`n` 取
+[`lp-core.md`](lp-core.md) 表 5.4-1 的 ID：UART 7、I2C 17、GPIO 18、TIMER 27、
+WDT 28）。只置 `mie.MEIE`（bit 11）什么也开不了。
+
+外设时钟有三层，缺一层就表现成"寄存器读写正常、功能不动"：`LP_PERI.CLK_EN` 的
+外设门控、`LP_AON_CLKRST.LP_CLK_PO_EN` 的衍生时钟（`LP_DYN_FAST_CLK` 与
+always-on 慢时钟）、外设自己的门控（`LP_UART_CONF1.CLK_EN`、
+`LP_I2C_CTR.CLK_EN`、`LP_TIMER_DATE[31]`）。
+
+#### 当前验证状态（ESP32-P4 v3.2）
+
+`lp_peripherals` 示例在 LP 核里跑完全部检查，把结果写进共享窗口的诊断槽
+（`LpShared::slot(0..15)`），HP 侧只负责加载、启动和打印：
+
+| 检查 | 结果 |
+|------|------|
+| GPIO 输出后回读 pad | 通过 |
+| GPIO 边沿 → 中断 handler 计数 | 通过（`mie` 按中断 ID 使能后才通） |
+| LP 看门狗阶段 0 中断 | 通过 |
+| LP UART 内部 loopback | **未通过**：`CONF0`/`CLKDIV` 写入生效，FIFO 计数恒为 0 |
+| LP UART 经 pad 自环 | **未通过**：同上，`RXFIFO_CNT` 始终为 0 |
+| LP I2C `probe` | **未通过**：看到 `TRANS_START` 与 `BYTE_TRANS_DONE`，但没有 `TRANS_COMPLETE` |
+| LP TIMER 比较器中断 | **未通过**：计数器 `BUF0` 不递增（delta 为 0） |
+
+未通过的三项已在 LP 侧补上寄存器回读诊断（示例的槽 12..15），下一步按"外设功能
+时钟是否真的到达"排查，方向是 `LP_PERI` 的时钟源选择与 PMU 的 LP 外设时钟门控，
+而不是驱动代码本身：`CONF0`、`CLKDIV`、`CPERI.CLK_EN` 读回都与写入一致。
 
 ### 编译 LP 固件
 
