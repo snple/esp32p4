@@ -227,6 +227,12 @@ impl LpI2c {
         self.write(address, &[]).is_ok()
     }
 
+    /// Whether `CTR.CONF_UPGATE` is still set: the timing registers only take
+    /// effect once it clears.
+    pub fn conf_upgate(&self) -> bool {
+        i2c().ctr.read_bits() & Ctr::CONF_UPGATE != 0
+    }
+
     /// The raw interrupt flags, for diagnostics.
     pub fn raw_interrupts(&self) -> u32 {
         i2c().int_raw.read_bits()

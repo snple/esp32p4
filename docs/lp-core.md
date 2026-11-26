@@ -5,7 +5,8 @@
 
 > **状态**：P1/P2 已在 ESP32-P4 v3.2 上验证通过（启动、心跳、信箱 ping-pong、
 > LP GPIO 闪灯、停核），代码在 [`esp32p4-lp`](../esp32p4-lp/)。P4 的引脚模型与
-> LP GPIO 中断已通过；P5 只有 LP WDT 通过，UART/I2C/TIMER 的时钟路径仍在排查。
+> LP GPIO 中断已通过；P5 的 LP WDT 与 LP UART（矩阵与 IO MUX 两条路径）通过，
+> I2C 与 TIMER 仍在排查，见 [`usage.md`](usage.md#lp-核lpcpu)。
 >
 > **证据标记**：引用「TRM」「IDF」「PAC」的条目是已核对的事实；标注「必须在 P0
 > 上板确认」的条目是由现有代码或手册推导出的结论，尚需硬件验证。
@@ -465,7 +466,7 @@ P3 之后。
 | **P2** | `LP_MAILBOX` PAC 块 + 共享 ABI + 双向中断 + `lp_pingpong` | P1 | 1000 次 ping-pong 无丢包 |
 | **P3** | LP 睡眠请求、HP 唤醒、唤醒源、异常上报、`lp_sleep_wake` | P1/P2、PMU | 睡眠-唤醒计数正确 |
 | **P4** | LP 引脚模型 + LP GPIO + `lp_blink` | P1 | 已完成：引脚模型（模式、上下拉、迟滞/保持、矩阵路由）与 GPIO 边沿中断在 v3.2 通过 |
-| **P5** | LP UART / LP I2C / LP TIMER / LP WDT | P4 | 部分：驱动与寄存器视图已写，LP WDT 中断通过；UART/I2C/TIMER 未通（见 usage.md 的验证状态），现象是寄存器读写正常而功能时钟没到 |
+| **P5** | LP UART / LP I2C / LP TIMER / LP WDT | P4 | 部分：WDT 与 UART（矩阵 + IO MUX 直连）在 v3.2 通过；I2C 在地址字节后停住，TIMER 比较器不置 `LP_INT_RAW`，见 usage.md 的验证状态 |
 | **P6** | LP ADC / TSENS / TOUCH / I2S / VAD + LP ETM | P4/P5 | 各自示例 |
 | **P7** | LP JTAG 调试、性能计数、PAU/深睡 | P3 | 可选 |
 

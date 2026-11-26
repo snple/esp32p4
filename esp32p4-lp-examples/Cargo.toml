@@ -39,6 +39,9 @@ esp32p4-lp = { path = "../esp32p4-lp" }
 # debug info.
 [profile.dev]
 panic = "abort"
+# The PAC-backed drivers push an unoptimised image past the 32 KB LP SRAM, so
+# `cargo build` (dev) optimises a little; the HP build uses release anyway.
+opt-level = 1
 
 [profile.release]
 panic = "abort"

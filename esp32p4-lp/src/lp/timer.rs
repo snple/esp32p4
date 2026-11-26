@@ -76,8 +76,13 @@ impl LpTimer {
         timer.tar0_low.write_bits((target as u32) & low_mask);
         timer
             .tar0_high
-            .write_bits((((target >> 32) as u32) & high_mask) | Tar0High::MAIN_TIMER_TAR_EN0);
+            .write_bits(((target >> 32) as u32) & high_mask);
         timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        // `TAR_EN0` lives in `TAR0_HIGH`; setting it after the latch keeps the
+        // comparator from being armed against the previous target.
+        timer
+            .tar0_high
+            .modify_bits(|v| v | Tar0High::MAIN_TIMER_TAR_EN0);
         timer.int_clr.write_bits(u32::MAX);
         timer.lp_int_clr.write_bits(u32::MAX);
         timer
@@ -92,6 +97,11 @@ impl LpTimer {
             .lp_int_ena
             .modify_bits(|v| v & !LpIntEna::MAIN_TIMER_LP_INT_ENA);
         timer.lp_int_clr.write_bits(LpIntClr::MAIN_TIMER_LP_INT_CLR);
+    }
+
+    /// The comparator's own interrupt flags, for diagnostics.
+    pub fn word_interrupts(&self) -> u32 {
+        timer().lp_int_raw.read_bits()
     }
 
     /// Clears the comparator 0 flag.

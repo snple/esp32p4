@@ -70,7 +70,7 @@
 | PMU / 低功耗管理 | `PMU` | light/deep sleep、HP 电源域、唤醒源 |
 | ~~LP 核（ULP RISC-V）~~ | `LP_SYS` / `LP_PERI` / `LP_INTR` | 已完成并在 v3.2 上验证（[`esp32p4-lp`](../esp32p4-lp/)）：加载、启动/停止、共享内存、信箱、LP GPIO |
 | ~~LP 引脚模型~~ | `LP_IO_MUX` / `LP_GPIO` | 已完成：`LpPin` 模式/上下拉/迟滞/保持与 14 路矩阵输入、16 路输出选择，v3.2 上回读与边沿中断通过 |
-| LP 外设 | `LP_UART` / `LP_I2C0` / `LP_I2S0` / `LP_ADC` / `LP_TIMER` / `LP_WDT` / `LP_TOUCH` | 驱动已写、寄存器布局与 HP 版兼容；LP WDT 通过，UART/I2C/TIMER 的功能时钟尚未打通 |
+| LP 外设 | `LP_UART` / `LP_I2C0` / `LP_I2S0` / `LP_ADC` / `LP_TIMER` / `LP_WDT` / `LP_TOUCH` | 驱动已写、寄存器定义取自 PAC；WDT 与 UART（矩阵、IO MUX 直连）通过，I2C 与 TIMER 未通 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | 睡眠寄存器备份 | `PAU` | — |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |

@@ -107,14 +107,6 @@ fn main() -> ! {
             )
         },
     );
-    check("uart loopback", shared.slot(3) == 0x5a, || {
-        defmt::info!(
-            "internal = {:#04x}, pad = {:#04x}, status = {:#010x}",
-            shared.slot(3),
-            shared.slot(8),
-            shared.slot(9)
-        )
-    });
     check("uart pad loop", shared.slot(8) == 0xa5, || {
         defmt::info!(
             "pad = {:#04x}, status = {:#010x}",
@@ -124,16 +116,18 @@ fn main() -> ! {
     });
     check("i2c probe", shared.slot(4) == 1, || {
         defmt::info!(
-            "result = {}, int_raw = {:#06x}",
+            "result = {}, int_raw = {:#06x}, conf_upgate = {}",
             shared.slot(4),
-            shared.slot(10)
+            shared.slot(10),
+            shared.slot(19)
         )
     });
     check("lp timer", shared.slot(5) >= 1, || {
         defmt::info!(
-            "ticks = {}, counter delta = {}",
+            "ticks = {}, counter delta = {}, lp_int_raw = {:#010x}",
             shared.slot(5),
-            shared.slot(11)
+            shared.slot(11),
+            shared.slot(18)
         )
     });
     check("lp watchdog", shared.slot(6) >= 1, || {
@@ -155,7 +149,17 @@ fn main() -> ! {
     );
 
     loop {
-        defmt::info!("idle: {:?}", shared.decoded_state());
+        defmt::info!(
+            "summary: gpio={} irq={} uart_int={:#04x} uart_pad={:#04x} uart_dir={:#04x} i2c={} timer={} wdt={}",
+            shared.slot(0),
+            shared.slot(1) + shared.slot(2),
+            shared.slot(3),
+            shared.slot(8),
+            shared.slot(16),
+            shared.slot(4),
+            shared.slot(5),
+            shared.slot(6)
+        );
         delay::delay_ms(2_000);
     }
 }

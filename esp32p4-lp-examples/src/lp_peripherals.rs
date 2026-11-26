@@ -19,6 +19,8 @@
 //! | 6 | LP watchdog: stage 0 interrupts counted |
 //! | 16 | UART through GPIO14/15 on the IO MUX direct route |
 //! | 17 | I2C idle levels, bit 0 = SCL, bit 1 = SDA |
+//! | 18 | LP timer comparator flags (`LP_INT_RAW`) |
+//! | 19 | I2C `CONF_UPGATE` still set after configuration |
 
 #![no_std]
 #![no_main]
@@ -85,16 +87,18 @@ pub extern "C" fn main() -> ! {
     shared.set_slot(8, uart_pad);
     shared.set_slot(9, uart_status);
     shared.set_heartbeat(3);
-    let (i2c_result, i2c_raw, i2c_idle) = check_i2c();
+    let (i2c_result, i2c_raw, i2c_idle, i2c_upgate) = check_i2c();
     shared.set_slot(4, i2c_result);
     shared.set_slot(10, i2c_raw);
     shared.set_slot(17, i2c_idle);
+    shared.set_slot(19, i2c_upgate);
     shared.set_heartbeat(4);
     shared.set_slot(16, check_uart_direct());
     shared.set_heartbeat(7);
-    let (timer_ticks, timer_delta) = check_timer();
+    let (timer_ticks, timer_delta, timer_flags) = check_timer();
     shared.set_slot(5, timer_ticks);
     shared.set_slot(11, timer_delta);
+    shared.set_slot(18, timer_flags);
     shared.set_heartbeat(5);
     shared.set_slot(6, check_wdt());
     shared.set_heartbeat(6);
@@ -221,23 +225,24 @@ fn i2c_idle_level() -> u32 {
 /// Probes one address: an empty bus must NACK it without timing out.
 ///
 /// `(result, raw interrupt flags)`.
-fn check_i2c() -> (u32, u32, u32) {
+fn check_i2c() -> (u32, u32, u32, u32) {
     let mut i2c = LpI2c::new(I2C_SCL_PIN, I2C_SDA_PIN, 100_000);
     // After `new`, so the pads and the pull-ups are in place.
     let idle = i2c_idle_level();
+    let upgate = i2c.conf_upgate();
     let result = match i2c.write(0x50, &[]) {
         Err(I2cError::Nack) => 1,
         Err(_) => 2,
         Ok(()) => 3,
     };
-    (result, i2c.raw_interrupts(), idle)
+    (result, i2c.raw_interrupts(), idle, u32::from(upgate))
 }
 
 /// Counts comparator 0 matches after arming it.
 ///
 /// `(ticks, counter advance during the wait)`; a delta of 0 means the counter
 /// itself is not running.
-fn check_timer() -> (u32, u32) {
+fn check_timer() -> (u32, u32, u32) {
     interrupt::register(TIMER_IRQ, on_timer);
     let timer = LpTimer::new();
     let before = timer.now();
@@ -256,7 +261,11 @@ fn check_timer() -> (u32, u32) {
     interrupt::disable(TIMER_IRQ);
     timer.disarm();
     let delta = timer.now().wrapping_sub(before) as u32;
-    (TIMER_TICKS.load(Ordering::Relaxed), delta)
+    (
+        TIMER_TICKS.load(Ordering::Relaxed),
+        delta,
+        timer.word_interrupts(),
+    )
 }
 
 /// Feeds the watchdog twice, then lets stage 0 fire.

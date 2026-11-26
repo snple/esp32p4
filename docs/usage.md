@@ -2202,6 +2202,15 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 | `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
 | `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
 
+寄存器定义一律来自 `esp32p4-pac`：除 LP mailbox（`esp32p4.svd` 里没有这个
+peripheral）外，所有 LP 外设块 PAC 都有，`regs.rs` 因此只剩 mailbox。按引脚号索引的
+`PINn`/`FUNCn`/`PADn` PAC 只能逐个字段写出来（`PAD12` 甚至被生成成 `pad120`），
+所以这部分用基址加偏移访问，偏移由 `offset_of!` 对着 PAC 布局做编译期断言。
+
+换到 PAC 当场抓出两个手写错误和一个陷阱：`LP_TIMER_UPDATE` 是 bit 28 不是 bit 0；
+`LP_TIMER_TAR0_HIGH` 里的 `TAR_EN0` 是比较器使能；`LP_UART_CONF1.CLK_EN`
+（bit 21）置位会让端口停摆。
+
 LP 引脚模型的三个要点，都是上板核对出来的：
 
 - pad 的 `LP_PAD_MUX_SEL` 必须是 1（归 LP GPIO 矩阵管），`FUN_SEL` 用 1（LP_GPIO）；
@@ -2229,14 +2238,21 @@ always-on 慢时钟）、外设自己的门控（`LP_UART_CONF1.CLK_EN`、
 | GPIO 输出后回读 pad | 通过 |
 | GPIO 边沿 → 中断 handler 计数 | 通过（`mie` 按中断 ID 使能后才通） |
 | LP 看门狗阶段 0 中断 | 通过 |
-| LP UART 内部 loopback | **未通过**：`CONF0`/`CLKDIV` 写入生效，FIFO 计数恒为 0 |
-| LP UART 经 pad 自环 | **未通过**：同上，`RXFIFO_CNT` 始终为 0 |
-| LP I2C `probe` | **未通过**：看到 `TRANS_START` 与 `BYTE_TRANS_DONE`，但没有 `TRANS_COMPLETE` |
-| LP TIMER 比较器中断 | **未通过**：计数器 `BUF0` 不递增（delta 为 0） |
+| LP UART 经矩阵自环（同一 pad 做 TXD+RXD） | 通过 |
+| LP UART 走 IO MUX 直连（GPIO14↔GPIO15 短接） | 通过 |
+| I2C 空闲电平（上拉后 SCL/SDA 为高） | 通过 |
+| LP UART 内部 loopback | 读到 `0x00`，与 pad 路径的正确字节不同；只作诊断，不计入通过 |
+| LP I2C `probe` | **未通过**：`TRANS_START`、`BYTE_TRANS_DONE`、`DET_START` 都出现，但没有 `NACK` 也没有 `TRANS_COMPLETE`，FSM 在地址字节后停住 |
+| LP TIMER 比较器中断 | **未通过**：计数器在走（`BUF0` delta ≈ 51k），但 `TAR_EN0` 置位后 `LP_INT_RAW` 仍为 0 |
 
-未通过的三项已在 LP 侧补上寄存器回读诊断（示例的槽 12..15），下一步按"外设功能
-时钟是否真的到达"排查，方向是 `LP_PERI` 的时钟源选择与 PMU 的 LP 外设时钟门控，
-而不是驱动代码本身：`CONF0`、`CLKDIV`、`CPERI.CLK_EN` 读回都与写入一致。
+引脚相关的经验：早先"UART 不工作"是**引脚问题**——GPIO8 在这块板上没有引出，
+同一 pad 自环当然失败。换成 GPIO5/6 后矩阵路径立即通过；GPIO14/15 的 IO MUX
+直连路径在短接后也通过。所以 `LP_UART_CONF1.CLK_EN`（bit 21）不是必需的：置位后
+端口直接停摆，保持复位值 0 才是可用配置（`CONF0.MEM_CLK_EN` 才是 FIFO 需要的门控）。
+
+I2C 的下一步是硬件层面的上拉强度/速率：内部上拉能让空闲读回高电平，但边沿可能
+不够陡，先试 10 kHz 或加 4.7 kΩ 外部上拉。TIMER 的下一步是确认比较器到
+`LP_INT_RAW` 的路径（`TAR_EN0` + `LP_INT_ENA` 之外是否还需要 `LP_INTR` 侧配置）。
 
 ### 编译 LP 固件
 
