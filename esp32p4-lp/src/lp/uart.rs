@@ -12,16 +12,20 @@
 
 use crate::lp::clock;
 use crate::lp::gpio::{self, InputSignal, OutputSignal, Pull};
-use crate::regs::{
-    LP_CK_EN_LP_UART, LP_RST_EN_LP_UART, LP_UART_CONF0_BIT_NUM_SHIFT, LP_UART_CONF0_MEM_CLK_EN,
-    LP_UART_CONF0_RXFIFO_RST, LP_UART_CONF0_STOP_BIT_NUM_SHIFT, LP_UART_CONF0_TXFIFO_RST,
-    LP_UART_CONF1_CLK_EN, LP_UART_STATUS_RX_CNT_SHIFT, LP_UART_STATUS_TX_CNT_SHIFT, lp_peri,
-    lp_uart,
+use esp32p4_pac::{
+    LP_PERI, LP_UART,
+    lp_peri::{ClkEn, ResetEn},
+    lp_uart::{ClkdivSync, Conf0Sync, Fifo, Status},
 };
 
 /// The UART's FIFO count fields are five bits wide, so the driver treats
 /// sixteen entries as "full enough" whatever the real depth is.
 const FIFO_HEADROOM: u32 = 16;
+
+fn uart() -> &'static esp32p4_pac::lp_uart::RegisterBlock {
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    unsafe { &*LP_UART::PTR }
+}
 
 /// One LP UART, 8N1.
 pub struct LpUart {
@@ -35,38 +39,58 @@ impl LpUart {
     ///
     /// Passing the same pin for both loops the port back through that pad.
     pub fn new(tx_pin: u8, rx_pin: u8) -> Self {
-        clock::enable();
-        let peri = lp_peri();
-        peri.clk_en.set(LP_CK_EN_LP_UART);
-        peri.reset_en.set(LP_RST_EN_LP_UART);
-        peri.reset_en.clear(LP_RST_EN_LP_UART);
-
-        let uart = lp_uart();
-        // Both gates: `LP_PERI` above gates the block, `CONF1.CLK_EN` and
-        // `CONF0.MEM_CLK_EN` gate the register file and the FIFO memories.
-        uart.conf1.write(LP_UART_CONF1_CLK_EN);
-        uart.conf0.write(LP_UART_CONF0_MEM_CLK_EN);
-        uart.conf0.modify(|v| {
-            v | (3 << LP_UART_CONF0_BIT_NUM_SHIFT) | (1 << LP_UART_CONF0_STOP_BIT_NUM_SHIFT)
-        });
-        uart.conf0
-            .modify(|v| v | LP_UART_CONF0_RXFIFO_RST | LP_UART_CONF0_TXFIFO_RST);
-        uart.conf0
-            .modify(|v| v & !(LP_UART_CONF0_RXFIFO_RST | LP_UART_CONF0_TXFIFO_RST));
-        // No glitch filter: the reset value can swallow the first bits of a
-        // frame when the divider is still the reset one.
-        uart.rx_filt.write(0);
-        uart.int_ena.write(0);
-        uart.int_clr.write(u32::MAX);
-
+        let mut uart = Self::enable();
         gpio::route_output_pad(tx_pin);
         gpio::route_input_pad(rx_pin, Pull::Up);
         gpio::connect_output(tx_pin, OutputSignal::UartTxd);
         gpio::connect_input(InputSignal::UartRxd, rx_pin);
-
-        let mut uart = Self { baud: 0 };
         uart.set_baudrate(115_200);
         uart
+    }
+
+    /// Enables the peripheral with the LP IO MUX direct route: GPIO14 is
+    /// `LP_UART_TXD_PAD` and GPIO15 `LP_UART_RXD_PAD`, no matrix involved.
+    ///
+    /// This is the path ESP-IDF uses by default; comparing it against
+    /// [`new`](Self::new) tells a matrix problem apart from a UART one.
+    pub fn new_direct() -> Self {
+        let mut uart = Self::enable();
+        gpio::route_direct_output(14);
+        gpio::route_direct_input(15, Pull::Up);
+        uart.set_baudrate(115_200);
+        uart
+    }
+
+    /// Clocks and resets the block and sets 8N1, leaving the pads alone.
+    fn enable() -> Self {
+        clock::enable();
+        // SAFETY: fixed MMIO blocks.
+        let peri = unsafe { &*LP_PERI::PTR };
+        peri.clk_en.modify_bits(|v| v | ClkEn::CK_EN_LP_UART);
+        peri.reset_en.modify_bits(|v| v | ResetEn::RST_EN_LP_UART);
+        peri.reset_en.modify_bits(|v| v & !ResetEn::RST_EN_LP_UART);
+
+        let uart = uart();
+        // `CONF1.CLK_EN` (bit 21) reads as "the block runs" but setting it
+        // stops the port dead on v3.2, with or without hardware flow control;
+        // the reset value 0 is what the working configuration has. Only the
+        // FIFO memory gate in `CONF0` is needed.
+        uart.conf1.write_bits(0);
+        uart.conf0_sync.write_bits(Conf0Sync::MEM_CLK_EN);
+        uart.conf0_sync.modify_bits(|v| {
+            v | (3 << Conf0Sync::BIT_NUM_OFFSET) | (1 << Conf0Sync::STOP_BIT_NUM_OFFSET)
+        });
+        uart.conf0_sync
+            .modify_bits(|v| v | Conf0Sync::RXFIFO_RST | Conf0Sync::TXFIFO_RST);
+        uart.conf0_sync
+            .modify_bits(|v| v & !(Conf0Sync::RXFIFO_RST | Conf0Sync::TXFIFO_RST));
+        // No glitch filter: the reset value can swallow the first bits of a
+        // frame when the divider is still the reset one.
+        uart.rx_filt.write_bits(0);
+        uart.int_ena.write_bits(0);
+        uart.int_clr.write_bits(u32::MAX);
+
+        Self { baud: 0 }
     }
 
     /// Sets the baud rate against the current `LP_PERI_CLK`.
@@ -77,7 +101,9 @@ impl LpUart {
         let scaled = (u64::from(source) << 4) / u64::from(baud);
         let integer = (scaled >> 4) as u32;
         let fraction = (scaled & 0xf) as u32;
-        lp_uart().clkdiv.write((fraction << 20) | (integer & 0xfff));
+        uart().clkdiv_sync.write_bits(
+            (fraction << ClkdivSync::CLKDIV_FRAG_OFFSET) | (integer & ClkdivSync::CLKDIV_MASK),
+        );
         self.baud = baud;
         (source << 4) / scaled.max(1) as u32
     }
@@ -90,27 +116,27 @@ impl LpUart {
     /// Connects the transmitter to the receiver inside the peripheral, which
     /// checks the clock and the divider without any pad being involved.
     pub fn set_loopback(&mut self, enabled: bool) {
-        let uart = lp_uart();
+        let uart = uart();
         if enabled {
-            uart.conf0.set(1 << 12);
+            uart.conf0_sync.modify_bits(|v| v | Conf0Sync::LOOPBACK);
         } else {
-            uart.conf0.clear(1 << 12);
+            uart.conf0_sync.modify_bits(|v| v & !Conf0Sync::LOOPBACK);
         }
     }
 
     /// The raw `LP_UART_STATUS` word, for diagnostics.
     pub fn status_raw(&self) -> u32 {
-        lp_uart().status.read()
+        uart().status.read_bits()
     }
 
     /// Bytes waiting in the receive FIFO.
     pub fn buffered(&self) -> u32 {
-        (lp_uart().status.read() >> LP_UART_STATUS_RX_CNT_SHIFT) & 0x1f
+        (uart().status.read_bits() & Status::RXFIFO_CNT_MASK) >> Status::RXFIFO_CNT_OFFSET
     }
 
     /// Bytes waiting to leave through the transmit FIFO.
     pub fn pending(&self) -> u32 {
-        (lp_uart().status.read() >> LP_UART_STATUS_TX_CNT_SHIFT) & 0x1f
+        (uart().status.read_bits() & Status::TXFIFO_CNT_MASK) >> Status::TXFIFO_CNT_OFFSET
     }
 
     /// Writes one byte, waiting for room.
@@ -118,7 +144,7 @@ impl LpUart {
         while self.pending() >= FIFO_HEADROOM {
             core::hint::spin_loop();
         }
-        lp_uart().fifo.write(u32::from(byte));
+        uart().fifo.write_bits(u32::from(byte));
     }
 
     /// Writes a buffer.
@@ -148,7 +174,7 @@ impl LpUart {
         if self.buffered() == 0 {
             return None;
         }
-        Some(lp_uart().fifo.read() as u8)
+        Some((uart().fifo.read_bits() & Fifo::RXFIFO_RD_BYTE_MASK) as u8)
     }
 
     /// Reads up to `buf.len()` bytes, waiting for each one.
@@ -163,7 +189,7 @@ impl LpUart {
                 }
                 core::hint::spin_loop();
             }
-            *slot = lp_uart().fifo.read() as u8;
+            *slot = (uart().fifo.read_bits() & Fifo::RXFIFO_RD_BYTE_MASK) as u8;
         }
         buf.len()
     }

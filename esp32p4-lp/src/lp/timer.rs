@@ -5,15 +5,22 @@
 //! external crystal or ~150 kHz from the RC oscillator), so this is a
 //! wall-clock timer, not a cycle counter.
 //!
-//! Comparator 0 is the one wired to the LP core: `LP_TIMER_LP_INT_RAW` bit 31
-//! goes to interrupt id 27. The comparator fires once per target, so a
-//! periodic tick has to re-arm from its handler.
+//! Two details cost time on the board: `BUF0` is a snapshot that only moves
+//! when the `UPDATE` command (bit 28, not bit 0) runs, and comparator 0 only
+//! fires while `TAR_EN0` is set.
+
+use esp32p4_pac::{
+    LP_AON_CLKRST, LP_TIMER,
+    lp_aon_clkrst::LpAonclkrstLpRstEn,
+    lp_timer::{LpIntClr, LpIntEna, MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
+};
 
 use crate::lp::clock;
-use crate::regs::{
-    LP_AON_RST_EN_LP_TIMER, LP_TIMER_CLK_EN, LP_TIMER_INT_LP, LP_TIMER_UPDATE_CMD, lp_aon_clk,
-    lp_timer,
-};
+
+fn timer() -> &'static esp32p4_pac::lp_timer::RegisterBlock {
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    unsafe { &*LP_TIMER::PTR }
+}
 
 /// The LP timer.
 pub struct LpTimer;
@@ -22,47 +29,76 @@ impl LpTimer {
     /// Resets the block and leaves it counting.
     pub fn new() -> Self {
         clock::enable();
-        let rst = &lp_aon_clk().rst_en;
-        rst.set(LP_AON_RST_EN_LP_TIMER);
-        rst.clear(LP_AON_RST_EN_LP_TIMER);
+        // SAFETY: a fixed MMIO block.
+        let rst = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_rst_en;
+        rst.modify_bits(|v| v | LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_TIMER);
+        rst.modify_bits(|v| v & !LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_TIMER);
 
-        let timer = lp_timer();
-        timer.date.set(LP_TIMER_CLK_EN);
-        timer.int_clr.write(u32::MAX);
-        timer.lp_int_clr.write(u32::MAX);
-        timer.lp_int_ena.write(0);
+        let timer = timer();
+        timer
+            .date
+            .modify_bits(|v| v | esp32p4_pac::lp_timer::Date::CLK_EN);
+        timer.int_clr.write_bits(u32::MAX);
+        timer.lp_int_clr.write_bits(u32::MAX);
+        timer.lp_int_ena.write_bits(0);
+        Self
+    }
+
+    /// A handle that does not touch the block.
+    ///
+    /// [`new`](Self::new) pulses the reset, which must not happen from an
+    /// interrupt handler that re-arms the comparator.
+    pub const fn handle() -> Self {
         Self
     }
 
     /// The 48-bit count.
+    ///
+    /// `BUF0` is a snapshot, not the live counter: it only changes when the
+    /// `UPDATE` command runs, so every read latches first.
     pub fn now(&self) -> u64 {
-        let timer = lp_timer();
-        let low = timer.buf0_low.read();
-        let high = timer.buf0_high.read();
+        let timer = timer();
+        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        for _ in 0..8 {
+            core::hint::spin_loop();
+        }
+        let low = timer.main_buf0_low.read_bits() & MainBuf0Low::MAIN_TIMER_BUF0_LOW_MASK;
+        let high = timer.main_buf0_high.read_bits() & MainBuf0High::MAIN_TIMER_BUF0_HIGH_MASK;
         (u64::from(high) << 32) | u64::from(low)
     }
 
     /// Arms comparator 0 for `ticks` from now and enables its interrupt.
     pub fn alarm_in(&self, ticks: u64) {
         let target = self.now().wrapping_add(ticks);
-        let timer = lp_timer();
-        timer.tar0_low.write(target as u32);
-        timer.tar0_high.write((target >> 32) as u32);
-        timer.update.write(LP_TIMER_UPDATE_CMD);
-        timer.int_clr.write(u32::MAX);
-        timer.lp_int_clr.write(u32::MAX);
-        timer.lp_int_ena.set(LP_TIMER_INT_LP);
+        let timer = timer();
+        let low_mask = Tar0Low::MAIN_TIMER_TAR_LOW0_MASK;
+        let high_mask = Tar0High::MAIN_TIMER_TAR_HIGH0_MASK;
+        timer.tar0_low.write_bits((target as u32) & low_mask);
+        timer
+            .tar0_high
+            .write_bits((((target >> 32) as u32) & high_mask) | Tar0High::MAIN_TIMER_TAR_EN0);
+        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        timer.int_clr.write_bits(u32::MAX);
+        timer.lp_int_clr.write_bits(u32::MAX);
+        timer
+            .lp_int_ena
+            .modify_bits(|v| v | LpIntEna::MAIN_TIMER_LP_INT_ENA);
     }
 
     /// Disables comparator 0's interrupt.
     pub fn disarm(&self) {
-        lp_timer().lp_int_ena.clear(LP_TIMER_INT_LP);
-        lp_timer().lp_int_clr.write(u32::MAX);
+        let timer = timer();
+        timer
+            .lp_int_ena
+            .modify_bits(|v| v & !LpIntEna::MAIN_TIMER_LP_INT_ENA);
+        timer.lp_int_clr.write_bits(LpIntClr::MAIN_TIMER_LP_INT_CLR);
     }
 
     /// Clears the comparator 0 flag.
     pub fn clear_interrupt(&self) {
-        lp_timer().lp_int_clr.write(LP_TIMER_INT_LP);
+        timer()
+            .lp_int_clr
+            .write_bits(LpIntClr::MAIN_TIMER_LP_INT_CLR);
     }
 }
 

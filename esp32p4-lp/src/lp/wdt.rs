@@ -8,11 +8,21 @@
 //! unlock key while they are written and the key has to be removed again,
 //! otherwise a stray write can silently disarm the watchdog.
 
-use crate::lp::clock;
-use crate::regs::{
-    LP_AON_RST_EN_LP_WDT, LP_WDT_CLK_EN, LP_WDT_EN, LP_WDT_INT_STAGE0, LP_WDT_STG0_SHIFT,
-    LP_WDT_WKEY_UNLOCK, lp_aon_clk, lp_wdt,
+use esp32p4_pac::{
+    LP_AON_CLKRST, LP_WDT,
+    lp_aon_clkrst::LpAonclkrstLpRstEn,
+    lp_wdt::{Config0, Config1, Date, Feed, IntClr, IntEna, IntRaw},
 };
+
+use crate::lp::clock;
+
+/// Key that unlocks `CONFIG0..4` in `WPROTECT`.
+const WKEY_UNLOCK: u32 = 0x50d8_3aa1;
+
+fn wdt() -> &'static esp32p4_pac::lp_wdt::RegisterBlock {
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    unsafe { &*LP_WDT::PTR }
+}
 
 /// The LP watchdog.
 pub struct LpWdt;
@@ -22,44 +32,46 @@ impl LpWdt {
     /// `stage0_ticks` LP slow-clock ticks.
     pub fn new(stage0_ticks: u32) -> Self {
         clock::enable();
-        let rst = &lp_aon_clk().rst_en;
-        rst.set(LP_AON_RST_EN_LP_WDT);
-        rst.clear(LP_AON_RST_EN_LP_WDT);
+        // SAFETY: a fixed MMIO block.
+        let rst = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_rst_en;
+        rst.modify_bits(|v| v | LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_WDT);
+        rst.modify_bits(|v| v & !LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_WDT);
 
-        let wdt = lp_wdt();
-        wdt.date.set(LP_WDT_CLK_EN);
-        wdt.wprotect.write(LP_WDT_WKEY_UNLOCK);
+        let wdt = wdt();
+        wdt.date.modify_bits(|v| v | Date::CLK_EN);
+        wdt.wprotect.write_bits(WKEY_UNLOCK);
         // Stage 0: interrupt. Stages 1..3: off.
-        wdt.config0.write(LP_WDT_EN | (1 << LP_WDT_STG0_SHIFT));
-        wdt.config1.write(stage0_ticks);
-        wdt.wprotect.write(0);
-        wdt.int_clr.write(u32::MAX);
-        wdt.int_ena.set(LP_WDT_INT_STAGE0);
-        wdt.feed.write(1);
+        wdt.config0
+            .write_bits(Config0::WDT_EN | (1 << Config0::WDT_STG0_OFFSET));
+        wdt.config1
+            .write_bits(stage0_ticks & Config1::WDT_STG0_HOLD_MASK);
+        wdt.wprotect.write_bits(0);
+        wdt.int_clr.write_bits(u32::MAX);
+        wdt.int_ena.modify_bits(|v| v | IntEna::LP_WDT_INT_ENA);
+        wdt.feed.write_bits(Feed::FEED);
         Self
     }
 
     /// Reloads the counter.
     pub fn feed(&self) {
-        lp_wdt().feed.write(1);
+        wdt().feed.write_bits(Feed::FEED);
     }
 
     /// Clears the stage 0 flag.
     pub fn clear_interrupt(&self) {
-        lp_wdt().int_clr.write(u32::MAX);
+        wdt().int_clr.write_bits(IntClr::LP_WDT_INT_CLR);
     }
 
     /// Whether stage 0 fired.
     pub fn fired(&self) -> bool {
-        lp_wdt().int_raw.read() & LP_WDT_INT_STAGE0 != 0
+        wdt().int_raw.read_bits() & IntRaw::LP_WDT_INT_RAW != 0
     }
 
     /// Stops the watchdog.
     pub fn disable(&self) {
-        let wdt = lp_wdt();
-        wdt.date.set(LP_WDT_CLK_EN);
-        wdt.wprotect.write(LP_WDT_WKEY_UNLOCK);
-        wdt.config0.clear(LP_WDT_EN);
-        wdt.wprotect.write(0);
+        let wdt = wdt();
+        wdt.wprotect.write_bits(WKEY_UNLOCK);
+        wdt.config0.modify_bits(|v| v & !Config0::WDT_EN);
+        wdt.wprotect.write_bits(0);
     }
 }

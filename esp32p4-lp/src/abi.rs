@@ -5,7 +5,7 @@
 //!
 //! | Field | Writer |
 //! |-------|--------|
-//! | `magic`, `version`, `state`, `heartbeat`, `wake_count`, `fault_cause`, `fault_pc`, `result`, `slot0..15` | LP core |
+//! | `magic`, `version`, `state`, `heartbeat`, `wake_count`, `fault_cause`, `fault_pc`, `result`, `slot0..19` | LP core |
 //! | `cmd`, `arg0`, `arg1` | HP core |
 //!
 //! The ESP32-P4 only guarantees cross-core *atomic* accesses on L2 SRAM, not on
@@ -30,7 +30,7 @@ pub const LP_MAX_IMAGE_LEN: usize = LP_SHARED_ADDR - LP_IMAGE_BASE;
 /// Version written by the LP image into [`LpShared`].
 pub const LP_ABI_VERSION: u32 = 1;
 /// Number of diagnostic slots an LP image can leave for the HP side.
-pub const LP_SHARED_SLOTS: usize = 16;
+pub const LP_SHARED_SLOTS: usize = 20;
 /// Offset of the first diagnostic slot.
 const SLOTS_OFFSET: usize = 48;
 /// Written by the LP image once it reaches its `main`.
@@ -280,14 +280,14 @@ impl LpShared {
     /// several measurements behind instead of one summary word.
     #[inline]
     pub fn slot(self, index: usize) -> u32 {
-        assert!(index < LP_SHARED_SLOTS, "only 16 diagnostic slots exist");
+        assert!(index < LP_SHARED_SLOTS, "only 20 diagnostic slots exist");
         self.read(SLOTS_OFFSET + 4 * index)
     }
 
     /// Diagnostic slot setter, for the LP image.
     #[inline]
     pub fn set_slot(self, index: usize, value: u32) {
-        assert!(index < LP_SHARED_SLOTS, "only 16 diagnostic slots exist");
+        assert!(index < LP_SHARED_SLOTS, "only 20 diagnostic slots exist");
         self.write(SLOTS_OFFSET + 4 * index, value)
     }
 

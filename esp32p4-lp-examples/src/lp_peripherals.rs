@@ -17,6 +17,8 @@
 //! | 4 | I2C: `1` NACK, `2` other error, `3` acknowledged |
 //! | 5 | LP timer: comparator matches counted |
 //! | 6 | LP watchdog: stage 0 interrupts counted |
+//! | 16 | UART through GPIO14/15 on the IO MUX direct route |
+//! | 17 | I2C idle levels, bit 0 = SCL, bit 1 = SDA |
 
 #![no_std]
 #![no_main]
@@ -31,10 +33,12 @@ use esp32p4_lp::lp::timer::LpTimer;
 use esp32p4_lp::lp::uart::LpUart;
 use esp32p4_lp::lp::wdt::LpWdt;
 
-const GPIO_PIN: u8 = 6;
-const LOOP_PIN: u8 = 8;
-const I2C_SCL_PIN: u8 = 10;
-const I2C_SDA_PIN: u8 = 11;
+/// Single pad used for both GPIO read-back and the edge interrupt.
+const GPIO_PIN: u8 = 5;
+/// Single pad used for both UART TXD and RXD on the matrix route.
+const LOOP_PIN: u8 = 6;
+const I2C_SCL_PIN: u8 = 3;
+const I2C_SDA_PIN: u8 = 4;
 
 static GPIO_EDGES: AtomicU32 = AtomicU32::new(0);
 static TIMER_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -45,9 +49,14 @@ fn on_gpio() {
     GPIO_EDGES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Period of the timer tick, in LP slow-clock counts.
+const TIMER_PERIOD: u64 = 500;
+
 fn on_timer() {
-    let timer = LpTimer::new();
+    // A comparator fires once; a periodic tick has to re-arm from the handler.
+    let timer = LpTimer::handle();
     timer.clear_interrupt();
+    timer.alarm_in(TIMER_PERIOD);
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -76,10 +85,13 @@ pub extern "C" fn main() -> ! {
     shared.set_slot(8, uart_pad);
     shared.set_slot(9, uart_status);
     shared.set_heartbeat(3);
-    let (i2c_result, i2c_raw) = check_i2c();
+    let (i2c_result, i2c_raw, i2c_idle) = check_i2c();
     shared.set_slot(4, i2c_result);
     shared.set_slot(10, i2c_raw);
+    shared.set_slot(17, i2c_idle);
     shared.set_heartbeat(4);
+    shared.set_slot(16, check_uart_direct());
+    shared.set_heartbeat(7);
     let (timer_ticks, timer_delta) = check_timer();
     shared.set_slot(5, timer_ticks);
     shared.set_slot(11, timer_delta);
@@ -89,11 +101,13 @@ pub extern "C" fn main() -> ! {
 
     // Register read-back: tells a driver bug apart from a write the hardware
     // never took.
-    let regs = esp32p4_lp::regs::lp_uart();
-    shared.set_slot(12, regs.conf0.read());
-    shared.set_slot(13, regs.conf1.read());
-    shared.set_slot(14, regs.clkdiv.read());
-    shared.set_slot(15, esp32p4_lp::regs::lp_peri().clk_en.read());
+    // SAFETY: fixed MMIO blocks, and this image owns the LP peripherals.
+    let uart = unsafe { &*esp32p4_lp::esp32p4_pac::LP_UART::PTR };
+    shared.set_slot(12, uart.conf0_sync.read_bits());
+    shared.set_slot(13, uart.conf1.read_bits());
+    shared.set_slot(14, uart.clkdiv_sync.read_bits());
+    let peri = unsafe { &*esp32p4_lp::esp32p4_pac::LP_PERI::PTR };
+    shared.set_slot(15, peri.clk_en.read_bits());
 
     // Tell the HP side every slot is filled.
     shared.set_result(1);
@@ -183,17 +197,40 @@ fn check_uart() -> (u32, u32, u32) {
     (internal, external, status)
 }
 
+/// Loops the UART back through GPIO14/GPIO15 on the IO MUX direct route.
+fn check_uart_direct() -> u32 {
+    let mut uart = LpUart::new_direct();
+    uart.write(&[0x3c]);
+    uart.flush();
+    let mut received = [0u8; 1];
+    if uart.read(&mut received) == 1 {
+        u32::from(received[0])
+    } else {
+        0x100
+    }
+}
+
+/// The SCL/SDA levels with nothing driving them: bit 0 = SCL, bit 1 = SDA.
+fn i2c_idle_level() -> u32 {
+    let pins = gpio::input_level();
+    let scl = (pins >> I2C_SCL_PIN) & 1;
+    let sda = (pins >> I2C_SDA_PIN) & 1;
+    scl | (sda << 1)
+}
+
 /// Probes one address: an empty bus must NACK it without timing out.
 ///
 /// `(result, raw interrupt flags)`.
-fn check_i2c() -> (u32, u32) {
+fn check_i2c() -> (u32, u32, u32) {
     let mut i2c = LpI2c::new(I2C_SCL_PIN, I2C_SDA_PIN, 100_000);
+    // After `new`, so the pads and the pull-ups are in place.
+    let idle = i2c_idle_level();
     let result = match i2c.write(0x50, &[]) {
         Err(I2cError::Nack) => 1,
         Err(_) => 2,
         Ok(()) => 3,
     };
-    (result, i2c.raw_interrupts())
+    (result, i2c.raw_interrupts(), idle)
 }
 
 /// Counts comparator 0 matches after arming it.
@@ -204,7 +241,7 @@ fn check_timer() -> (u32, u32) {
     interrupt::register(TIMER_IRQ, on_timer);
     let timer = LpTimer::new();
     let before = timer.now();
-    timer.alarm_in(2);
+    timer.alarm_in(TIMER_PERIOD);
     interrupt::enable(TIMER_IRQ);
     interrupt::enable_global();
 

@@ -1,30 +1,123 @@
 //! LP pins: one LP IO MUX pad behind the LP GPIO matrix.
 //!
 //! A pin can be driven two ways. The LP GPIO peripheral's own output register
-//! is the "simple GPIO" route: `LP_GPIO_FUNCn_OUT_SEL = 32` plus the enable
-//! bit, and reading `LP_GPIO_IN` gives the pad back. The other way is one of
-//! the 14 peripheral signals the matrix carries (TRM table 10.13-1), which is
-//! how the UART, I2C, SPI and I2S reach a pad.
+//! is the "simple GPIO" route: `FUNCn_OUT_SEL = 32` plus the enable bit, and
+//! reading `LP_GPIO_IN` gives the pad back. The other way is one of the 14
+//! peripheral signals the matrix carries (TRM table 10.13-1), which is how the
+//! UART, I2C, SPI and I2S reach a pad.
 //!
 //! Two pad bits are easy to miss. `LP_PAD_MUX_SEL` has to select the LP GPIO
 //! matrix (1); with it at 0 the pad belongs to the HP GPIO block. And the
 //! input path stays off unless `LP_PAD_FUN_IE` is set, so a pin configured
 //! without it reads as 0 whatever the matrix selects.
+//!
+//! Everything here is indexed by pin number, which the PAC cannot express: it
+//! spells every `PINn`/`FUNCn`/`PADn` register out as a separate field. The
+//! per-register bit definitions come from the PAC; the offsets that turn a pin
+//! number into a register are checked against the PAC layout at compile time
+//! with `offset_of!`, so a wrong stride fails the build instead of the board.
 
 use core::marker::PhantomData;
 
-use crate::regs::{
-    LP_CK_EN_LP_IOMUX, LP_GPIO_COUNT, LP_GPIO_IN_SEL_ONE, LP_GPIO_IN_SEL_SHIFT,
-    LP_GPIO_IN_SEL_ZERO, LP_GPIO_INPUTS, LP_GPIO_OE_SEL, LP_GPIO_OUT_SEL_GPIO,
-    LP_GPIO_OUT_SEL_SHIFT, LP_PAD_DRV_SHIFT, LP_PAD_FUN_IE, LP_PAD_MUX_SEL, LP_PAD_RDE, LP_PAD_RUE,
-    LP_PIN_INT_TYPE_MASK, LP_PIN_INT_TYPE_SHIFT, LP_PIN_PAD_DRIVER, lp_gpio, lp_io_mux, lp_peri,
+use esp32p4_pac::common::VolatileCell;
+use esp32p4_pac::{
+    LP_GPIO, LP_IO_MUX, LP_PERI,
+    lp_gpio::{self, Func0InSelCfg, Func0OutSelCfg, Pin0},
+    lp_io_mux::{self, Pad0},
+    lp_peri::ClkEn,
 };
 
 /// Number of LP pins: GPIO0..GPIO15.
-pub const COUNT: usize = LP_GPIO_COUNT;
+pub const COUNT: usize = 16;
+
+/// Offset of `LP_GPIO_PIN0` inside the LP GPIO block.
+const PIN_BASE: usize = 0x34;
+/// Offset of `LP_GPIO_FUNC0_IN_SEL_CFG`.
+const FUNC_IN_BASE: usize = 0x74;
+/// Offset of `LP_GPIO_FUNC0_OUT_SEL_CFG`.
+const FUNC_OUT_BASE: usize = 0xf4;
+/// Offset of `LP_IOMUX_PAD0`.
+const PAD_BASE: usize = 0x08;
+/// Offset of `LP_GPIO_IN`. The SVD leaves this register unnamed, so the PAC has
+/// no field for it; `PIN0` at 0x34 right after it anchors the offset.
+const IN_REG: usize = 0x30;
+
+const _: () = assert!(core::mem::offset_of!(lp_gpio::RegisterBlock, pin0) == PIN_BASE);
+const _: () = assert!(core::mem::offset_of!(lp_gpio::RegisterBlock, pin15) == PIN_BASE + 4 * 15);
+const _: () =
+    assert!(core::mem::offset_of!(lp_gpio::RegisterBlock, func0_in_sel_cfg) == FUNC_IN_BASE);
+const _: () = assert!(
+    core::mem::offset_of!(lp_gpio::RegisterBlock, func13_in_sel_cfg) == FUNC_IN_BASE + 4 * 13
+);
+const _: () =
+    assert!(core::mem::offset_of!(lp_gpio::RegisterBlock, func0_out_sel_cfg) == FUNC_OUT_BASE);
+const _: () = assert!(
+    core::mem::offset_of!(lp_gpio::RegisterBlock, func15_out_sel_cfg) == FUNC_OUT_BASE + 4 * 15
+);
+const _: () = assert!(core::mem::offset_of!(lp_io_mux::RegisterBlock, pad0) == PAD_BASE);
+const _: () = assert!(core::mem::offset_of!(lp_io_mux::RegisterBlock, pad15) == PAD_BASE + 4 * 15);
+
+/// `LP_GPIO_FUNCn_OUT_SEL` value that routes the output register to the pad.
+pub const OUT_SEL_GPIO: u32 = 32;
+
+/// `LP_GPIO_FUNCn_IN_SEL` value that reads a constant 0.
+pub const IN_SEL_ZERO: u32 = 16;
+/// `LP_GPIO_FUNCn_IN_SEL` value that reads a constant 1.
+pub const IN_SEL_ONE: u32 = 24;
 
 /// `LP_IOMUX_PADn_FUN_SEL` value that routes the pad to LP GPIO.
 const FUN_GPIO: u32 = 1;
+
+fn gpio() -> &'static lp_gpio::RegisterBlock {
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    unsafe { &*LP_GPIO::PTR }
+}
+
+fn iomux() -> &'static lp_io_mux::RegisterBlock {
+    // SAFETY: a fixed MMIO block.
+    unsafe { &*LP_IO_MUX::PTR }
+}
+
+/// A `u32` register at `offset` from a block base.
+///
+/// # Safety
+///
+/// `offset` must be inside the block and 4-byte aligned.
+#[inline(always)]
+unsafe fn at(base: *const u8, offset: usize) -> &'static VolatileCell<u32> {
+    // SAFETY: guaranteed by the caller and the `offset_of!` assertions above.
+    unsafe { &*(base.add(offset) as *const VolatileCell<u32>) }
+}
+
+#[inline(always)]
+fn input_reg() -> &'static VolatileCell<u32> {
+    // SAFETY: 0x30 is LP_GPIO_IN, see the PIN0 assertion below.
+    unsafe { at(LP_GPIO::PTR as *const u8, IN_REG) }
+}
+
+#[inline(always)]
+fn pin_reg(pin: u8) -> &'static VolatileCell<u32> {
+    // SAFETY: 0x34 + 4 * 15 is the last PIN register, see the assertions.
+    unsafe { at(LP_GPIO::PTR as *const u8, PIN_BASE + 4 * pin as usize) }
+}
+
+#[inline(always)]
+fn func_in_reg(index: u8) -> &'static VolatileCell<u32> {
+    // SAFETY: 0x74 + 4 * 13 is the last input select.
+    unsafe { at(LP_GPIO::PTR as *const u8, FUNC_IN_BASE + 4 * index as usize) }
+}
+
+#[inline(always)]
+fn func_out_reg(pin: u8) -> &'static VolatileCell<u32> {
+    // SAFETY: 0xf4 + 4 * 15 is the last output select.
+    unsafe { at(LP_GPIO::PTR as *const u8, FUNC_OUT_BASE + 4 * pin as usize) }
+}
+
+#[inline(always)]
+fn pad_reg(pin: u8) -> &'static VolatileCell<u32> {
+    // SAFETY: 0x08 + 4 * 15 is PAD15.
+    unsafe { at(LP_IO_MUX::PTR as *const u8, PAD_BASE + 4 * pin as usize) }
+}
 
 /// Pad pull resistor.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +149,6 @@ pub enum Drive {
 /// no per-pin interrupt enable, so a pin's status bit goes straight to
 /// `LP_GPIO_INTR` and `LP_INTR.STATUS`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
 pub enum Event {
     /// The pin never raises an interrupt.
     Disabled = 0,
@@ -159,29 +251,38 @@ pub struct LpPin<M> {
 pub type LpOutput = LpPin<Output>;
 
 fn blocks() {
-    lp_peri().clk_en.set(LP_CK_EN_LP_IOMUX);
-    lp_gpio().clk_en.write(1);
-    lp_io_mux().clk_en.write(1);
+    // SAFETY: fixed MMIO blocks.
+    let peri = unsafe { &*LP_PERI::PTR };
+    peri.clk_en.modify_bits(|v| v | ClkEn::CK_EN_LP_IOMUX);
+    gpio().clk_en.write_bits(1);
+    iomux().clk_en.write_bits(1);
 }
 
-/// Configures the pad itself.
 fn configure_pad(pin: u8, pull: Pull, drive: Drive, input: bool) {
-    let iomux = lp_io_mux();
-    iomux.pad[pin as usize].modify(|v| {
-        let mut v = v & !(LP_PAD_RDE | LP_PAD_RUE | LP_PAD_FUN_IE | LP_PAD_MUX_SEL);
-        v |= LP_PAD_MUX_SEL | ((drive as u32) << LP_PAD_DRV_SHIFT);
-        v |= match pull {
-            Pull::Floating => 0,
-            Pull::Up => LP_PAD_RUE,
-            Pull::Down => LP_PAD_RDE,
-        };
-        if input {
-            v |= LP_PAD_FUN_IE;
-        }
-        v
-    });
-    // The function select is always LP GPIO here; the matrix picks the signal.
-    iomux.pad[pin as usize].modify(|v| (v & !(0b11 << 5)) | (FUN_GPIO << 5));
+    configure_pad_function(pin, pull, drive, input, FUN_GPIO);
+}
+
+/// Configures the pad with an explicit `FUN_SEL`: 1 is LP GPIO (the matrix
+/// picks the signal), 0 is the pad's LP IO MUX function — for GPIO14/15 that
+/// is LP UART TXD/RXD.
+fn configure_pad_function(pin: u8, pull: Pull, drive: Drive, input: bool, fun_sel: u32) {
+    let clear = Pad0::REG_PAD0_RDE
+        | Pad0::REG_PAD0_RUE
+        | Pad0::REG_PAD0_FUN_IE
+        | Pad0::REG_PAD0_MUX_SEL
+        | Pad0::REG_PAD0_FUN_SEL_MASK
+        | Pad0::REG_PAD0_DRV_MASK;
+    let pull_bits = match pull {
+        Pull::Floating => 0,
+        Pull::Up => Pad0::REG_PAD0_RUE,
+        Pull::Down => Pad0::REG_PAD0_RDE,
+    };
+    let mut value = (drive as u32) << Pad0::REG_PAD0_DRV_OFFSET;
+    value |= pull_bits | Pad0::REG_PAD0_MUX_SEL | (fun_sel << Pad0::REG_PAD0_FUN_SEL_OFFSET);
+    if input {
+        value |= Pad0::REG_PAD0_FUN_IE;
+    }
+    pad_reg(pin).modify_bits(|v| (v & !clear) | value);
 
     // Clear any event the pad raised while it was being reconfigured.
     clear_interrupt(pin);
@@ -200,15 +301,17 @@ impl LpPin<Output> {
     /// Configures `pin` as a push-pull output with an explicit drive strength
     /// and pull.
     pub fn with_config(pin: u8, drive: Drive, pull: Pull) -> Self {
+        assert!((pin as usize) < COUNT, "LP GPIO only has pins 0..=15");
         blocks();
         configure_pad(pin, pull, drive, false);
         // Simple GPIO output: the matrix takes LP_GPIO_OUT and the enable bit
         // is the output enable.
-        let gpio = lp_gpio();
-        gpio.func_out_sel[pin as usize]
-            .write((LP_GPIO_OUT_SEL_GPIO << LP_GPIO_OUT_SEL_SHIFT) | LP_GPIO_OE_SEL);
-        gpio.out_w1tc.write(1 << pin);
-        gpio.enable_w1ts.write(1 << pin);
+        func_out_reg(pin).write_bits(
+            (OUT_SEL_GPIO << Func0OutSelCfg::REG_GPIO_FUNC0_OUT_SEL_OFFSET)
+                | Func0OutSelCfg::REG_GPIO_FUNC0_OE_SEL,
+        );
+        gpio().out_w1tc.write_bits(1 << pin);
+        gpio().enable_w1ts.write_bits(1 << pin);
         Self {
             pin,
             _mode: PhantomData,
@@ -222,12 +325,12 @@ impl LpPin<Output> {
 
     /// Drives the pin high.
     pub fn set_high(&mut self) {
-        lp_gpio().out_w1ts.write(1 << self.pin);
+        gpio().out_w1ts.write_bits(1 << self.pin);
     }
 
     /// Drives the pin low.
     pub fn set_low(&mut self) {
-        lp_gpio().out_w1tc.write(1 << self.pin);
+        gpio().out_w1tc.write_bits(1 << self.pin);
     }
 
     /// Drives `high` or `low`.
@@ -241,7 +344,7 @@ impl LpPin<Output> {
 
     /// Reads back the output register.
     pub fn is_high(&self) -> bool {
-        lp_gpio().out.read() & (1 << self.pin) != 0
+        gpio().out.read_bits() & (1 << self.pin) != 0
     }
 
     /// Flips the output level.
@@ -255,13 +358,13 @@ impl LpPin<Output> {
 
     /// Releases the output and turns the pin into an input.
     pub fn into_input(self, pull: Pull) -> LpPin<Input> {
-        lp_gpio().enable_w1tc.write(1 << self.pin);
+        gpio().enable_w1tc.write_bits(1 << self.pin);
         LpPin::<Input>::new(self.pin, pull)
     }
 
     /// Turns the pin into an open-drain output with a pull-up.
     pub fn into_open_drain(self) -> LpPin<OpenDrain> {
-        lp_gpio().pin[self.pin as usize].set(LP_PIN_PAD_DRIVER);
+        pin_reg(self.pin).modify_bits(|v| v | Pin0::REG_GPIO_PIN0_PAD_DRIVER);
         LpPin::<OpenDrain> {
             pin: self.pin,
             _mode: PhantomData,
@@ -280,18 +383,18 @@ impl LpPin<OpenDrain> {
 
     /// Releases the line (the pull-up brings it high).
     pub fn set_high(&mut self) {
-        lp_gpio().out_w1ts.write(1 << self.pin);
+        gpio().out_w1ts.write_bits(1 << self.pin);
     }
 
     /// Pulls the line low.
     pub fn set_low(&mut self) {
-        lp_gpio().out_w1tc.write(1 << self.pin);
+        gpio().out_w1tc.write_bits(1 << self.pin);
     }
 
     /// The pad level, which is not the output register while another device
     /// holds the line.
     pub fn is_high(&self) -> bool {
-        lp_gpio().input.read() & (1 << self.pin) != 0
+        input_reg().read_bits() & (1 << self.pin) != 0
     }
 }
 
@@ -318,21 +421,20 @@ impl LpPin<Input> {
 
     /// The pad level.
     pub fn is_high(&self) -> bool {
-        lp_gpio().input.read() & (1 << self.pin) != 0
+        input_reg().read_bits() & (1 << self.pin) != 0
     }
 
     /// Sets the condition that raises the pin's interrupt.
     pub fn set_event(&mut self, event: Event) {
-        let gpio = lp_gpio();
-        let pin = self.pin as usize;
-        gpio.pin[pin]
-            .modify(|v| (v & !LP_PIN_INT_TYPE_MASK) | ((event as u32) << LP_PIN_INT_TYPE_SHIFT));
+        let offset = Pin0::REG_GPIO_PIN0_INT_TYPE_OFFSET;
+        let mask = Pin0::REG_GPIO_PIN0_INT_TYPE_MASK;
+        pin_reg(self.pin).modify_bits(|v| (v & !mask) | ((event as u32) << offset));
         clear_interrupt(self.pin);
     }
 
     /// Whether this pin's interrupt status bit is set.
     pub fn event_pending(&self) -> bool {
-        lp_gpio().status.read() & (1 << self.pin) != 0
+        gpio().status.read_bits() & (1 << self.pin) != 0
     }
 
     /// Clears this pin's interrupt status bit.
@@ -351,7 +453,7 @@ impl LpPin<Analog> {
     pub fn new(pin: u8) -> Self {
         blocks();
         configure_pad(pin, Pull::Floating, Drive::I5, false);
-        lp_gpio().enable_w1tc.write(1 << pin);
+        gpio().enable_w1tc.write_bits(1 << pin);
         Self {
             pin,
             _mode: PhantomData,
@@ -361,38 +463,32 @@ impl LpPin<Analog> {
 
 /// Clears `pin`'s interrupt status bit.
 pub fn clear_interrupt(pin: u8) {
-    lp_gpio().status_w1tc.write(1 << pin);
+    gpio().status_w1tc.write_bits(1 << pin);
+}
+
+/// The raw `LP_GPIO_IN` word: one live pad level per pin.
+pub fn input_level() -> u32 {
+    input_reg().read_bits()
 }
 
 /// The raw `LP_GPIO_STATUS` bits, one per pin.
 pub fn interrupt_status() -> u32 {
-    lp_gpio().status.read()
+    gpio().status.read_bits()
 }
 
 /// Routes matrix input `signal` to `pin`.
 pub fn connect_input(signal: InputSignal, pin: u8) {
-    assert!(
-        (signal as usize) < LP_GPIO_INPUTS,
-        "invalid LP input signal"
-    );
-    blocks();
-    lp_gpio().func_in_sel[signal as usize]
-        .modify(|v| (v & !(0x3f << LP_GPIO_IN_SEL_SHIFT)) | ((pin as u32) << LP_GPIO_IN_SEL_SHIFT));
+    let offset = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_OFFSET;
+    let mask = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_MASK;
+    func_in_reg(signal as u8).modify_bits(|v| (v & !mask) | ((pin as u32) << offset));
 }
 
 /// Drives matrix input `signal` with a constant level instead of a pin.
 pub fn connect_input_const(signal: InputSignal, high: bool) {
-    assert!(
-        (signal as usize) < LP_GPIO_INPUTS,
-        "invalid LP input signal"
-    );
-    let value = if high {
-        LP_GPIO_IN_SEL_ONE
-    } else {
-        LP_GPIO_IN_SEL_ZERO
-    };
-    lp_gpio().func_in_sel[signal as usize]
-        .modify(|v| (v & !(0x3f << LP_GPIO_IN_SEL_SHIFT)) | (value << LP_GPIO_IN_SEL_SHIFT));
+    let offset = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_OFFSET;
+    let mask = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_MASK;
+    let value = if high { IN_SEL_ONE } else { IN_SEL_ZERO };
+    func_in_reg(signal as u8).modify_bits(|v| (v & !mask) | (value << offset));
 }
 
 /// Routes matrix output `signal` to `pin`.
@@ -401,33 +497,15 @@ pub fn connect_input_const(signal: InputSignal, high: bool) {
 /// controller releases SDA between bytes and a UART leaves TXD driven.
 pub fn connect_output(pin: u8, signal: OutputSignal) {
     blocks();
-    lp_gpio().func_out_sel[pin as usize].write((signal as u32) << LP_GPIO_OUT_SEL_SHIFT);
+    func_out_reg(pin).write_bits((signal as u32) << Func0OutSelCfg::REG_GPIO_FUNC0_OUT_SEL_OFFSET);
 }
 
 /// Returns `pin` to the simple GPIO output route.
 pub fn connect_output_gpio(pin: u8) {
-    lp_gpio().func_out_sel[pin as usize]
-        .write((LP_GPIO_OUT_SEL_GPIO << LP_GPIO_OUT_SEL_SHIFT) | LP_GPIO_OE_SEL);
-}
-
-/// Holds `pin` at its current level through a low-power state.
-pub fn set_hold(pin: u8, hold: bool) {
-    let iomux = lp_io_mux();
-    if hold {
-        iomux.hold.set(1 << pin);
-    } else {
-        iomux.hold.clear(1 << pin);
-    }
-}
-
-/// Enables the pad's input hysteresis.
-pub fn set_hysteresis(pin: u8, enabled: bool) {
-    let iomux = lp_io_mux();
-    if enabled {
-        iomux.hys.set(1 << pin);
-    } else {
-        iomux.hys.clear(1 << pin);
-    }
+    func_out_reg(pin).write_bits(
+        (OUT_SEL_GPIO << Func0OutSelCfg::REG_GPIO_FUNC0_OUT_SEL_OFFSET)
+            | Func0OutSelCfg::REG_GPIO_FUNC0_OE_SEL,
+    );
 }
 
 /// Configures `pin` as a pad for a peripheral output: matrix function, no
@@ -442,4 +520,41 @@ pub fn route_output_pad(pin: u8) {
 pub fn route_input_pad(pin: u8, pull: Pull) {
     blocks();
     configure_pad(pin, pull, Drive::I20, true);
+}
+
+/// Routes `pin` through the LP IO MUX direct function 0 instead of the matrix.
+///
+/// Only GPIO14 and GPIO15 have a peripheral on function 0: LP UART TXD and
+/// RXD. Every other pad's function 0 is LP GPIO.
+pub fn route_direct_output(pin: u8) {
+    blocks();
+    configure_pad_function(pin, Pull::Floating, Drive::I20, false, 0);
+}
+
+/// Like [`route_direct_output`], with the input path on.
+pub fn route_direct_input(pin: u8, pull: Pull) {
+    blocks();
+    configure_pad_function(pin, pull, Drive::I20, true, 0);
+}
+
+/// Holds `pin` at its current level through a low-power state.
+pub fn set_hold(pin: u8, hold: bool) {
+    let iomux = iomux();
+    let bit = 1 << pin;
+    if hold {
+        iomux.lp_pad_hold.modify_bits(|v| v | bit);
+    } else {
+        iomux.lp_pad_hold.modify_bits(|v| v & !bit);
+    }
+}
+
+/// Enables the pad's input hysteresis.
+pub fn set_hysteresis(pin: u8, enabled: bool) {
+    let iomux = iomux();
+    let bit = 1 << pin;
+    if enabled {
+        iomux.lp_pad_hys.modify_bits(|v| v | bit);
+    } else {
+        iomux.lp_pad_hys.modify_bits(|v| v & !bit);
+    }
 }

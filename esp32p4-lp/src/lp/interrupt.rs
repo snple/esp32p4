@@ -13,10 +13,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::regs::{
-    LP_INTR_ST_ADC, LP_INTR_ST_GPIO, LP_INTR_ST_HP, LP_INTR_ST_I2C, LP_INTR_ST_MAILBOX,
-    LP_INTR_ST_TIMER, LP_INTR_ST_UART, LP_INTR_ST_WDT, lp_intr,
-};
+use esp32p4_pac::{LP_INTR, lp_intr::Status};
 
 /// LP CPU interrupt id of the UART (TRM table 5.4-1).
 pub const UART: u8 = 7;
@@ -44,14 +41,14 @@ static HANDLERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
 /// Status bits of `LP_INTR.STATUS` (SVD order) paired with their interrupt id.
 const SOURCES: [(u32, u8); 8] = [
-    (LP_INTR_ST_UART, UART),
-    (LP_INTR_ST_I2C, I2C),
-    (LP_INTR_ST_GPIO, GPIO),
-    (LP_INTR_ST_ADC, ADC),
-    (LP_INTR_ST_MAILBOX, MAILBOX),
-    (LP_INTR_ST_TIMER, TIMER),
-    (LP_INTR_ST_WDT, WDT),
-    (LP_INTR_ST_HP, HP),
+    (Status::LP_UART_INTR_ST, UART),
+    (Status::LP_I2C_INTR_ST, I2C),
+    (Status::LP_GPIO_INTR_ST, GPIO),
+    (Status::LP_ADC_INTR_ST, ADC),
+    (Status::MB_LP_INTR_ST, MAILBOX),
+    (Status::LP_TIMER_REG_0_INTR_ST, TIMER),
+    (Status::LP_WDT_INTR_ST, WDT),
+    (Status::HP_INTR_ST, HP),
 ];
 
 /// Installs `handler` for interrupt `id`.
@@ -64,7 +61,8 @@ pub fn register(id: u8, handler: fn()) {
 
 /// Reads `LP_INTR.STATUS`, the sources currently asserted.
 pub fn pending() -> u32 {
-    lp_intr().status.read()
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    unsafe { (&*LP_INTR::PTR).status.read_bits() }
 }
 
 /// Enables interrupt `id`.

@@ -25,6 +25,10 @@
 
 #![no_std]
 
+/// The register definitions this crate builds on, re-exported so an LP image
+/// can reach a register the drivers do not wrap without a second dependency.
+pub use esp32p4_pac;
+
 pub mod abi;
 pub mod regs;
 

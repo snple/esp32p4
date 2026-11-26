@@ -139,6 +139,12 @@ fn main() -> ! {
     check("lp watchdog", shared.slot(6) >= 1, || {
         defmt::info!("fires = {}", shared.slot(6))
     });
+    check("uart direct loop", shared.slot(16) == 0x3c, || {
+        defmt::info!("byte = {:#04x}", shared.slot(16))
+    });
+    check("i2c idle high", shared.slot(17) == 0x3, || {
+        defmt::info!("levels = {:#04b}", shared.slot(17))
+    });
 
     defmt::info!(
         "uart regs: conf0 = {:#010x}, conf1 = {:#010x}, clkdiv = {:#010x}, lp_peri clk_en = {:#010x}",
