@@ -2242,16 +2242,25 @@ always-on 慢时钟）、外设自己的门控（`LP_UART_CONF1.CLK_EN`、
 | GPIO 边沿 → 中断 handler 计数 | 通过（`mie` 按中断 ID 使能后才通） |
 | LP 看门狗阶段 0 中断 | 通过 |
 | LP TIMER 比较器 0 周期中断 | 通过（三次匹配后 handler 重新武装） |
+| LP UART 内部 loopback（`CONF0.LOOPBACK`） | 通过 |
+| LP UART 矩阵输出：TXD 空闲为高，发 `0x00` 时拉低（回读 pad） | 通过 |
+| LP UART 经矩阵收发（GPIO6↔GPIO7 短接，3 字节帧） | 通过，可重复 |
 | LP UART 走 IO MUX 直连（GPIO14↔GPIO15 短接） | 通过，可重复 |
 | I2C 空闲电平（上拉后 SCL/SDA 为高） | 通过 |
-| LP UART 经矩阵（TXD/RXD 各一个 pad） | 只在专用的 pad 对上才可靠；板上只有 14/15 短接，复用会与 IO MUX 直连功能冲突，因此只报告字节、不计判定 |
-| LP UART 内部 loopback | 读到 `0x00` 或超时，与 pad 路径的正确字节不同；只作诊断 |
 | LP I2C `probe` | **未通过**：`TRANS_START`、`BYTE_TRANS_DONE`、`DET_START` 都出现，但没有 `NACK` 也没有 `TRANS_COMPLETE`，FSM 在地址字节后停住 |
 
-引脚相关的经验：早先"UART 不工作"是**引脚问题**——GPIO8 在这块板上没有引出，
-同一 pad 自环当然失败。换成 GPIO5/6 后矩阵路径立即通过；GPIO14/15 的 IO MUX
-直连路径在短接后也通过。所以 `LP_UART_CONF1.CLK_EN`（bit 21）不是必需的：置位后
-端口直接停摆，保持复位值 0 才是可用配置（`CONF0.MEM_CLK_EN` 才是 FIFO 需要的门控）。
+UART 矩阵路径曾经一直不通，根因是**漏了 `SIGn_IN_SEL`**：TRM 10.4.7.1 的第一步就
+要求置位它，外设才会从矩阵取输入；不清零它时外设读的是自己的 IO MUX 直连输入，
+所以直连路径能通、矩阵路径永远收不到。两者互斥——`LpUart::new_direct` 会显式清掉
+`SIG_IN_SEL`。
+
+`LP_UART_CONF1.CLK_EN`（bit 21）不是必需的：名字像是"打开时钟"，但置 1 会让端口
+直接停摆，保持复位值 0 才是可用配置；`CONF0.MEM_CLK_EN` 才是 FIFO 需要的门控。
+
+把 TXD 和 RXD 短接后，端口会收到自己发出的每一个字节，所以每一步测量前都要清接收
+FIFO。`clear_rx` 用软件排空而不是脉冲 `RXFIFO_RST`：该位由外设自己的时钟采样，两次
+紧邻的读-改-写照常会"置位又清零"而硬件根本没看到，旧字节就留在 FIFO 里，表现为读到
+上一帧的 `0x00`。
 
 LP TIMER 曾经失败，原因不在时钟而在**中断组选错**：TRM 19.6 里 `INT_RAW` 是"到达
 目标时刻 0"，`LP_INT_RAW` 是"到达目标时刻 1"；目标写在 `tar0` 却使能、读取

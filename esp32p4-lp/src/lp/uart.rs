@@ -48,15 +48,27 @@ impl LpUart {
         uart
     }
 
-    /// Enables the peripheral with the LP IO MUX direct route: GPIO14 is
-    /// `LP_UART_TXD_PAD` and GPIO15 `LP_UART_RXD_PAD`, no matrix involved.
+    /// Enables the peripheral with the LP IO MUX direct route, no matrix
+    /// involved.
     ///
-    /// This is the path ESP-IDF uses by default; comparing it against
-    /// [`new`](Self::new) tells a matrix problem apart from a UART one.
-    pub fn new_direct() -> Self {
+    /// Only GPIO14 and GPIO15 have a UART on their function 0 — `LP_UART_TXD_PAD`
+    /// and `LP_UART_RXD_PAD` (TRM table 10.15-1) — so those are the pads this
+    /// takes; passing anything else panics. This is the path ESP-IDF uses by
+    /// default, and comparing it against [`new`](Self::new) tells a matrix
+    /// problem apart from a UART one.
+    pub fn new_direct(tx_pin: u8, rx_pin: u8) -> Self {
+        assert_eq!(
+            (tx_pin, rx_pin),
+            (14, 15),
+            "LP UART only reaches pads 14/15 directly"
+        );
         let mut uart = Self::enable();
-        gpio::route_direct_output(14);
-        gpio::route_direct_input(15, Pull::Up);
+        gpio::route_direct_output(tx_pin);
+        gpio::route_direct_input(rx_pin, Pull::Up);
+        // The direct function is what the peripheral reads once `SIG_IN_SEL` is
+        // clear; leaving it set keeps the receiver on the matrix.
+        gpio::connect_input_const(InputSignal::UartRxd, false);
+        gpio::disconnect_input(InputSignal::UartRxd);
         uart.set_baudrate(115_200);
         uart
     }
@@ -122,6 +134,44 @@ impl LpUart {
         } else {
             uart.conf0_sync.modify_bits(|v| v & !Conf0Sync::LOOPBACK);
         }
+    }
+
+    /// Empties the receive FIFO.
+    ///
+    /// Needed whenever the transmit line is also wired to the receive line: the
+    /// port then receives every byte it sends, and a later read would return
+    /// those instead of the expected reply.
+    ///
+    /// Reads the FIFO out rather than pulsing `RXFIFO_RST`: the reset bit is
+    /// sampled by the peripheral's own clock, and two back-to-back
+    /// read-modify-write cycles can set and clear it before it is ever seen,
+    /// which leaves the old bytes in place.
+    pub fn clear_rx(&mut self) {
+        // Let the last frame finish arriving before draining.
+        for _ in 0..4_000 {
+            core::hint::spin_loop();
+        }
+        while self.read_byte().is_some() {}
+    }
+
+    /// Reads everything the receive FIFO holds without waiting.
+    ///
+    /// Returns the number of bytes stored in `buf`; the return value can exceed
+    /// `buf.len()` when more arrived.
+    pub fn read_available(&mut self, buf: &mut [u8]) -> usize {
+        let mut count = 0;
+        while let Some(byte) = self.read_byte() {
+            if count < buf.len() {
+                buf[count] = byte;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// The raw `LP_UART_INT_RAW` word: frame, parity and overflow flags.
+    pub fn interrupt_flags(&self) -> u32 {
+        uart().int_raw.read_bits()
     }
 
     /// The raw `LP_UART_STATUS` word, for diagnostics.

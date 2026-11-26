@@ -13,7 +13,7 @@
 //! | 0 | GPIO: `1` when the pad read back high after driving it high |
 //! | 1 | GPIO: times polling `LP_GPIO_STATUS` found the pin's bit raised |
 //! | 2 | GPIO interrupt: edges counted by the handler |
-//! | 3 | UART: byte received on the internal loop-back, `0x100` when nothing arrived |
+//! | 3 | UART: byte echoed through `CONF0.LOOPBACK`, `0x100` when nothing arrived |
 //! | 4 | I2C: `1` NACK, `2` other error, `3` acknowledged |
 //! | 5 | LP timer: comparator matches counted |
 //! | 6 | LP watchdog: stage 0 interrupts counted |
@@ -21,6 +21,8 @@
 //! | 17 | I2C idle levels, bit 0 = SCL, bit 1 = SDA |
 //! | 18 | LP timer comparator flags (`LP_INT_RAW`) |
 //! | 19 | I2C `CONF_UPGATE` still set after configuration |
+//! | 12 | UART over the matrix: byte 0, byte 1, then the byte count |
+//! | 9 | UART interrupt flags (`INT_RAW`): frame/parity/overflow |
 
 #![no_std]
 #![no_main]
@@ -37,11 +39,13 @@ use esp32p4_lp::lp::wdt::LpWdt;
 
 /// Single pad used for both GPIO read-back and the edge interrupt.
 const GPIO_PIN: u8 = 5;
-/// UART pair for both routes: TXD on GPIO14, RXD on GPIO15. The IO MUX direct
-/// function and the matrix are exercised separately, and both need the two
-/// pads wired together.
-const UART_TX_PIN: u8 = 14;
-const UART_RX_PIN: u8 = 15;
+/// Matrix UART pair: TXD on GPIO6, RXD on GPIO7, wired together on the board.
+const UART_TX_PIN: u8 = 6;
+const UART_RX_PIN: u8 = 7;
+/// IO MUX direct pair: GPIO14 is `LP_UART_TXD_PAD`, GPIO15 `LP_UART_RXD_PAD`,
+/// wired together on the board.
+const UART_DIRECT_TX_PIN: u8 = 14;
+const UART_DIRECT_RX_PIN: u8 = 15;
 const I2C_SCL_PIN: u8 = 3;
 const I2C_SDA_PIN: u8 = 4;
 
@@ -85,9 +89,10 @@ pub extern "C" fn main() -> ! {
     shared.set_slot(1, status_seen);
     shared.set_slot(2, irq_edges);
     shared.set_heartbeat(2);
-    let (uart_internal, uart_pad, uart_status) = check_uart();
+    let (uart_internal, uart_txd, uart_pad_loop, uart_status) = check_uart();
     shared.set_slot(3, uart_internal);
-    shared.set_slot(8, uart_pad);
+    shared.set_slot(8, uart_txd);
+    shared.set_slot(12, uart_pad_loop);
     shared.set_slot(9, uart_status);
     shared.set_heartbeat(3);
     let (i2c_result, i2c_raw, i2c_idle, i2c_upgate) = check_i2c();
@@ -109,10 +114,6 @@ pub extern "C" fn main() -> ! {
     // Register read-back: tells a driver bug apart from a write the hardware
     // never took.
     // SAFETY: fixed MMIO blocks, and this image owns the LP peripherals.
-    let uart = unsafe { &*esp32p4_lp::esp32p4_pac::LP_UART::PTR };
-    shared.set_slot(12, uart.conf0_sync.read_bits());
-    shared.set_slot(13, uart.conf1.read_bits());
-    shared.set_slot(14, uart.clkdiv_sync.read_bits());
     let peri = unsafe { &*esp32p4_lp::esp32p4_pac::LP_PERI::PTR };
     shared.set_slot(15, peri.clk_en.read_bits());
 
@@ -174,12 +175,26 @@ fn check_gpio_interrupt() -> (u32, u32) {
     (seen, GPIO_EDGES.load(Ordering::Relaxed))
 }
 
-/// Sends one byte inside the peripheral and one over the matrix.
+/// Exercises the UART without any external wiring.
 ///
-/// `(internal_loopback_byte, pad_loopback_byte, status)`.
-fn check_uart() -> (u32, u32, u32) {
+/// `(internal, txd_levels, matrix, flags)`:
+///
+/// - `internal` is a byte echoed through `CONF0.LOOPBACK`, which proves the
+///   transmit and receive paths inside the peripheral;
+/// - `txd_levels` bit 0/1 are "TXD idles high" and "TXD went low on a `0x00`",
+///   read back through the pin's own input path, so they prove the matrix
+///   really drives the pad; bit 2/3 are the same on the pad the installed wire
+///   should reach;
+/// - `matrix` is byte 0, byte 1 and the count of a three-byte frame sent on TXD
+///   and read back on RXD through the matrix, which needs GPIO6 wired to
+///   GPIO7;
+/// - `flags` is `INT_RAW`, so a frame or overflow error is visible.
+fn check_uart() -> (u32, u32, u32, u32) {
     let mut uart = LpUart::new(UART_TX_PIN, UART_RX_PIN);
+    // 1200 baud: one bit is 33k LP cycles, so a spin loop can watch the line.
+    uart.set_baudrate(1_200);
 
+    uart.clear_rx();
     uart.set_loopback(true);
     uart.write(&[0x5a]);
     uart.flush();
@@ -190,23 +205,56 @@ fn check_uart() -> (u32, u32, u32) {
         0x100
     };
     uart.set_loopback(false);
+    // With TXD and RXD wired together the port hears its own transmission, so
+    // every step has to start from an empty receive FIFO.
+    uart.clear_rx();
 
-    uart.write(&[0xa5]);
+    // Watch both pads while a `0x00` frame goes out: bit 0/1 are TXD idling
+    // high and going low, bit 2/3 the same on the pad the wire should reach.
+    gpio::route_input_pad(UART_TX_PIN, Pull::Floating);
+    let txd = LpPin::<esp32p4_lp::lp::gpio::Input>::new(UART_TX_PIN, Pull::Floating);
+    let rxd = LpPin::<esp32p4_lp::lp::gpio::Input>::new(UART_RX_PIN, Pull::Floating);
+    let idle_high = txd.is_high();
+    let peer_high = rxd.is_high();
+    uart.write(&[0x00]);
+    let mut low_seen = false;
+    let mut peer_low_seen = false;
+    for _ in 0..200_000 {
+        low_seen |= !txd.is_high();
+        peer_low_seen |= !rxd.is_high();
+        if low_seen && peer_low_seen {
+            break;
+        }
+    }
     uart.flush();
-    let status = uart.status_raw();
-    let mut received = [0u8; 1];
-    let external = if uart.read(&mut received) == 1 {
-        u32::from(received[0])
-    } else {
-        0x100
-    };
+    let txd_levels = u32::from(idle_high)
+        | (u32::from(low_seen) << 1)
+        | (u32::from(peer_high) << 2)
+        | (u32::from(peer_low_seen) << 3);
 
-    (internal, external, status)
+    // Three bytes, so a mis-framed or repeated byte is visible in the result.
+    uart.clear_rx();
+    uart.write(&[0x11, 0x22, 0x33]);
+    uart.flush();
+    // At 1200 baud one byte takes ~8 ms, so wait for the whole frame rather
+    // than draining after the first byte arrives.
+    let mut spins = 0u32;
+    while uart.buffered() < 3 && spins < 4_000_000 {
+        spins += 1;
+    }
+    let mut received = [0u8; 8];
+    let count = uart.read_available(&mut received);
+    let flags = uart.interrupt_flags();
+    // Byte 0, byte 1, then the count.
+    let matrix =
+        u32::from(received[0]) | (u32::from(received[1]) << 8) | ((count as u32 & 0xff) << 16);
+
+    (internal, txd_levels, matrix, flags)
 }
 
 /// Loops the UART back through GPIO14/GPIO15 on the IO MUX direct route.
 fn check_uart_direct() -> u32 {
-    let mut uart = LpUart::new_direct();
+    let mut uart = LpUart::new_direct(UART_DIRECT_TX_PIN, UART_DIRECT_RX_PIN);
     uart.write(&[0x3c]);
     uart.flush();
     let mut received = [0u8; 1];

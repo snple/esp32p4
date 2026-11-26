@@ -477,18 +477,47 @@ pub fn interrupt_status() -> u32 {
 }
 
 /// Routes matrix input `signal` to `pin`.
+///
+/// `SIGn_IN_SEL` has to be set as well: without it the peripheral keeps reading
+/// its own direct input instead of the matrix, which is what TRM 10.4.7 asks
+/// for in its first step and what made a matrix UART look dead while the IO MUX
+/// direct route worked.
 pub fn connect_input(signal: InputSignal, pin: u8) {
     let offset = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_OFFSET;
     let mask = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_MASK;
-    func_in_reg(signal as u8).modify_bits(|v| (v & !mask) | ((pin as u32) << offset));
+    func_in_reg(signal as u8).modify_bits(|v| {
+        (v & !mask) | ((pin as u32) << offset) | Func0InSelCfg::REG_GPIO_SIG0_IN_SEL
+    });
+}
+
+/// Leaves `signal` on the peripheral's own IO MUX input.
+///
+/// Clears `SIGn_IN_SEL`, which is what makes the LP UART take RXD from the
+/// pad's direct function instead of the matrix.
+pub fn disconnect_input(signal: InputSignal) {
+    func_in_reg(signal as u8).modify_bits(|v| v & !Func0InSelCfg::REG_GPIO_SIG0_IN_SEL);
+}
+
+/// Reads the raw `FUNCn_IN_SEL` configuration word, for diagnostics.
+pub fn input_select(signal: InputSignal) -> u32 {
+    func_in_reg(signal as u8).read_bits()
+}
+
+/// Reads the raw `FUNCn_OUT_SEL` configuration word, for diagnostics.
+pub fn output_select(pin: u8) -> u32 {
+    func_out_reg(pin).read_bits()
 }
 
 /// Drives matrix input `signal` with a constant level instead of a pin.
+///
+/// Selects `IN_SEL_ONE`/`IN_SEL_ZERO`, which is how TRM 10.4.7.2 spells a
+/// constant level: a value outside the 0..15 pin range rather than a pad.
 pub fn connect_input_const(signal: InputSignal, high: bool) {
     let offset = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_OFFSET;
     let mask = Func0InSelCfg::REG_GPIO_FUNC0_IN_SEL_MASK;
     let value = if high { IN_SEL_ONE } else { IN_SEL_ZERO };
-    func_in_reg(signal as u8).modify_bits(|v| (v & !mask) | (value << offset));
+    func_in_reg(signal as u8)
+        .modify_bits(|v| (v & !mask) | (value << offset) | Func0InSelCfg::REG_GPIO_SIG0_IN_SEL);
 }
 
 /// Routes matrix output `signal` to `pin`.

@@ -107,16 +107,38 @@ fn main() -> ! {
             )
         },
     );
-    // The matrix route needs its own pad pair: on this board only GPIO14/15
-    // are wired together, and reusing them for the matrix test fights with the
-    // IO MUX direct function, so the byte is reported, not judged.
-    if shared.slot(8) != 0xa5 {
-        defmt::warn!(
-            "uart matrix loop reported {:#04x} (status {:#010x}); needs a dedicated pad pair",
+    // No wire is assumed: the transmit path is checked by reading the pad back.
+    check("uart internal loop", shared.slot(3) == 0x5a, || {
+        defmt::info!("internal byte = {:#04x}", shared.slot(3))
+    });
+    check("uart txd drives pad", shared.slot(8) & 0x3 == 0x3, || {
+        defmt::info!(
+            "txd levels = {:#06b} (bit0/1: pad6 idle low, bit2/3: pad7 idle low), status = {:#010x}",
             shared.slot(8),
             shared.slot(9)
+        )
+    });
+    if shared.slot(8) & 0xc != 0xc {
+        defmt::warn!(
+            "pad7 levels = {:#04b}: GPIO6 and GPIO7 are not connected",
+            (shared.slot(8) >> 2) & 0x3
         );
     }
+    // Low byte: first byte received, next byte: how many arrived.
+    let matrix = shared.slot(12);
+    check(
+        "uart matrix loop",
+        (matrix & 0xffff) == 0x2211 && (matrix >> 16) & 0xff == 3,
+        || {
+            defmt::info!(
+                "matrix bytes = {:#04x} {:#04x}, count = {}, INT_RAW = {:#010x}",
+                matrix & 0xff,
+                (matrix >> 8) & 0xff,
+                (matrix >> 16) & 0xff,
+                shared.slot(9)
+            )
+        },
+    );
     check("i2c probe", shared.slot(4) == 1, || {
         defmt::info!(
             "result = {}, int_raw = {:#06x}, conf_upgate = {}",
@@ -143,21 +165,14 @@ fn main() -> ! {
         defmt::info!("levels = {:#04b}", shared.slot(17))
     });
 
-    defmt::info!(
-        "uart regs: conf0 = {:#010x}, conf1 = {:#010x}, clkdiv = {:#010x}, lp_peri clk_en = {:#010x}",
-        shared.slot(12),
-        shared.slot(13),
-        shared.slot(14),
-        shared.slot(15)
-    );
-
     loop {
         defmt::info!(
-            "summary: gpio={} irq={} uart_int={:#04x} uart_pad={:#04x} uart_dir={:#04x} i2c={} timer={} wdt={}",
+            "summary: gpio={} irq={} uart_int={:#04x} uart_txd={:#06b} uart_mtx={:#08x} uart_dir={:#04x} i2c={} timer={} wdt={}",
             shared.slot(0),
             shared.slot(1) + shared.slot(2),
             shared.slot(3),
             shared.slot(8),
+            shared.slot(12),
             shared.slot(16),
             shared.slot(4),
             shared.slot(5),
