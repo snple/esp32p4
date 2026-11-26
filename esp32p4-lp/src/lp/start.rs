@@ -10,8 +10,6 @@
 //! `#[path]` when it is built outside Cargo's target selection, but the normal
 //! path is simply building this crate for `riscv32imac-unknown-none-elf`.
 
-use crate::abi::{LP_SHARED_ADDR, LpShared};
-
 core::arch::global_asm!(
     r#"
 /* 32 entries, one per LP interrupt id; all of them land on the trap stub. */
@@ -48,6 +46,7 @@ clear_bss:
 bss_done:
 
     la t0, _lp_vector_table
+    ori t0, t0, 1          /* vectored mode: interrupt n enters entry n */
     csrw mtvec, t0
     csrw mie, zero
     csrci mstatus, 8
@@ -58,42 +57,58 @@ after_main:
     j after_main
 .size _start, . - _start
 
-/* Every trap and interrupt enters here. Saving the caller-saved registers is
-   enough because the default handler never returns. */
+/* Every trap and interrupt enters here. The whole caller-saved set is saved
+   because an interrupt returns to the interrupted instruction; the dispatcher
+   gets `mcause` and `mepc`, and a non-zero return parks the core instead of
+   resuming. */
 .balign 4
 .global _lp_trap
 .type _lp_trap, @function
 _lp_trap:
-    addi sp, sp, -32
+    addi sp, sp, -64
     sw ra,  0(sp)
     sw t0,  4(sp)
     sw t1,  8(sp)
     sw t2, 12(sp)
-    sw a0, 16(sp)
-    sw a1, 20(sp)
-    sw a2, 24(sp)
-    sw a3, 28(sp)
+    sw t3, 16(sp)
+    sw t4, 20(sp)
+    sw t5, 24(sp)
+    sw t6, 28(sp)
+    sw a0, 32(sp)
+    sw a1, 36(sp)
+    sw a2, 40(sp)
+    sw a3, 44(sp)
+    sw a4, 48(sp)
+    sw a5, 52(sp)
+    sw a6, 56(sp)
+    sw a7, 60(sp)
+
     csrr a0, mcause
     csrr a1, mepc
-    call lp_trap_handler
+    call lp_trap_dispatch
+    bnez a0, trap_park
+
+    lw ra,  0(sp)
+    lw t0,  4(sp)
+    lw t1,  8(sp)
+    lw t2, 12(sp)
+    lw t3, 16(sp)
+    lw t4, 20(sp)
+    lw t5, 24(sp)
+    lw t6, 28(sp)
+    lw a0, 32(sp)
+    lw a1, 36(sp)
+    lw a2, 40(sp)
+    lw a3, 44(sp)
+    lw a4, 48(sp)
+    lw a5, 52(sp)
+    lw a6, 56(sp)
+    lw a7, 60(sp)
+    addi sp, sp, 64
+    mret
+
 trap_park:
     j trap_park
 .size _lp_trap, . - _lp_trap
 "#
 );
-
-/// Default trap handler: publish the cause and park the core.
-///
-/// Replacing it requires an image that does not link this module: the LP image
-/// does not use interrupts yet, so "record and stop" is the useful default. A
-/// firmware that enables LP interrupts must provide its own handler.
-#[unsafe(no_mangle)]
-pub extern "C" fn lp_trap_handler(cause: usize, epc: usize) -> ! {
-    // SAFETY: the shared window is always mapped in LP SRAM.
-    let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
-    shared.publish_fault(cause as u32, epc as u32);
-    loop {
-        // SAFETY: `wfi` is available in machine mode.
-        unsafe { core::arch::asm!("wfi") }
-    }
-}

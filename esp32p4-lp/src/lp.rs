@@ -34,8 +34,14 @@
 //! the `lp_core` example's build script, so they only need the normal `lp`
 //! module and no intermediate crate.
 
+pub mod clock;
 pub mod delay;
 pub mod gpio;
+pub mod i2c;
+pub mod interrupt;
 pub mod mailbox;
 pub mod panic;
 pub mod start;
+pub mod timer;
+pub mod uart;
+pub mod wdt;
