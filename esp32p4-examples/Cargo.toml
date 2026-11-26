@@ -14,7 +14,7 @@ default = ["defmt-usb", "net"]
 # Turns on the `defmt` log statements in the HAL and the examples. The default
 # build uses the `defmt-usb` transport; exactly one of `defmt-rtt` and
 # `defmt-usb` may be enabled.
-defmt = ["esp32p4-hal/defmt", "esp32p4-usb/defmt", "dep:defmt"]
+defmt = ["esp32p4-hal/defmt", "esp32p4-usb/defmt", "esp32p4-lp/defmt", "dep:defmt"]
 # Installs the `defmt-rtt` logger. Frames land in an RTT buffer in RAM, so only
 # a debug probe sees them: `probe-rs run --chip esp32p4 <elf>`. Used by the
 # `defmt_log` example, which is built with
@@ -35,6 +35,7 @@ esp32p4-hal.workspace = true
 esp32p4-usb.workspace = true
 esp32p4-pac.workspace = true
 esp32p4-rt.workspace = true
+esp32p4-lp = { workspace = true, features = ["defmt"] }
 defmt = { workspace = true, optional = true }
 defmt-rtt = { workspace = true, optional = true }
 
@@ -268,4 +269,9 @@ required-features = ["defmt"]
 [[bin]]
 name = "tsens"
 path = "src/tsens.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "lp_core"
+path = "src/lp_core.rs"
 required-features = ["defmt"]

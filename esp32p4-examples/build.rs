@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     // Each transport defines defmt's global logger symbols, so enabling both only
@@ -41,4 +42,70 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=memory.x");
     println!("cargo:rerun-if-changed=build.rs");
+
+    // The LP firmware is another architecture, so Cargo cannot build it as a
+    // dependency of this crate. Drive a nested Cargo instead: it uses the LP
+    // crate's own target and linker script, and a private target directory so
+    // the two builds do not fight over the same lock.
+    let images = build_lp_images(&out_dir);
+    println!("cargo:rustc-env=ESP32P4_LP_IMAGES={}", images.display());
+}
+
+/// Build every LP image and return the directory holding the ELFs.
+fn build_lp_images(out_dir: &Path) -> PathBuf {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest.parent().unwrap().to_path_buf();
+    let lp_crate = root.join("esp32p4-lp");
+    let firmware_crate = root.join("esp32p4-lp-examples");
+    let target_dir = root.join("target").join("lp-build");
+    let target = "riscv32imac-unknown-none-elf";
+
+    // Cargo only watches a directory's own mtime, so list every file: an edit
+    // to an LP source has to rebuild the image.
+    rerun_if_changed(&lp_crate.join("src"));
+    rerun_if_changed(&firmware_crate.join("src"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        lp_crate.join("lp-link.x").display()
+    );
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+    let status = Command::new(&cargo)
+        .current_dir(&root)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(firmware_crate.join("Cargo.toml"))
+        .args(["--target", target, "--bins", "--release"])
+        .args(["--config", "profile.release.debug=0"])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        // Flags meant for the HP build must not leak into the LP one.
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .unwrap_or_else(|error| panic!("cannot run {cargo} for the LP images: {error}"));
+    assert!(status.success(), "building the LP images failed");
+
+    // Keep a copy next to this crate's build output so the path is stable even
+    // if the workspace target directory moves.
+    let built = target_dir.join(target).join("release");
+    let staged = out_dir.join("lp-images");
+    fs::create_dir_all(&staged).unwrap();
+    for name in ["lp_hello", "lp_pingpong", "lp_blink"] {
+        fs::copy(built.join(name), staged.join(format!("{name}.elf"))).unwrap();
+    }
+    staged
+}
+
+fn rerun_if_changed(path: &Path) {
+    if path.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path).unwrap().filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.path());
+        for entry in entries {
+            rerun_if_changed(&entry.path());
+        }
+    } else {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }

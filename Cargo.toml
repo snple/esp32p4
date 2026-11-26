@@ -40,6 +40,7 @@ esp32p4-usb = { version = "0.3.0", path = "esp32p4-usb" }
 esp32p4-pac = { version = "0.1.0", path = "esp32p4-pac" }
 esp32p4-rt = { version = "0.1.0", path = "esp32p4-rt" }
 esp32p4-macro = { version = "0.1.0", path = "esp32p4-macro" }
+esp32p4-lp = { version = "0.1.0", path = "esp32p4-lp" }
 
 usb-stack = { version = "0.3.0", default-features = false }
 
