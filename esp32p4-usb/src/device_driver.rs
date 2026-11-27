@@ -8,9 +8,15 @@
 //!
 //! Transfers are transaction-level: one packet per [`UsbBus::write`] or
 //! [`UsbBus::read`], with a fresh transfer descriptor for each packet. That is
-//! what bulk, interrupt and control endpoints need. Isochronous endpoints are
-//! rejected at allocation time, because they additionally require per-frame
-//! toggle handling and dropping of unsent packets at the end of a frame.
+//! what bulk, interrupt, control and isochronous endpoints need.
+//!
+//! Isochronous endpoints have no handshake and no data toggle. An OUT endpoint
+//! is armed for one packet and re-armed as soon as that packet is staged, so a
+//! stream keeps running as long as [`UsbBus::poll`] is called more often than
+//! the endpoint interval; a packet that arrives while the previous one is still
+//! unread replaces it. An IN endpoint accepts one packet at a time and has to be
+//! fed again after each frame, otherwise the host simply receives nothing for
+//! that frame.
 //!
 //! # FIFOs
 //!
@@ -50,8 +56,10 @@ use crate::dwc::{
 };
 use crate::endpoint::{Direction, EndpointAddress, EndpointType};
 use crate::error::{UsbError, UsbResult};
+use crate::host::Speed;
 use crate::log::{debug, warn};
 use crate::resources::Kind;
+
 use crate::resources::{FS_TAKEN, FsResources, HS_TAKEN, HsResources, route_otg_input};
 
 /// Highest endpoint number the driver manages.
@@ -72,6 +80,11 @@ pub const MAX_ENDPOINT_PACKET_SIZE: usize = 512;
 /// still allowing, for example, two 512-byte high-speed endpoints or every
 /// full-speed endpoint at once.
 pub const OUT_STAGING_BYTES: usize = 1024;
+
+/// Largest isochronous packet the full-speed core accepts (USB 2.0 §5.8.3).
+pub const FS_MAX_ISO_PACKET_SIZE: u16 = 1023;
+/// Largest isochronous packet the high-speed core accepts.
+pub const HS_MAX_ISO_PACKET_SIZE: u16 = 1024;
 
 /// Fallback packet size for endpoint 0 when the description asks for something
 /// other than the 8/16/32/64 bytes a control endpoint supports.
@@ -149,6 +162,10 @@ macro_rules! impl_usb_bus {
             // The DWC answers the status stage at the new address, so the
             // address has to be programmed before the ZLP goes out.
             const SET_ADDRESS_BEFORE_STATUS: bool = true;
+
+            fn speed(&self) -> crate::host::Speed {
+                self.core.speed()
+            }
         }
     };
 }
@@ -247,6 +264,18 @@ impl Core {
         }
     }
 
+    /// Speed the core enumerated at, from `DSTS.EnumSpd`.
+    fn speed(&self) -> Speed {
+        if !self.kind.is_high() {
+            return Speed::Full;
+        }
+        let code = (self.dwc.read(reg::DSTS) & dsts::ENUMSPD_MASK) >> dsts::ENUMSPD_SHIFT;
+        match code {
+            0 => Speed::High,
+            _ => Speed::Full,
+        }
+    }
+
     // ── Configuration ───────────────────────────────────────────────────────
 
     fn alloc_ep(
@@ -258,13 +287,18 @@ impl Core {
         interval: u8,
     ) -> UsbResult<EndpointAddress> {
         let _ = interval;
-        if max_packet == 0 || max_packet as usize > MAX_ENDPOINT_PACKET_SIZE {
+        let packet_limit = match ep_type {
+            EndpointType::Isochronous { .. } => {
+                if self.kind.is_high() {
+                    HS_MAX_ISO_PACKET_SIZE
+                } else {
+                    FS_MAX_ISO_PACKET_SIZE
+                }
+            }
+            _ => MAX_ENDPOINT_PACKET_SIZE as u16,
+        };
+        if max_packet == 0 || max_packet > packet_limit {
             return Err(UsbError::BufferOverflow);
-        }
-        if matches!(ep_type, EndpointType::Isochronous { .. }) {
-            // Slave-mode isochronous transfers need per-frame toggle handling
-            // and packet dropping, which this driver does not implement.
-            return Err(UsbError::Unsupported);
         }
 
         let state = self.state.get_mut();
@@ -474,6 +508,12 @@ impl Core {
             }
             let mut control = if number == 0 {
                 ep0_mps_code(config.max_packet) | ep0ctl::SNAK
+            } else if is_isochronous(config.ep_type) {
+                // Isochronous endpoints have neither a handshake nor a data
+                // toggle; the core sends whatever is armed for the next frame.
+                (config.max_packet as u32 & epctl::MPS_MASK)
+                    | ep_type_bits(config.ep_type)
+                    | ((number as u32) << epctl::TXFNUM_SHIFT)
             } else {
                 (config.max_packet as u32 & epctl::MPS_MASK)
                     | ep_type_bits(config.ep_type)
@@ -493,6 +533,8 @@ impl Core {
             }
             let mut control = if number == 0 {
                 ep0_mps_code(config.max_packet)
+            } else if is_isochronous(config.ep_type) {
+                (config.max_packet as u32 & epctl::MPS_MASK) | ep_type_bits(config.ep_type)
             } else {
                 (config.max_packet as u32 & epctl::MPS_MASK)
                     | ep_type_bits(config.ep_type)
@@ -531,6 +573,16 @@ impl Core {
                     | (3 << doeptsiz0::SUPCNT_SHIFT),
             );
             dwc.set(reg::DOEPCTL0, ep0ctl::CNAK | ep0ctl::EPENA);
+        } else if is_isochronous(config.ep_type) {
+            // Slave mode moves one packet per transfer: the core waits for
+            // `DOEPTSIZ` to be reloaded before the next frame can land. Larger
+            // counts make it take fewer packets, not more.
+            let packets = 1u32;
+            dwc.write(
+                reg::doeptsiz(number),
+                ((mps * packets) & eptsiz::XFERSIZE_MASK) | (packets << eptsiz::PKTCNT_SHIFT),
+            );
+            dwc.set(reg::doepctl(number), epctl::CNAK | epctl::EPENA);
         } else {
             dwc.write(
                 reg::doeptsiz(number),
@@ -635,21 +687,51 @@ impl Core {
                     self.arm_out(state, 0);
                 }
                 grxstsp::PKTSTS_OUT_DATA if state.out_eps[number].allocated => {
-                    let start = state.out_eps[number].staging as usize;
-                    if state.out_len[number] != EMPTY
-                        || len > state.out_eps[number].max_packet as usize
-                    {
+                    let config = state.out_eps[number];
+                    let start = config.staging as usize;
+                    let iso = is_isochronous(config.ep_type);
+                    if len > config.max_packet as usize {
+                        dwc.rx_fifo().discard(len);
+                    } else if state.out_len[number] != EMPTY && !iso {
                         // The previous packet has not been handed to the stack
                         // yet; the core should not have sent another one, but
                         // dropping it keeps the FIFO moving.
                         warn!("USB: EP{} OUT overrun, packet dropped", number);
                         dwc.rx_fifo().discard(len);
-                        continue;
+                    } else {
+                        // Isochronous streams run at a fixed rate: when the
+                        // application lags behind, the newest packet wins and
+                        // the older one is dropped silently.
+                        dwc.rx_fifo()
+                            .pop(&mut state.out_pool[start..start + len], len);
+                        state.out_len[number] = len as u16;
+                        state.pending.ep_out |= 1 << number;
+                        if iso {
+                            // Arm the next frame right away: the core disables
+                            // the endpoint when the transfer finishes, and a
+                            // packet the host sends before software handles
+                            // `OUT_DONE` would have no buffer.
+                            dwc.set(reg::doepctl(number), epctl::CNAK | epctl::EPENA);
+                        }
                     }
-                    dwc.rx_fifo()
-                        .pop(&mut state.out_pool[start..start + len], len);
-                    state.out_len[number] = len as u16;
-                    state.pending.ep_out |= 1 << number;
+                }
+                grxstsp::PKTSTS_OUT_DONE
+                    if state.out_eps[number].allocated
+                        && is_isochronous(state.out_eps[number].ep_type) =>
+                {
+                    // The transfer is over and the core has disabled the
+                    // endpoint; this is the only safe moment to program the
+                    // next one (a write while it is still running is dropped).
+                    self.arm_out(state, number);
+                }
+                grxstsp::PKTSTS_ISO_OUT_OVERRUN | grxstsp::PKTSTS_ISO_OUT_ERROR
+                    if state.out_eps[number].allocated
+                        && is_isochronous(state.out_eps[number].ep_type) =>
+                {
+                    // The core already dropped the payload; re-arm for the
+                    // next frame.
+                    dwc.rx_fifo().discard(len);
+                    self.arm_out(state, number);
                 }
                 _ => {
                     // OUT transfer complete / SETUP transaction complete: the
@@ -820,7 +902,13 @@ impl Core {
         let len = state.out_len[number];
         if len == EMPTY {
             // Nothing staged: make sure the endpoint can accept the next packet.
-            self.arm_out(&state, number);
+            // Isochronous endpoints are re-armed when their packet is staged,
+            // and rewriting the transfer size while one is in flight drops it.
+            if !is_isochronous(state.out_eps[number].ep_type)
+                || self.dwc.read(reg::doepctl(number)) & epctl::EPENA == 0
+            {
+                self.arm_out(&state, number);
+            }
             return Err(UsbError::WouldBlock);
         }
 
@@ -846,6 +934,16 @@ impl Core {
         }
         let dwc = self.dwc;
         let state = self.state.borrow();
+
+        // Isochronous endpoints have no handshake, so there is nothing to
+        // stall; the class must keep the stream running instead.
+        let ep_type = match address.direction() {
+            Direction::In => state.in_eps[number].ep_type,
+            Direction::Out => state.out_eps[number].ep_type,
+        };
+        if is_isochronous(ep_type) {
+            return;
+        }
 
         match address.direction() {
             Direction::In => {
@@ -941,6 +1039,12 @@ fn ep0_mps_code(max_packet: u16) -> u32 {
         _ => ep0ctl::MPS_64,
     };
     code | ep0ctl::USBACTEP
+}
+
+/// Whether `ep_type` is isochronous.
+#[inline]
+fn is_isochronous(ep_type: EndpointType) -> bool {
+    matches!(ep_type, EndpointType::Isochronous { .. })
 }
 
 /// `EPTYPE` field for endpoints 1..=15.

@@ -42,7 +42,13 @@ esp32p4-rt = { version = "0.1.0", path = "esp32p4-rt" }
 esp32p4-macro = { version = "0.1.0", path = "esp32p4-macro" }
 esp32p4-lp = { version = "0.1.0", path = "esp32p4-lp" }
 
-usb-stack = { version = "0.3.0", default-features = false }
+usb-stack = { version = "0.4.0", default-features = false }
+
+# usb-stack 0.4.0 (UAC 2.0) is developed in its own repo and is not published
+# yet, so local builds take it from the checkout next to this one. Drop this
+# section once 0.4.0 is on crates.io; publishing ignores it anyway.
+[patch.crates-io]
+usb-stack = { path = "../../rp2350/usb-stack" }
 
 [profile.dev]
 panic = "abort"

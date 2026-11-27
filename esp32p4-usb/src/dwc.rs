@@ -318,6 +318,10 @@ pub(crate) mod grxstsp {
     pub const PKTSTS_SETUP_DONE: u32 = 0b0100;
     /// SETUP data packet received (device mode).
     pub const PKTSTS_SETUP_DATA: u32 = 0b0110;
+    /// Isochronous OUT data overrun (device mode).
+    pub const PKTSTS_ISO_OUT_OVERRUN: u32 = 0b0101;
+    /// Isochronous OUT data error; the core dropped the packet (device mode).
+    pub const PKTSTS_ISO_OUT_ERROR: u32 = 0b0111;
 
     /// IN transfer completed (host mode).
     pub const PKTSTS_IN_DONE: u32 = 0b0011;

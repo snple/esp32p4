@@ -24,6 +24,7 @@ USB、网络、DMA、PWM 和定时器。
 | `usb_serial` | 通过 USB Serial/JTAG 打印并回显，同时翻转 GPIO2（两个驱动共享 `HP_SYS_CLKRST`） |
 | `usb_cdc` | 全速 OTG（GPIO26/27）上的 CDC-ACM 虚拟串口，回显主机发来的字节 |
 | `usb_cdc_hs` | 高速 OTG（内部 UTMI+ PHY）上的 CDC-ACM，512 字节 bulk 包 |
+| `usb_uac2` | UAC 2.0 声卡：高速 OTG 的等时端点 ⇄ I2S0 ⇄ ES8311（I2C + APLL 24.576 MHz），单声道 48 kHz/16 bit 双向，主机可改音量与静音 |
 | `usb_host_hid` | 全速 OTG 作主机：枚举 USB 键盘，打印按键的 HID usage code |
 | `usb_host_hub` | 全速 OTG 作主机：枚举 HUB，端口上电/复位后枚举下游键盘并读按键 |
 | `timer` | `TIMG0` 的两路通用定时器：100 ms 周期中断闪灯，外加 1 s 的倒计时闹钟 |
@@ -298,8 +299,42 @@ bulk 包，因此同一个 `CdcAcm` 在全速和高速控制器上都能直接�
 - **与 USB Serial/JTAG 共存**：两个全速控制器分时复用两个内部 PHY，默认
   OTG FS 用 PHY2（GPIO26/27），USB Serial/JTAG 用 PHY1（GPIO24/25）；需要交换时
   调 `UsbSerialJtag::select_phy`，OTG 驱动不碰这个选择。
-- **限制**：事务级传输（一次 `read`/`write` 一个包），等时端点不支持
-  （分配时返回 `Unsupported`）——等时还需要按帧翻转 PID、丢弃未发出的包。
+- **限制**：事务级传输（一次 `read`/`write` 一个包）。等时端点按帧收发：OUT 端点
+  每收够一包就要重装 `DOEPTSIZ`，IN 端点每次写完一包等主机取走，因此
+  `poll()` 必须比端点间隔快得多——48 kHz、1 ms 一包的 UAC 声卡实测每秒约
+  10 万次轮询，即一次循环 10 µs。
+
+### UAC 2.0 声卡（`usb_uac2`）
+
+`usb-stack` 的 `device::class::uac2` 提供 Audio Class 2.0 的音频控制（AC）与
+音频流（AS）接口，本仓库的示例把它接到 ES8311 + I2S0：
+
+```text
+主机 ══ USB_OTG20（等时）══ Uac2Class ── 字节环 ── I2S0 TX ─┐
+                                                          ES8311
+主机 ══ USB_OTG20（等时）══ Uac2Class ── 字节环 ── I2S0 RX ─┘
+```
+
+- 接口：播放 `0x01 OUT`（`sync None`）+ 录音 `0x81 IN`（`async`），单声道
+  S16_LE 48 kHz，每 1 ms 一包 96 字节；`IAD` 把两个接口绑成一个功能。
+- 拓扑：`Clock Source → 播放 IT → Feature Unit（静音 + 音量）→ OT`，
+  以及 `录音 IT → OT`。Linux 的 UAC2 从不读格式描述符里的 `tSamFreq`，而是读
+  Clock Source 的 `GET_RANGE`（先读 2 字节个数，再读 `2 + 12 n`），因此范围里
+  必须给出 `48000/48000/0` 这样的单点 triplet。
+- 请求编码：UAC 2.0 用 `bRequest = 0x01/0x02` 加 IN 方向位表示
+  `GET_CUR`/`GET_RANGE`，与 UAC 1.0 的 `0x81/0x82` 不同；class 两种都接受。
+  `wIndex` 高字节是实体 ID、低字节是接口，`wValue` 是
+  `(selector << 8) | channel`。
+- 音量分辨率报 128（0.5 dB），与 ES8311 的 8 位音量寄存器一致；报 1（1/256 dB）
+  会让 Linux 警告「range 大得不像话」。
+- 采样时钟来自 APLL：24.576 MHz → MCLK 12.288 MHz（256 × fs），实测
+  12 287 998 Hz；I2S0 TX 作主、RX 从 + `share_bck_ws`，两个方向各挂一个
+  GDMA 环，软件在环和 USB 包之间做字节队列，队列饿了就补静音。
+- 已知限制：播放方向（等时 OUT）在高速下会丢约 3 % 的包，听感上是每 30 ms 左右
+  出现一次 1 ms 的空档。实测核心每秒收到 ~970 包而主机每秒提交 ~1005 包，
+  期间 `DOEPCTL.EPENA` 恒为 1、`ISO_OUT_OVERRUN` 恒为 0，说明丢包发生在核内、
+  不是软件来不及时读 FIFO；`DOEPTSIZ.PKTCNT` 只能取 1（取 2 或 4 时收到的包
+  反而更少）。录音方向每秒 1000 包无损。
 
 ### 主机模式
 

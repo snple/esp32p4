@@ -17,7 +17,7 @@
 | [`esp32p4-hal`](esp32p4-hal/) | **HAL**：时钟树、GPIO / IO MUX、UART（含 UHCI DMA）、I2C 主机/从机、SPI 主机/从机（GPSPI2/3，含 GDMA-AXI 收发）、SD 卡主机（SDHOST）、ADC、温度传感器、GDMA（GDMA-AHB 与 GDMA-AXI）与描述符链、SYSTIMER 延时/单调时钟/闹钟、定时器组与看门狗、复位、封装内 PSRAM、USB Serial/JTAG、以太网 MAC、同步 TCP/IP |
 | [`esp32p4-usb`](esp32p4-usb/) | **USB 栈**：DWC OTG 全速/高速控制器的设备模式与主机模式驱动（slave 模式、轮询）；协议层全部在跨仓库共享的 [`usb-stack`](../../rp2350/usb-stack)（设备状态机、标准请求、class、主机枚举与控制/bulk/interrupt 传输、HID 键盘） |
 | [`esp32p4-lp`](esp32p4-lp/) | **LP 核**：LP 启动代码/向量表/trap、LP GPIO 与信箱、共享内存 ABI，以及 HP 侧 `LpCore`/`LpMailbox`；LP 固件放在 [`esp32p4-lp-examples`](esp32p4-lp-examples/)（独立 workspace，目标 riscv32imac），编 HP 代码时自动构建 |
-| [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、USB HID 主机 |
+| [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、UAC 2.0 声卡、USB HID 主机 |
 | [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac`（`emac.svd`/`timg.svd`/`psram_mspi.svd`/`lp_mailbox.svd` 片段补齐厂商 SVD 缺的外设） |
 
 依赖方向是单向的：`macro` / `rt` → `pac` → `esp32p4` / `esp32p4-usb` → `examples`；
@@ -46,7 +46,7 @@ cargo run --bin blink
 - `spi` / `spi_dma` — SPI 主机/从机与 GDMA-AXI
 - `adc` / `adc_continuous` — ADC 单次、扫描与连续采样
 - `psram` / `psram_dma` — PSRAM 初始化与 DMA 语义
-- `usb_cdc` / `usb_host_hid` — USB 设备与主机
+- `usb_cdc` / `usb_uac2` / `usb_host_hid` — USB 设备（CDC-ACM、UAC 2.0 声卡）与主机
 - `emac` / `net_tcp_echo` — 以太网与 TCP/IP
 - `multicore` — 双 HP 核
 - `lp_core` — LP 核启动、心跳与信箱 ping-pong
