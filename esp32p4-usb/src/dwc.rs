@@ -784,12 +784,24 @@ impl Dwc {
         self.read(GINTSTS) & gintsts::RXFLVL != 0
     }
 
-    /// Soft-reset the core and wait until the AHB master is idle again.
+    /// Soft-reset the core and wait until the reset has finished.
+    ///
+    /// `CSftRst` self-clears on cores older than v4.20a. From v4.20a on (the
+    /// high-speed instance) it stays set and the core raises `CSftRstDone`
+    /// instead, which software has to clear together with `CSftRst`. `AHBIdle`
+    /// is set before the reset is issued and stays set, so it says nothing
+    /// about completion.
     pub(crate) fn soft_reset(&self) {
         self.set(GRSTCTL, grstctl::CS_RST);
-        // `CSftRstDone` only exists on v4.30a and later (the HS instance), so
-        // wait for the bus-idle bit that every version implements.
-        while self.read(GRSTCTL) & grstctl::AHBIDLE == 0 {
+        loop {
+            let status = self.read(GRSTCTL);
+            if status & grstctl::CS_RSTDONE != 0 {
+                self.write(GRSTCTL, (status & !grstctl::CS_RST) | grstctl::CS_RSTDONE);
+                break;
+            }
+            if status & grstctl::CS_RST == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
     }

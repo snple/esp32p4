@@ -288,6 +288,10 @@ bulk 包，因此同一个 `CdcAcm` 在全速和高速控制器上都能直接�
   `BVALID`/`VBUSVALID`/`SESSEND`，驱动把它们固定成「已上电的总线上的外设」
   电平；同时用 `GOTGCTL.BVALIDOVEN` 强制 B 会话有效（板子不把 VBUS 引到 PHY，
   总线供电的设备掉电后本来也无法工作）。
+- **核软复位**：`GRSTCTL.CSftRst` 在 v4.20a 之前的核（全速口）里自清，之后
+  （高速口）则保持置位、改由 `CSftRstDone` 报告完成并由软件清这两位。`AHBIdle`
+  在发出复位前就已经是 1，不能当完成条件——等它会让后面的 `GUSBCFG.FDMOD`
+  落在复位过程中被丢掉，`GINTSTS.CURMOD` 永远不为 0。
 - **高速口的 PHY**：需要 `HP_SYS.OTG_SUSPENDM=1` 才能检测拔插；芯片 3.0 起
   D+/D- 的 15 kΩ 下拉由软件控制（`LP_SYS + 0x204` 的 bit1/2 清零），更早的
   版本由 OTG 核自己管，写入被忽略。
