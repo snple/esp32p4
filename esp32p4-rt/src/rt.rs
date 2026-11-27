@@ -4,6 +4,10 @@
 //! assembly because they must run before Rust code may use the stack. They live
 //! here, next to [`TrapFrame`], rather than in a separate `.S` file, matching the
 //! way the other crates in this workspace keep assembly inline.
+//!
+//! `_start_trap` and [`_start_trap_rust`] are placed in the `.trap` section,
+//! which `link.x` maps to RAM: the trap path must stay reachable while the flash
+//! cache is suspended.
 
 use crate::{asm, register};
 
@@ -304,7 +308,11 @@ pub static mut TRAP_EPC: usize = 0;
 /// line and then return to the interrupted code. Exceptions have no recovery
 /// path in this minimal runtime, so they park the core with `TRAP_CAUSE` /
 /// `TRAP_EPC` left readable from a debugger.
+///
+/// Placed in `.trap`, which the linker script puts in RAM: the trap path has to
+/// be reachable while the flash cache is suspended (see `link.x`).
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".trap")]
 pub extern "C" fn _start_trap_rust(_frame: &mut TrapFrame) {
     let cause = register::mcause::read();
     let (is_interrupt, code) = crate::interrupt::decode_cause(cause);

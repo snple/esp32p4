@@ -11,10 +11,16 @@ ESP32-P4 不是“ROM 直接跳到应用”的芯片：镜像由 ESP-IDF 2nd-sta
 | 段 | 地址 | 内容 |
 |----|------|------|
 | flash segment 0 (DROM) | `0x4000_0020` | `esp_app_desc_t` + `.rodata` |
-| flash segment 1 (IROM) | `0x4000_0xxx` | `.init` + `.text` + `.trap` |
-| RAM | `0x4FF2_0000` | `.ramfunc` / `.data` / `.bss` / stack |
+| flash segment 1 (IROM) | `0x4000_0xxx` | `.init` + `.text` |
+| RAM | `0x4FF2_0000` | `.trap` / `.ramfunc` / `.data` / `.bss` / stack |
 | SPM ("TCM") | `0x3010_0000` | `.tcm.text` / `.tcm.data` |
 
+- `.trap`（中断入口 `_start_trap`、`_start_trap_rust` 和分发器）放在 RAM，
+  而不是跟着 `.text` 留在 flash：中断可能在 flash cache 挂起时到来。
+  这样进到 `#[ramfunc]`/`#[tcmfunc]` handler 的整条路径都不取 flash（只剩
+  不可能触发的边界检查 panic 分支）；`Cargo.toml` 里
+  `[profile.dev.package.esp32p4-rt] opt-level = 1` 是为了让 dev 构建也把
+  `core` 的原子包装和调试断言内联进来，否则它们会以 flash 函数的形式被调用。
 - `0x4FF0_0000..0x4FF1_FFFF` 预留给 bootloader 配置的 128 KB L2 cache。
 - RAM 顶端在 `0x4FFA_DFC0`，其上是 ROM 的 `.data`/`.bss`。
 - bootloader 会拷贝每个 RAM 段到镜像里写的加载地址；`_start` 只需要清零 `.bss`。
@@ -41,6 +47,9 @@ static SAMPLES: [u32; 64] = [0; 64];
   文档里叫 SPM。只有它不经过 cache，访问延迟两个周期，也是 CPU 复位向量地址。
 - `#[ramfunc]` 标记的函数会被补上 `#[inline(never)]`（否则内联副本仍在 flash），
   它调用的函数不跟着走，需要一起标。
+- 中断入口和分发器（`_start_trap`、`_start_trap_rust`、`dispatch`）本身就在
+  `.trap`（RAM）里，所以标了 `#[ramfunc]`/`#[tcmfunc]` 的 ISR 在 flash cache
+  挂起期间能被完整执行；未标记的 ISR 仍然要取 flash。
 - 初始化值随镜像在 flash，`link.x` 把 `.tcm.text` / `.tcm.data` 放进 `SPM` 区，
   `memory.x` 提供该区（本仓库两份 `memory.x` 已包含）。
 - [`tcm`](../esp32p4-hal/src/tcm.rs) 模块提供 `contains()`、`used_range()` 以及

@@ -74,7 +74,9 @@ pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The code still lives in the flash image; the 2nd-stage bootloader copies it
 /// to the `.ramfunc` section of the RAM region before `_start`. Call it from
 /// code that runs while the flash cache is off — an MSPI re-tune, a CPU
-/// frequency switch, or a flash operation.
+/// frequency switch, or a flash operation. The trap entry and the dispatcher
+/// are placed in RAM as well, so a marked function also works as an interrupt
+/// handler with the cache suspended.
 ///
 /// The attribute adds `#[inline(never)]`, because an inlined copy would sit in
 /// the caller's section and silently run from flash. Anything the function calls

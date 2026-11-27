@@ -6,15 +6,23 @@
  *
  * Layout:
  *   segment 0 (R)  : `.flash.appdesc` + `.rodata`  (DROM, mapped from flash)
- *   segment 1 (RX) : `.init` + `.text` + `.trap`   (IROM, mapped from flash)
- *   RAM segments   : `.ramfunc` and `.tcm.text` / `.tcm.data` (copied by the
- *                    bootloader), `.data` (copied by the bootloader),
- *                    `.bss` (zeroed here)
+ *   segment 1 (RX) : `.init` + `.text`             (IROM, mapped from flash)
+ *   RAM segments   : `.trap` (the trap entry and the dispatcher), `.ramfunc`,
+ *                    `.tcm.text` / `.tcm.data` and `.data` (all copied by the
+ *                    bootloader), `.bss` (zeroed here)
  *
  * The bootloader copies a segment to whatever load address the image names, so
- * `.ramfunc` (in `RAM`) and `.tcm.text` (in `SPM`) are ordinary RAM segments:
- * `#[ramfunc]` and `#[tcmfunc]` functions live in flash in the image and run
- * from their RAM address.
+ * `.trap` (in `RAM`), `.ramfunc` (in `RAM`) and `.tcm.text` (in `SPM`) are
+ * ordinary RAM segments: the code lives in flash in the image and runs from its
+ * RAM address.
+ *
+ * `.trap` is in RAM on purpose. A trap can arrive at any time, including while
+ * the flash cache is suspended for a flash operation or an MSPI re-tune; if the
+ * entry were mapped from flash, the first fetch of the handler would stall or
+ * fault. Keeping the entry, `_start_trap_rust` and the dispatcher in RAM means
+ * a trap reaches the handler without touching flash (bar the panic stubs of a
+ * bounds check that cannot fail), so a handler marked `#[ramfunc]` (or
+ * `#[tcmfunc]`) runs to completion with the cache still off.
  *
  * The `SPM` region is the 8 KB HP scratchpad at 0x3010_0000, which the register
  * set calls the HP TCM. `memory.x` has to define it:
@@ -65,8 +73,16 @@ SECTIONS
     {
         KEEP(*(.init))
         *(.text .text.*)
-        *(.trap .trap.*)
     } > ROM
+
+    /* Trap entry (`_start_trap`), its Rust half (`_start_trap_rust`) and the
+     * dispatcher. Placed first in RAM so that reaching a `#[ramfunc]` handler
+     * never fetches from flash: a trap can arrive while the flash cache is
+     * suspended, and this is the code every interrupt runs before any handler. */
+    .trap : ALIGN(0x100)
+    {
+        KEEP(*(.trap .trap.*))
+    } > RAM
 
     /* Functions marked `#[ramfunc]`: copied to SRAM by the bootloader, so they
      * keep running while the flash cache is suspended. */

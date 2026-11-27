@@ -28,19 +28,23 @@ ESP-IDF 2nd-stage bootloader 完成：
 
 ## Trap
 
-`_start_trap` 保存 `ra/t0-t6/a0-a7`，把栈帧指针传给
-`_start_trap_rust`。最小实现不返回：把 `mcause` / `mepc` 写入
-`TRAP_CAUSE` / `TRAP_EPC` 后 `wfi` 停住，方便调试器查看。
+`_start_trap` 保存 `ra/t0-t6/a0-a7`（带 F 扩展时再加 `fcsr` 与
+`ft0-ft11`/`fa0-fa7`），把栈帧指针传给 `_start_trap_rust`：
 
-当前 trap 入口只保存整数寄存器，不保存 FPU 寄存器；运行时也不使能中断。
-要支持可恢复中断/FPU 上下文时，需要扩展 trap frame 并保存 `f0-f31`/`fcsr`。
+- 中断：`mcause` 的低位就是 CLIC id，交给 [`dispatch`](src/interrupt.rs)
+  分发到该 CPU 中断线注册的 handler，然后 `mret` 返回；
+- 异常：没有恢复路径，把 `mcause` / `mepc` 写进 `TRAP_CAUSE` / `TRAP_EPC`
+  后 `wfi` 停住，方便调试器查看。
+
+`_start_trap`、`_start_trap_rust` 和 `dispatch` 都在 `.trap` 段，`link.x` 把它
+放进 RAM：中断可能在 flash cache 挂起（flash 写、MSPI 调频）时到来，整条
+分发路径都不该取 flash。handler 自己要在 cache 关闭时运行，需要标
+`#[ramfunc]` 或 `#[tcmfunc]`。
 
 P4 的中断控制器是 **CLIC**（48 条中断线、8 级优先级）。`_start` 把 `mtvec` 设为
-direct 模式（`MODE=0`），只用于异常；以后要开中断需要：
-
-- 配置 `mtvt` 指向 64 字节对齐的中断向量表，并把 `mtvec.MODE` 设为 3；
-- 通过中断矩阵（`INTERRUPT_CORE0/1`）把源号映射到 CLIC 线；
-- 在 `_start_trap` 里保存/恢复更多上下文（含 FPU）。
+direct 模式（`MODE=0`）：所有异常和中断都进同一个 `_start_trap`。以后若要
+硬件向量化，需要配置 `mtvt` 指向 64 字节对齐的向量表，并把 `mtvec.MODE`
+设为 3。
 
 ## 链接脚本
 
@@ -50,8 +54,9 @@ direct 模式（`MODE=0`），只用于异常；以后要开中断需要：
 - `INCLUDE memory.x`（由应用自己的 `build.rs` 提供）；
 - 段 0：`.flash.appdesc` + `.rodata`；
 - 一个 NOLOAD 间隙段（bootloader 要求 P4 镜像恰好两个 flash 段）；
-- 段 1：`.init` + `.text` + `.trap`；
-- RAM：`.data`（bootloader 拷贝）、`.bss`（`_start` 清零）、`.stack`。
+- 段 1：`.init` + `.text`；
+- RAM：`.trap`（中断入口与分发器，bootloader 拷贝）、`.data`（bootloader 拷贝）、
+  `.bss`（`_start` 清零）、`.stack`。
 
 应用侧 `memory.x` 模板（v3.0+ die）：
 

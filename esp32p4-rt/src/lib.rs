@@ -30,9 +30,11 @@
 //!
 //! - flash segment 0: `.flash.appdesc` (the `esp_app_desc_t` that espflash
 //!   requires) followed by `.rodata`
-//! - flash segment 1: `.init`, `.text` and `.trap`, separated from segment 0
-//!   by a dummy gap section
-//! - RAM: `.data` (copied by the bootloader), `.bss` (zeroed here) and stack
+//! - flash segment 1: `.init` and `.text`, separated from segment 0 by a dummy
+//!   gap section
+//! - RAM: `.trap` (the trap entry and the dispatcher, so a trap never needs the
+//!   flash cache), `.data` (copied by the bootloader), `.bss` (zeroed here) and
+//!   stack
 //!
 //! The dummy gap is required because the bootloader asserts that the image has
 //! exactly two flash segments on ESP32-P4.

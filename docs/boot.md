@@ -34,7 +34,7 @@ assert(rom_index == 2);
 所以镜像必须有 **两个** load address 位于 `0x4000_0000..0x43FF_FFFF` 的段：
 
 - DROM：app descriptor + `.rodata`
-- IROM：`.init` + `.text` + `.trap`
+- IROM：`.init` + `.text`
 
 只有 RAM 段的镜像会在 bootloader 里触发 assert。
 
@@ -113,6 +113,7 @@ L2RAM 与 L2 cache 共享这 768 KB，ROM 还占一段，**两个洞的位置由
 .rodata          ROM  紧随其后
 .drom_gap        ROM  NOLOAD，仅推进地址
 .text            ROM  下一个 0x100 边界
+.trap            RAM  bootloader 拷贝（中断入口 + 分发器）
 .ramfunc         RAM  bootloader 拷贝（#[ramfunc]）
 .tcm.text        SPM  bootloader 拷贝（#[tcmfunc]）
 .tcm.data        SPM  bootloader 拷贝（#[tcmdata]）
@@ -156,6 +157,11 @@ seg4: addr=0x4ff200c0 len=976     # RAM: 未初始化但仍需加载的数据
   `#[ramfunc]` 的函数在 flash cache 挂起时仍可执行，`#[tcmfunc]` 的走 CPU
   自己的总线、不经 cache；两者都只影响被标记的那个函数，它调用的东西仍在
   flash。
+- `.trap`：同样是 RAM segment（bootloader 拷贝），装 `_start_trap`、
+  `_start_trap_rust` 和分发器 `dispatch`。放在 flash 里的话，中断恰好落在
+  cache 挂起期间就会取指失败；放 RAM 后整条路径直到调用 handler 都不碰
+  flash（只剩边界检查失败时才会走到的 panic 分支），
+  `#[ramfunc]`/`#[tcmfunc]` 的 ISR 才真正能在 cache 关闭时跑完。
 
 如果以后把 `.data` 的 LMA 放到 flash，需要自己加 `AT > ROM` 并在 `_start`
 里拷贝；同时注意 espflash 的 `load_address()` 会把 LMA 在 flash 的段按 VMA

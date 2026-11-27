@@ -47,6 +47,15 @@ usb-stack = { version = "0.3.0", default-features = false }
 [profile.dev]
 panic = "abort"
 
+# The trap path (`_start_trap`, `_start_trap_rust`, `dispatch`) runs from RAM so
+# that a trap can be taken while the flash cache is suspended. Without
+# optimization, the compiler keeps `core`'s atomic wrappers and its debug
+# assertions out of line in flash, which would break that. Optimizing only the
+# runtime crate is enough to inline them; the application keeps `dev`'s
+# unoptimized code and full debug info.
+[profile.dev.package.esp32p4-rt]
+opt-level = 1
+
 [profile.release]
 panic = "abort"
 lto = true

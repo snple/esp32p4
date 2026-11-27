@@ -87,7 +87,10 @@ pub const fn level_byte(level: u8) -> u8 {
 }
 
 /// The level encoded in a `clicintctl` byte.
-#[inline]
+///
+/// `#[inline(always)]`, like the helpers below: [`dispatch`] runs from `.trap`
+/// in RAM and must not call into flash, which an out-of-line copy would.
+#[inline(always)]
 pub const fn level_of_byte(byte: u8) -> u8 {
     (byte >> 5) & MAX_LEVEL
 }
@@ -156,7 +159,7 @@ pub fn local_epoch() -> u32 {
 /// Which core this code is running on.
 ///
 /// `mhartid` is the hart's own id: 0 for HP core 0, 1 for HP core 1.
-#[inline]
+#[inline(always)]
 pub fn hart() -> u32 {
     let hart: u32;
     // SAFETY: reading a read-only CSR has no side effects.
@@ -168,13 +171,13 @@ pub fn hart() -> u32 {
 ///
 /// Every id — the CLINT's own software and timer interrupts as well as the 32
 /// lines fed by the peripheral matrix — has its four bytes at the same place.
-#[inline]
+#[inline(always)]
 fn id_byte(id: u32, field: usize) -> *mut u8 {
     (CLIC_INTS + id as usize * 4 + field) as *mut u8
 }
 
 /// Byte address of the CLIC word of CPU interrupt line `cpu_int`.
-#[inline]
+#[inline(always)]
 fn int_byte(cpu_int: u32, field: usize) -> *mut u8 {
     id_byte(cpu_int + FIRST_EXT_INTR_ID, field)
 }
@@ -315,7 +318,7 @@ pub fn set_level(cpu_int: u32, level: u8) {
 }
 
 /// The CLIC level programmed for `cpu_int`.
-#[inline]
+#[inline(always)]
 pub fn level(cpu_int: u32) -> u8 {
     assert!(cpu_int < CPU_INTERRUPT_COUNT, "no such CPU interrupt line");
     // SAFETY: fixed MMIO address.
@@ -425,6 +428,12 @@ pub fn is_pending(cpu_int: u32) -> bool {
 ///
 /// The id is the CLIC's own: 3 is the machine software interrupt, 7 the machine
 /// timer, and 16..=47 are the CPU interrupt lines the peripheral matrix drives.
+///
+/// Placed in `.trap` (RAM) together with the trap entry: the dispatch itself
+/// must not depend on the flash cache, so that a `#[ramfunc]` handler can be
+/// reached while it is suspended. Only what the handler itself calls needs the
+/// same treatment.
+#[unsafe(link_section = ".trap")]
 pub(crate) fn dispatch(id: u32) {
     IRQ_EPOCH.fetch_add(1, Ordering::Release);
     LOCAL_EPOCH[hart() as usize].fetch_add(1, Ordering::Release);
@@ -464,7 +473,11 @@ pub(crate) fn dispatch(id: u32) {
 }
 
 /// Decode `mcause` into `(is_interrupt, code)`.
-#[inline]
+///
+/// `#[inline(always)]` keeps this inside `_start_trap_rust`, which runs from
+/// RAM: an out-of-line copy would live in `.text` and add a flash fetch to the
+/// trap path.
+#[inline(always)]
 pub(crate) fn decode_cause(cause: usize) -> (bool, usize) {
     (cause & (1 << 31) != 0, cause & 0x0fff)
 }
