@@ -117,44 +117,32 @@ espflash save-image --chip esp32p4 \
 
 #### 双核程序与「烧不进去」的复位问题（已修复）
 
-**根因**：core 1 一跑起来就在芯片的 global reset 之外（`launch_core1` 必须先清掉
-`HP_SYS_CLKRST.HP_RST_EN0.REG_RST_EN_CORE1_GLOBAL`，否则它根本不会取指）。而在这种
-状态下，**从芯片外部请求的复位永远完成不了**：`espflash` 一直停在 `Connecting...`，
-之后每一次复位请求都会被吞掉，直到用 BOOT 键把它强制拖进下载模式。ESP-IDF 受同一
-条限制约束，它的做法是在 `esp_restart_noos()` 里先对另一个核调 `esp_cpu_reset()`
-再复位芯片。
+**根因**：`launch_core1` 要把 core1 的入口地址写进 `LP_SYS.BOOT_ADDR_HP_CORE1`，ROM 读它、跳
+过去。跳完之后这个地址**一直留在寄存器里**，而 `HP_SYS_CLKRST`（含 core1 的时钟门控和
+`REG_RST_EN_CORE1_GLOBAL`）在 always-on 域，**软件级复位（包括 USB 的 chip reset）不会清它**。
+于是每次复位之后 ROM 都会按这个残留地址把 core1 又送回**上一份固件**：core0 停在 ROM 的
+下载模式等主机同步，core1 却在跑旧代码，同步永远建立不起来 —— `espflash` 就卡在
+`Connecting...`，按 RESET 也没用（只是重跑同一份固件，core1 再次被送回去）。
 
-**HAL 的处理**：`Multicore::poll_reset_assist(&serial)`。主机要复位芯片之前约 100 ms
-会先动 DTR/RTS（`espflash` 的 `UsbJtagSerialReset` 的全部动作就是这些控制线），
-这个调用看到控制线移动就把 core 1 放回复位树，挂起的复位随即落地。三个双核示例
-（`multicore`、`multicore_queue`、`multicore_timers`）都在主循环里以 10 ms 的节拍
-调用它，**所以现在跑双核示例可以直接烧写，不用按 BOOT**（已实测：core 1 运行中直接
-`espflash flash` 连续两轮成功）。
+**修复**：core1 起来之后立刻把那个地址清 0。ROM 只在跳转那一次需要它，清掉以后复位时
+ROM 会让 core1 停在它自己的轮询循环里，不再干扰下载。ESP-IDF 的 `call_start_cpu1` 和
+esp-hal 的 core1 入口（`start_core1_init_impl`）做的正是这一件事。
 
-两点代价要知道：
+**效果**：core1 运行中可以直接 `cargo run` / `espflash flash`，不需要按 BOOT，程序里也不
+需要写任何配合代码（实测连续多轮 `multicore_queue`、`multicore_timers` ↔ `blink` 互刷全部成功）。
 
-- 一旦触发，core 1 就停了 —— 它本来就是为了让你能重新烧录；
-- **用串口终端连上这块板子也会顺便停掉 core 1**，因为打开端口同样会动 DTR/RTS。
+排查时留下的事实（都指向上面这条）：
 
-**如果你自己的双核程序没有调用它**，症状和退路是：
-
-1. 按住 **BOOT** 键，再按一下 **RESET**（ROM 直接进下载模式）；
-2. 烧任意固件（单核的 `blink` 最省事）；
-3. 再按一次 RESET，此后恢复正常。
-
-排查时实测过的对照（`espflash` 全程只停在 `Connecting...`，没有别的错误信息）：
-
-| 那一刻的状态 | 能否直接再烧 |
+| 观察 | 说明 |
 |---|---|
-| 单核示例运行中 | 能，反复烧 |
-| core 1 运行中，无协助 | 不能 |
-| core 1 运行中，已调用 `poll_reset_assist` | 能 |
-| core 1 睡在 `wfi`（静止但仍在复位域外） | 不能 |
-| core 1 已 `reset_core1()` 拉回复位 | 能 |
+| `USB_SERIAL_JTAG.CHIP_RST` 读到 `0x3` | 复位请求被硬件检测并锁存，`CHIP_RST_DIS` 也没被置位 —— **复位确实发生了**，问题在复位之后 |
+| `HP_POR_RST_BYPASS_CTRL` 全程 `0xff00ff00` | 没有任何 bypass 位被改坏 |
+| core1 睡在 `wfi` 里也烧不了 | 复位后它照样被残留地址叫起来，所以"静止"不解决问题 |
+| `reset_core1()` 之后能烧 | 那种状态下 core1 停在复位域内，ROM 不会把它拉起来 |
 
-顺带排掉的两个猜测：`HP_POR_RST_BYPASS_CTRL` 全程是复位值 `0xff00ff00`，不是我们
-改坏了某个 bypass 位；`USB_SERIAL_JTAG` 的 `DTR_CHG`/`RTS_CHG` 原始中断位能正常
-锁存，说明主机侧的控制线请求确实送到了外设，外设没有「卡死」。
+如果以后遇到**别的**工程（比如 IDF 固件、或者把 boot address 留在寄存器里的程序）烧不进去，
+退路仍然是让 ROM 抢在程序之前接管：按住 **BOOT**，按一下 **RESET**，烧一个固件，再按一次
+RESET。
 
 ### 日志怎么才能看见（选一个 logger）
 

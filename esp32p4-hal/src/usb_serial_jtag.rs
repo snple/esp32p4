@@ -73,18 +73,6 @@ const EP1_CONF_WR_DONE: u32 = 1 << 0;
 /// host that is actually polling; roughly 10 ms at the default 360 MHz clock.
 const HOST_TIMEOUT_SPINS: u32 = 1_000_000;
 
-/// A move of the host's virtual serial control lines.
-///
-/// Each field is `true` when that line changed since the last
-/// [`UsbSerialJtag::take_line_change`]; it is not the level the line holds now.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct LineChange {
-    /// DTR changed.
-    pub dtr: bool,
-    /// RTS changed.
-    pub rts: bool,
-}
-
 /// CDC-ACM serial port over the USB Serial/JTAG controller.
 pub struct UsbSerialJtag {
     usb: USB_DEVICE,
@@ -138,32 +126,6 @@ impl UsbSerialJtag {
     #[inline]
     pub fn is_rx_ready(&self) -> bool {
         self.usb.ep1_conf.usb_serial_jtag_serial_out_ep_data_avail()
-    }
-
-    /// Takes the host's latched "control lines moved" event, if there is one.
-    ///
-    /// The peripheral latches a change of DTR and of RTS in its raw interrupt
-    /// status; taking the event clears both, so each move is reported exactly
-    /// once. [`LineChange`] says which lines moved, not what level they hold.
-    ///
-    /// This is the earliest warning an application gets that the host is about
-    /// to reset the chip: `espflash` moves DTR and then RTS about 100 ms before
-    /// it asks for the reset. See
-    /// [`Multicore::poll_reset_assist`](crate::multicore::Multicore::poll_reset_assist)
-    /// for what to do with it.
-    pub fn take_line_change(&self) -> Option<LineChange> {
-        const DTR_CHG: u32 = 1 << 13;
-        const RTS_CHG: u32 = 1 << 12;
-
-        let moved = self.usb.int_raw.read_bits() & (DTR_CHG | RTS_CHG);
-        if moved == 0 {
-            return None;
-        }
-        self.usb.int_clr.write_bits(moved);
-        Some(LineChange {
-            dtr: moved & DTR_CHG != 0,
-            rts: moved & RTS_CHG != 0,
-        })
     }
 
     /// Queue one byte, returning `false` if the TX FIFO is full.
