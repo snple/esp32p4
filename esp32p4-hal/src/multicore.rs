@@ -41,6 +41,18 @@
 //! aimed at: [`signal`] pokes the other core, which takes it as an ordinary
 //! interrupt on the line it routes [`CoreId::interrupt_source`] to.
 //!
+//! The CLINT's own `msip` is the other route and needs no matrix entry:
+//! [`crate::interrupt::raise_machine_software`] writes the other core's window
+//! directly, and the runtime dispatches it as CLIC id 3 after clearing the bit.
+//! Either way the receiving core runs a handler; which one to use is a matter of
+//! whether an interrupt-matrix source is scarce.
+//!
+//! # Passing data
+//!
+//! [`Queue`] is the usual shape: one core pushes commands, the other pops them,
+//! and the producer pokes the consumer when the queue was empty. Data needs no
+//! cache maintenance — see the note on the L1 below.
+//!
 //! # Why the locks are software
 //!
 //! Unlike the ESP32, this chip has no spinlock peripheral. [`Mutex`] is a
@@ -50,6 +62,7 @@
 //! across a wait for the other core.
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -462,4 +475,123 @@ impl<T> Drop for MutexGuard<'_, T> {
 pub fn with_lock<T, R>(mutex: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
     let mut guard = mutex.lock();
     f(&mut guard)
+}
+
+/// A ring between the two cores: one side pushes, the other pops.
+///
+/// No lock is involved. `head` and `tail` are free-running counters, the payload
+/// is published with a release store and read back after an acquire load, and
+/// that is all the ordering a message needs — the two cores share one L1 data
+/// cache, so a plain store is visible to the other side as soon as the ordering
+/// allows it. `multicore_queue` checks that on hardware by passing a million
+/// sequence-numbered words with exactly this pattern.
+///
+/// One core must own [`push`](Self::push) and the other [`pop`](Self::pop):
+/// with two producers or two consumers the counters race and messages are lost.
+/// `N` slots are usable; the counters are counts rather than indices so no slot
+/// has to be wasted distinguishing full from empty.
+///
+/// The queue does not wake anybody. A core that sleeps waiting for input calls
+/// [`signal`] after pushing, and waits for
+/// [`CoreId::interrupt_source`](CoreId::interrupt_source) on its own line.
+///
+/// ```ignore
+/// static TO_CORE1: Queue<Command, 8> = Queue::new();
+///
+/// // core 0
+/// if TO_CORE1.push(Command::Start).is_ok() {
+///     multicore::signal(CoreId::Core1);
+/// }
+///
+/// // core 1, in the handler for its own line
+/// while let Some(command) = TO_CORE1.pop() {
+///     run(command);
+/// }
+/// ```
+pub struct Queue<T, const N: usize> {
+    slots: UnsafeCell<[MaybeUninit<T>; N]>,
+    /// Messages the producer has published.
+    head: AtomicUsize,
+    /// Messages the consumer has taken.
+    tail: AtomicUsize,
+}
+
+// SAFETY: `push` moves a value into the slot it owns before publishing the new
+// `head` with a release store, and `pop` takes a value only after an acquire
+// load of `head` proves the producer is done with it. Each counter has exactly
+// one writer, which is what makes the unsynchronised read-modify-write safe.
+unsafe impl<T: Send, const N: usize> Sync for Queue<T, N> {}
+
+impl<T, const N: usize> Queue<T, N> {
+    /// An empty queue, ready to be put in a `static`.
+    pub const fn new() -> Self {
+        assert!(N > 0, "a queue needs at least one slot");
+        Self {
+            slots: UnsafeCell::new([const { MaybeUninit::uninit() }; N]),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Hand `value` to the consumer, or give it back when the queue is full.
+    pub fn push(&self, value: T) -> Result<(), T> {
+        let head = self.head.load(Ordering::Relaxed);
+        if head.wrapping_sub(self.tail.load(Ordering::Acquire)) >= N {
+            return Err(value);
+        }
+        // SAFETY: only the producer writes this slot, and the consumer cannot
+        // reach it until the release store below.
+        unsafe { (*self.slots.get())[head % N].write(value) };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    /// Take the oldest message, or `None` when the producer has published
+    /// nothing new.
+    pub fn pop(&self) -> Option<T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: the acquire load above pairs with the producer's release
+        // store, so this slot holds an initialised value and the producer will
+        // not write it again until `tail` moves past it.
+        let value = unsafe { (*self.slots.get())[tail % N].assume_init_read() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(value)
+    }
+
+    /// Whether the consumer has taken everything the producer pushed.
+    pub fn is_empty(&self) -> bool {
+        self.tail.load(Ordering::Acquire) == self.head.load(Ordering::Acquire)
+    }
+
+    /// Whether the producer has filled every slot.
+    pub fn is_full(&self) -> bool {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+            >= N
+    }
+
+    /// Messages pushed but not yet popped.
+    pub fn len(&self) -> usize {
+        self.head
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
+    }
+}
+
+impl<T, const N: usize> Drop for Queue<T, N> {
+    fn drop(&mut self) {
+        // A queue in a `static` never gets here; a local one must not leak what
+        // the consumer never took.
+        while self.pop().is_some() {}
+    }
+}
+
+impl<T, const N: usize> Default for Queue<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
 }

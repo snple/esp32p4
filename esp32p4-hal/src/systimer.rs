@@ -68,14 +68,14 @@
 //! systimer.unit0.delay_ms(5);
 //! ```
 
-use core::cell::RefCell;
-
 use esp32p4_pac::SYSTIMER;
 use pastey::paste;
 
 use crate::Steal;
 use crate::delay::DelayUs;
-use crate::interrupt::{self, CpuInterrupt, HandlerSlot, Interrupt, InterruptHandler, Level};
+use crate::interrupt::{
+    self, CORES, CpuInterrupt, HandlerSlot, Interrupt, InterruptHandler, Level, Mutex,
+};
 use crate::time::{Duration, Instant};
 
 /// Counter ticks per second, for both units.
@@ -289,9 +289,14 @@ impl_unit! {
 macro_rules! impl_alarm {
     (
         $(#[$attr:meta])*
-        $Alarm:ident, $N:literal, $shim:ident, $slot:ident
+        $Alarm:ident, $N:literal, $shim:ident, $slot:ident, $line:ident
     ) => {
-        static $slot: HandlerSlot = HandlerSlot::new();
+        // One handler and one claimed line per core: the CLIC and the matrix are
+        // per hart, so the same comparator may be wired up on both cores at once
+        // and each side gets its own interrupt.
+        static $slot: [HandlerSlot; CORES] = [const { HandlerSlot::new() }; CORES];
+        static $line: [Mutex<core::cell::RefCell<Option<InterruptHandler>>>; CORES] =
+            [const { Mutex::new(core::cell::RefCell::new(None)) }; CORES];
 
         $(#[$attr])*
         ///
@@ -519,24 +524,71 @@ macro_rules! impl_alarm {
             // request bit.
             let regs = unsafe { &*SYSTIMER::PTR };
             paste! { regs.int_clr.[<trigger_target $N _int_clr>](); }
-            $slot.call();
+            $slot[interrupt::hart() as usize].call();
+        }
+
+        impl $Alarm {
+            /// Route this comparator to `line` on the calling core and run
+            /// `handler` when it fires.
+            ///
+            /// Takes the line the way [`interrupt::claim`] does, so it panics if
+            /// another driver already owns it. The alarm still has to be armed
+            /// with [`set_target`](Self::set_target) or
+            /// [`set_period`](Self::set_period), and interrupts have to be
+            /// enabled with [`interrupt::enable`](crate::interrupt::enable).
+            ///
+            /// A [`steal`](Self::steal)ed copy works here too, which is how a
+            /// second core arms its own comparator: the handler slot and the
+            /// claimed line are per core, so the two never collide.
+            pub fn claim_interrupt(&self, line: CpuInterrupt, handler: fn()) {
+                let core = interrupt::hart() as usize;
+                interrupt::free(|cs| {
+                    assert!(
+                        $line[core].borrow(cs).borrow().is_none(),
+                        "this comparator already has an interrupt handler on this core"
+                    );
+                });
+
+                $slot[core].set(handler);
+                // SAFETY: the shim acknowledges its own comparator and calls the
+                // slot above; `claim` makes sure no other driver uses the line.
+                let claimed = unsafe {
+                    paste! {
+                        interrupt::claim(Interrupt::[<SYSTIMER_TARGET $N>], line, Level::LOW, $shim)
+                    }
+                };
+                claimed.enable();
+                interrupt::free(|cs| *$line[core].borrow(cs).borrow_mut() = Some(claimed));
+                self.clear();
+                self.unmask_interrupt();
+            }
+
+            /// Mask this comparator's interrupt and give its CPU line back.
+            pub fn release_interrupt(&self) {
+                let core = interrupt::hart() as usize;
+                self.mask_interrupt();
+                $slot[core].clear();
+                // Dropping the handler unregisters the shim and frees the line.
+                interrupt::free(|cs| drop($line[core].borrow(cs).borrow_mut().take()));
+            }
+
         }
     };
 }
 
 impl_alarm! {
     /// Comparator `COMP0`.
-    Alarm0, 0, alarm0_isr, ALARM0_HANDLER
+    Alarm0, 0, alarm0_isr, ALARM0_HANDLER, ALARM0_LINE
 }
 
 impl_alarm! {
     /// Comparator `COMP1`.
-    Alarm1, 1, alarm1_isr, ALARM1_HANDLER
+    Alarm1, 1, alarm1_isr, ALARM1_HANDLER, ALARM1_LINE
 }
 
 impl_alarm! {
     /// Comparator `COMP2`.
-    Alarm2, 2, alarm2_isr, ALARM2_HANDLER
+    Alarm2, 2, alarm2_isr, ALARM2_HANDLER, ALARM2_LINE
 }
 
 /// A comparator event the ETM can route to another peripheral.
@@ -586,12 +638,6 @@ pub struct Systimer {
     pub alarm1: Alarm1,
     /// Comparator `COMP2`.
     pub alarm2: Alarm2,
-    /// The CPU line `COMP0` has claimed, if any.
-    irq0: RefCell<Option<InterruptHandler>>,
-    /// The CPU line `COMP1` has claimed, if any.
-    irq1: RefCell<Option<InterruptHandler>>,
-    /// The CPU line `COMP2` has claimed, if any.
-    irq2: RefCell<Option<InterruptHandler>>,
 }
 
 impl Systimer {
@@ -617,9 +663,6 @@ impl Systimer {
             alarm0: Alarm0::new(),
             alarm1: Alarm1::new(),
             alarm2: Alarm2::new(),
-            irq0: RefCell::new(None),
-            irq1: RefCell::new(None),
-            irq2: RefCell::new(None),
         };
 
         // A program that reset into us may have left a comparator armed and its
@@ -671,17 +714,12 @@ impl Systimer {
     /// [`Alarm0::set_target`] or [`Alarm0::set_period`], and global interrupts
     /// have to be enabled with [`interrupt::enable`].
     pub fn enable_alarm0_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        ALARM0_HANDLER.set(handler);
-        self.claim(&self.irq0, Interrupt::SYSTIMER_TARGET0, alarm0_isr, line);
-        self.alarm0.clear();
-        self.alarm0.unmask_interrupt();
+        self.alarm0.claim_interrupt(line, handler);
     }
 
     /// Masks `COMP0`'s interrupt and gives its CPU line back.
     pub fn disable_alarm0_interrupt(&self) {
-        self.alarm0.mask_interrupt();
-        self.release_line(&self.irq0);
-        ALARM0_HANDLER.clear();
+        self.alarm0.release_interrupt();
     }
 
     /// Whether `COMP0`'s interrupt is unmasked.
@@ -693,17 +731,12 @@ impl Systimer {
     ///
     /// See [`enable_alarm0_interrupt`](Self::enable_alarm0_interrupt).
     pub fn enable_alarm1_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        ALARM1_HANDLER.set(handler);
-        self.claim(&self.irq1, Interrupt::SYSTIMER_TARGET1, alarm1_isr, line);
-        self.alarm1.clear();
-        self.alarm1.unmask_interrupt();
+        self.alarm1.claim_interrupt(line, handler);
     }
 
     /// Masks `COMP1`'s interrupt and gives its CPU line back.
     pub fn disable_alarm1_interrupt(&self) {
-        self.alarm1.mask_interrupt();
-        self.release_line(&self.irq1);
-        ALARM1_HANDLER.clear();
+        self.alarm1.release_interrupt();
     }
 
     /// Whether `COMP1`'s interrupt is unmasked.
@@ -715,48 +748,17 @@ impl Systimer {
     ///
     /// See [`enable_alarm0_interrupt`](Self::enable_alarm0_interrupt).
     pub fn enable_alarm2_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        ALARM2_HANDLER.set(handler);
-        self.claim(&self.irq2, Interrupt::SYSTIMER_TARGET2, alarm2_isr, line);
-        self.alarm2.clear();
-        self.alarm2.unmask_interrupt();
+        self.alarm2.claim_interrupt(line, handler);
     }
 
     /// Masks `COMP2`'s interrupt and gives its CPU line back.
     pub fn disable_alarm2_interrupt(&self) {
-        self.alarm2.mask_interrupt();
-        self.release_line(&self.irq2);
-        ALARM2_HANDLER.clear();
+        self.alarm2.release_interrupt();
     }
 
     /// Whether `COMP2`'s interrupt is unmasked.
     pub fn alarm2_interrupt_enabled(&self) -> bool {
         self.alarm2.interrupt_enabled()
-    }
-
-    /// Takes `line` for the comparator that owns `slot`.
-    fn claim(
-        &self,
-        slot: &RefCell<Option<InterruptHandler>>,
-        source: Interrupt,
-        shim: fn(),
-        line: CpuInterrupt,
-    ) {
-        assert!(
-            slot.borrow().is_none(),
-            "this comparator already has an interrupt handler"
-        );
-
-        // SAFETY: the shim only acknowledges its comparator before calling the
-        // user's function, and `claim` makes sure no other driver uses the line.
-        let claimed = unsafe { interrupt::claim(source, line, Level::LOW, shim) };
-        claimed.enable();
-        *slot.borrow_mut() = Some(claimed);
-    }
-
-    /// Gives the line in `slot` back.
-    fn release_line(&self, slot: &RefCell<Option<InterruptHandler>>) {
-        // Dropping the handler unregisters the shim and frees the line.
-        drop(slot.borrow_mut().take());
     }
 }
 

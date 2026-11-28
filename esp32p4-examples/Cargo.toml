@@ -78,6 +78,14 @@ name = "mmu"
 path = "src/mmu.rs"
 
 [[bin]]
+name = "multicore_timers"
+path = "src/multicore_timers.rs"
+
+[[bin]]
+name = "multicore_queue"
+path = "src/multicore_queue.rs"
+
+[[bin]]
 name = "multicore"
 path = "src/multicore.rs"
 

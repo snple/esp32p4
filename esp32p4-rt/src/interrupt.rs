@@ -112,6 +112,19 @@ pub const CORES: usize = 2;
 static HANDLERS: [[AtomicUsize; CPU_INTERRUPT_COUNT as usize]; CORES] =
     [const { [const { AtomicUsize::new(0) }; CPU_INTERRUPT_COUNT as usize] }; CORES];
 
+/// Handler of the machine software interrupt, per core.
+///
+/// `msip` is a pending bit in the CLINT, core-local like the timer's comparator:
+/// each core takes its own and clears it the same way.
+static MACHINE_SOFTWARE: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; CORES];
+
+/// Base of this core's CLINT window.
+const CLINT_BASE: usize = 0x2000_0000;
+/// `msip` inside the CLINT.
+const CLINT_MSIP: usize = 0x0000;
+/// Offset of the *other* core's CLINT window (`CLINT_OTHER_CORE` in the SVD).
+const CLINT_OTHER_CORE_OFFSET: usize = 0x1_0000;
+
 /// Handler of the machine timer interrupt, per core.
 ///
 /// The CLINT is core-local like the CLIC, so each core arms its own comparator
@@ -367,6 +380,83 @@ pub fn clear_machine_timer_handler() {
     MACHINE_TIMER[hart() as usize].store(0, Ordering::Release);
 }
 
+/// Install the handler for this core's machine software interrupt.
+///
+/// `msip` is the CLINT's own pending bit, not a peripheral, so it is claimed
+/// here rather than through the line machinery. The dispatch clears the bit
+/// before calling the handler, so a handler that returns without acknowledging
+/// cannot re-enter itself.
+pub fn set_machine_software_handler(handler: fn()) {
+    MACHINE_SOFTWARE[hart() as usize].store(handler as usize, Ordering::Release);
+}
+
+/// Remove this core's machine software interrupt handler.
+pub fn clear_machine_software_handler() {
+    MACHINE_SOFTWARE[hart() as usize].store(0, Ordering::Release);
+}
+
+/// Raise the machine software interrupt of `core`.
+///
+/// Writing this core's own window pends it here; the other core's window is
+/// reachable at [`CLINT_OTHER_CORE_OFFSET`], which is how one core pokes the
+/// other without going through the interrupt matrix.
+///
+/// `msip` is a single pending bit, not a counter: raises that arrive before the
+/// target has run its handler collapse into one interrupt. Treat it as "there is
+/// something to look at", and keep that something in a place that does not
+/// collapse — the HAL's `multicore::Queue`, a counter, a flag.
+pub fn raise_machine_software(core: u32) {
+    let base = if core == hart() {
+        CLINT_BASE
+    } else {
+        CLINT_BASE + CLINT_OTHER_CORE_OFFSET
+    };
+    // SAFETY: fixed MMIO address.
+    unsafe { core::ptr::write_volatile((base + CLINT_MSIP) as *mut u32, 1) };
+}
+
+/// Clear this core's machine software interrupt request.
+pub fn clear_machine_software() {
+    // SAFETY: fixed MMIO address.
+    unsafe { core::ptr::write_volatile((CLINT_BASE + CLINT_MSIP) as *mut u32, 0) };
+}
+
+/// Whether this core's machine software interrupt is pending.
+pub fn machine_software_pending() -> bool {
+    // SAFETY: fixed MMIO address.
+    unsafe { core::ptr::read_volatile((CLINT_BASE + CLINT_MSIP) as *const u32) & 1 != 0 }
+}
+
+/// Program the CLIC level of this core's machine software interrupt.
+pub fn set_machine_software_level(level: u8) {
+    assert!(level <= MAX_LEVEL, "level out of range");
+    // SAFETY: fixed MMIO address.
+    unsafe { core::ptr::write_volatile(id_byte(MACHINE_SOFTWARE_ID, 3), level_byte(level)) };
+}
+
+/// Unmask this core's machine software interrupt.
+///
+/// Configured like the machine timer, i.e. positive level-triggered
+/// (`clicintattr.TRIG = 0`, bits `[2:1]`). That is the right shape for `msip`:
+/// the CLIC's pending bit follows the CLINT bit, so clearing `msip` in the
+/// handler is what acknowledges the interrupt. An edge configuration would make
+/// the pending bit latched and read/write instead, and a source that stays
+/// asserted would have to be un-pended by hand.
+pub fn unmask_machine_software() {
+    // SAFETY: fixed MMIO addresses. `0b11 << 6` is machine mode with `TRIG = 0`,
+    // which the reference manual defines as positive level-triggered.
+    unsafe {
+        core::ptr::write_volatile(id_byte(MACHINE_SOFTWARE_ID, 2), 0b11 << 6);
+        core::ptr::write_volatile(id_byte(MACHINE_SOFTWARE_ID, 1), 1);
+    }
+}
+
+/// Mask this core's machine software interrupt.
+pub fn mask_machine_software() {
+    // SAFETY: fixed MMIO address.
+    unsafe { core::ptr::write_volatile(id_byte(MACHINE_SOFTWARE_ID, 1), 0) };
+}
+
 /// Program the CLIC level of this core's machine timer interrupt.
 pub fn set_machine_timer_level(level: u8) {
     assert!(level <= MAX_LEVEL, "level out of range");
@@ -443,6 +533,22 @@ pub(crate) fn dispatch(id: u32) {
             let handler = MACHINE_TIMER[hart() as usize].load(Ordering::Acquire);
             if handler != 0 {
                 // SAFETY: `set_machine_timer_handler` only stores a `fn()`.
+                let handler: fn() = unsafe { core::mem::transmute(handler) };
+                handler();
+            }
+            return;
+        }
+        MACHINE_SOFTWARE_ID => {
+            // Acknowledge before calling the handler: `msip` is a pending bit and
+            // the source is level-triggered, so clearing the CLINT bit is the only
+            // acknowledgement needed — the CLIC's pending bit follows it and a
+            // handler that returned without clearing would be entered again at
+            // once.
+            // SAFETY: fixed MMIO address.
+            unsafe { core::ptr::write_volatile((CLINT_BASE + CLINT_MSIP) as *mut u32, 0) };
+            let handler = MACHINE_SOFTWARE[hart() as usize].load(Ordering::Acquire);
+            if handler != 0 {
+                // SAFETY: `set_machine_software_handler` only stores a `fn()`.
                 let handler: fn() = unsafe { core::mem::transmute(handler) };
                 handler();
             }
