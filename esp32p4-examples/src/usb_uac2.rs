@@ -44,11 +44,14 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 
 use esp32p4_hal::apll::Apll;
 use esp32p4_hal::cache;
+use esp32p4_hal::clock::ClockTree;
 use esp32p4_hal::dma::{AhbDma, Descriptor};
+use esp32p4_hal::efuse::Efuse;
 use esp32p4_hal::gpio::signal::{InputSignal, OutputSignal};
 use esp32p4_hal::gpio::{PinOps, Pins};
 use esp32p4_hal::i2c::{I2c0, I2cConfig};
 use esp32p4_hal::i2s::{ClockSource, I2s0, Slot, Standard, StandardConfig};
+use esp32p4_hal::machine_timer::MachineTimer;
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::usb_serial_jtag::UsbSerialJtag;
@@ -183,8 +186,32 @@ fn ring_read(ring: &[u8], pos: u64, out: &mut [u8]) {
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
-    let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
-    let pins = Pins::init(dp.GPIO, dp.IO_MUX, &dp.HP_SYS_CLKRST);
+
+    // ── Clock tree ──────────────────────────────────────────────────────────
+    // The bootloader leaves the CPU at a quarter of the CPLL (100 MHz). The
+    // isochronous endpoints need the loop to come back well inside a
+    // millisecond, and every cache flush around the DMA rings is four times
+    // cheaper at the top step.
+    let efuse = Efuse::init(dp.EFUSE);
+    let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
+    let boot_hz = clocks.cpu_hz();
+    let cpll_hz = clocks.sources().cpll_hz;
+    if boot_hz < cpll_hz {
+        // SAFETY: the CPLL is already at `cpll_hz` and gated on, the chain the
+        // switch builds is the top step this die supports (MEM = CPU/2, APB =
+        // CPU/4), and the flash has its own clock.
+        unsafe { clocks.set_cpu_frequency(cpll_hz / 1_000_000) };
+    }
+    let cpu_hz = clocks.cpu_hz();
+    let (clkrst, lp_clkrst) = clocks.release();
+    // `delay::micros` counts `mtime`, whose rate is the CPU clock; without this
+    // it keeps assuming the 100 MHz boot rate.
+    let _machine_timer = MachineTimer::init(cpu_hz);
+
+    let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &clkrst, &lp_clkrst);
+    defmt::info!("clock: cpu {=u32} Hz", cpu_hz);
+
+    let pins = Pins::init(dp.GPIO, dp.IO_MUX, &clkrst);
 
     // ── I2S pads ────────────────────────────────────────────────────────────
     let mut mclk = pins.pin::<13>();
@@ -200,11 +227,7 @@ fn main() -> ! {
     let _pads = (mclk, bck, ws, dsdout, asdin);
 
     // ── I2C and codec ───────────────────────────────────────────────────────
-    let i2c = I2c0::init(
-        dp.I2C0,
-        &I2cConfig::default().frequency(400_000),
-        &dp.HP_SYS_CLKRST,
-    );
+    let i2c = I2c0::init(dp.I2C0, &I2cConfig::default().frequency(400_000), &clkrst);
     let mut scl = pins.pin::<8>();
     let mut sda = pins.pin::<7>();
     scl.set_pull_up_enabled(true);
@@ -214,10 +237,10 @@ fn main() -> ! {
     let mut codec = es8311::Es8311::new(&i2c, es8311::DEFAULT_ADDRESS);
 
     // ── I2S clocks: the APLL gives an exact 12.288 MHz MCLK ─────────────────
-    let i2s = I2s0::init(dp.I2S0, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
-    let apll = Apll::enable(APLL_HZ, &dp.LP_AON_CLKRST, &dp.PMU).ok();
+    let i2s = I2s0::init(dp.I2S0, &clkrst, &lp_clkrst);
+    let apll = Apll::enable(APLL_HZ, &lp_clkrst, &dp.PMU).ok();
     if let Some(apll) = &apll {
-        i2s.set_clock_source(&dp.HP_SYS_CLKRST, ClockSource::Apll, apll.frequency_hz());
+        i2s.set_clock_source(&clkrst, ClockSource::Apll, apll.frequency_hz());
     } else {
         defmt::warn!("APLL unavailable, MCLK comes from the crystal");
     }
@@ -236,8 +259,8 @@ fn main() -> ! {
         master: false,
         ..tx_config
     };
-    let tx_clock = i2s.tx_configure(&dp.HP_SYS_CLKRST, &tx_config);
-    let rx_clock = i2s.rx_configure(&dp.HP_SYS_CLKRST, &rx_config);
+    let tx_clock = i2s.tx_configure(&clkrst, &tx_config);
+    let rx_clock = i2s.rx_configure(&clkrst, &rx_config);
     // The receive half takes BCK and WS from the transmit half inside the
     // peripheral, so a full-duplex stream needs no external clock wiring.
     i2s.share_bck_ws(true);
@@ -272,7 +295,7 @@ fn main() -> ! {
     }
 
     // ── DMA rings ───────────────────────────────────────────────────────────
-    let dma = AhbDma::init(dp.AHB_DMA, &dp.HP_SYS_CLKRST);
+    let dma = AhbDma::init(dp.AHB_DMA, &clkrst);
     let tx_dma = dma.tx_channel::<0>();
     let rx_dma = dma.rx_channel::<0>();
 
@@ -293,8 +316,8 @@ fn main() -> ! {
 
     // ── USB device ──────────────────────────────────────────────────────────
     let allocator = UsbBusAllocator::new(UsbHs::new(HsResources {
-        clkrst: &dp.HP_SYS_CLKRST,
-        lp_aon_clkrst: &dp.LP_AON_CLKRST,
+        clkrst: &clkrst,
+        lp_aon_clkrst: &lp_clkrst,
         hp_sys: &dp.HP_SYS,
         lp_sys: &dp.LP_SYS,
     }));
@@ -328,6 +351,9 @@ fn main() -> ! {
     let mut stereo = [0u8; MAX_CHUNK_FRAMES * 4];
     let mut rx_frames = [0u8; MAX_CHUNK_FRAMES * 4];
 
+    // Last frame handed to the DAC, repeated while the host's packets are
+    // late: a held sample is far less audible than a gap of silence.
+    let mut held: [u8; 2] = [0; 2];
     let mut last_bck = 0u32;
     let mut bck_total = 0u64;
     let mut play_written = 0u64;
@@ -373,7 +399,7 @@ fn main() -> ! {
             }
         }
 
-        // ── Playback: keep the DMA ring filled (silence when the host lags) ──
+        // ── Playback: keep the DMA ring filled (hold a frame when it lags) ──
         //
         // The ring is topped up in chunks of up to one millisecond, not frame
         // by frame: each write costs a cache flush, and once per millisecond is
@@ -388,8 +414,9 @@ fn main() -> ! {
                 let (lo, hi) = if i < have {
                     (mono[2 * i], mono[2 * i + 1])
                 } else {
-                    (0, 0)
+                    (held[0], held[1])
                 };
+                held = [lo, hi];
                 // The codec is mono; put the same sample in both slots so it
                 // lands on the channel the DAC uses.
                 stereo[4 * i] = lo;

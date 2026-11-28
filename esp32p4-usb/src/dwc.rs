@@ -396,6 +396,12 @@ pub(crate) mod dsts {
 pub(crate) mod epctl {
     /// Maximum packet size, `[10:0]`.
     pub const MPS_MASK: u32 = 0x7ff;
+    /// Service interval of a periodic endpoint, `[3:0]`.
+    ///
+    /// In (micro)frames, not the descriptor's `bInterval`: at high speed the
+    /// descriptor value is an exponent, so eight microframes are `8`.
+    pub const INT_SHIFT: u32 = 0;
+    pub const INT_MASK: u32 = 0xf;
     /// USB active endpoint.
     pub const USBACTEP: u32 = 1 << 15;
     /// Data PID (read-only).

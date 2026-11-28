@@ -180,6 +180,8 @@ struct EndpointConfig {
     fifo_words: u16,
     /// Byte offset of this endpoint's staging area (OUT endpoints only).
     staging: u16,
+    /// `bInterval` from the endpoint descriptor.
+    interval: u8,
 }
 
 impl EndpointConfig {
@@ -190,6 +192,29 @@ impl EndpointConfig {
             max_packet: 0,
             fifo_words: 0,
             staging: 0,
+            interval: 0,
+        }
+    }
+
+    /// Service interval in (micro)frames, as `DOEPCTL.INT` wants it.
+    ///
+    /// `bInterval` counts frames at full speed and is an exponent at high
+    /// speed, where `1` means every microframe and `4` means every eighth.
+    fn service_interval(&self, high_speed: bool) -> u32 {
+        let interval = if high_speed {
+            1u32 << (u32::from(self.interval).saturating_sub(1)).min(15)
+        } else {
+            u32::from(self.interval)
+        };
+        interval.clamp(1, epctl::INT_MASK)
+    }
+
+    /// Packets a high-speed frame carries at this endpoint's interval.
+    fn packets_per_frame(&self, high_speed: bool) -> u32 {
+        if high_speed {
+            (8 / self.service_interval(true)).clamp(1, 8)
+        } else {
+            1
         }
     }
 }
@@ -286,7 +311,6 @@ impl Core {
         max_packet: u16,
         interval: u8,
     ) -> UsbResult<EndpointAddress> {
-        let _ = interval;
         let packet_limit = match ep_type {
             EndpointType::Isochronous { .. } => {
                 if self.kind.is_high() {
@@ -377,6 +401,7 @@ impl Core {
             max_packet,
             fifo_words,
             staging,
+            interval,
         };
         debug!(
             "USB: allocated EP{} {} type {:?} mps {}",
@@ -511,7 +536,9 @@ impl Core {
             } else if is_isochronous(config.ep_type) {
                 // Isochronous endpoints have neither a handshake nor a data
                 // toggle; the core sends whatever is armed for the next frame.
+                // `INT` is what tells the core which microframes to use.
                 (config.max_packet as u32 & epctl::MPS_MASK)
+                    | (config.service_interval(self.kind.is_high()) << epctl::INT_SHIFT)
                     | ep_type_bits(config.ep_type)
                     | ((number as u32) << epctl::TXFNUM_SHIFT)
             } else {
@@ -534,7 +561,9 @@ impl Core {
             let mut control = if number == 0 {
                 ep0_mps_code(config.max_packet)
             } else if is_isochronous(config.ep_type) {
-                (config.max_packet as u32 & epctl::MPS_MASK) | ep_type_bits(config.ep_type)
+                (config.max_packet as u32 & epctl::MPS_MASK)
+                    | (config.service_interval(self.kind.is_high()) << epctl::INT_SHIFT)
+                    | ep_type_bits(config.ep_type)
             } else {
                 (config.max_packet as u32 & epctl::MPS_MASK)
                     | ep_type_bits(config.ep_type)
@@ -574,10 +603,10 @@ impl Core {
             );
             dwc.set(reg::DOEPCTL0, ep0ctl::CNAK | ep0ctl::EPENA);
         } else if is_isochronous(config.ep_type) {
-            // Slave mode moves one packet per transfer: the core waits for
-            // `DOEPTSIZ` to be reloaded before the next frame can land. Larger
-            // counts make it take fewer packets, not more.
-            let packets = 1u32;
+            // One frame at a time: the core takes one packet per service
+            // interval until the budget runs out, so arming a whole frame lets
+            // it receive every packet without software in between.
+            let packets = config.packets_per_frame(self.kind.is_high());
             dwc.write(
                 reg::doeptsiz(number),
                 ((mps * packets) & eptsiz::XFERSIZE_MASK) | (packets << eptsiz::PKTCNT_SHIFT),
@@ -706,13 +735,6 @@ impl Core {
                             .pop(&mut state.out_pool[start..start + len], len);
                         state.out_len[number] = len as u16;
                         state.pending.ep_out |= 1 << number;
-                        if iso {
-                            // Arm the next frame right away: the core disables
-                            // the endpoint when the transfer finishes, and a
-                            // packet the host sends before software handles
-                            // `OUT_DONE` would have no buffer.
-                            dwc.set(reg::doepctl(number), epctl::CNAK | epctl::EPENA);
-                        }
                     }
                 }
                 grxstsp::PKTSTS_OUT_DONE
