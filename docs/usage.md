@@ -15,6 +15,8 @@ USB、网络、DMA、PWM 和定时器。
 | `clock` | 打印时钟树与 CPLL/SPLL 状态，并对照 `SYSTIMER`（晶振）和 APB 实测 CPU 频率与 `PLL_F80M` |
 | `tcm` | 用 `#[tcmfunc]`/`#[ramfunc]` 把代码放进 8 KB scratchpad / SRAM，并打印落点 |
 | `multicore` | 启动第二个 HP 核：两核各 10 万次加锁计数、双向互踢中断、各自读到自己的 core id、每核独立的 machine timer |
+| `multicore_queue` | 两核之间传 100 万条带序号的消息：验证共享 L1 D-cache（普通写 + release/acquire 即可），并量出环形队列的往返吞吐 |
+| `multicore_timers` | 两核各自的中断源：`msip` 自触发与跨核戳（CLINT 的另一核窗口），以及每核一个 `SYSTIMER` 比较器（core0 1 kHz 走线 22、core1 500 Hz 走线 23），核对计数与 2:1 比例 |
 | `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
@@ -112,6 +114,36 @@ cargo build --bin blink --release
 espflash save-image --chip esp32p4 \
   ../target/riscv32imafc-unknown-none-elf/release/blink /tmp/blink.bin
 ```
+
+#### 烧过双核示例之后怎么再烧录
+
+**核心 1 一旦离开复位就再也进不了下载模式，而且这次复位失败会「粘住」：之后按
+RESET 也没用。** 恢复办法是让 ROM 直接进下载模式，绕开这条路径：
+
+1. 按住 **BOOT** 键，再按一下 **RESET**（BOOT 保持按住进下载模式）；
+2. 烧一个固件（任何单核示例，比如 `blink`）；
+3. 再按一次 RESET。此后 `cargo run` / `espflash` 恢复正常。
+
+实测过的对照（`espflash` 全程停在 `Connecting...`，没有别的错误信息）：
+
+| 固件运行到的那一刻 | 能否直接再烧 |
+|---|---|
+| 单核示例（含 UAC2 声卡那一系列） | 能，反复烧 |
+| `multicore_queue` / `multicore_timers` 跑着 | 不能 |
+| core 1 已 `Multicore::reset_core1()` 拉回复位 | 能 |
+| core 1 只写 PMU stall、未拉回复位 | 不能（这次 stall 是否真的生效没验证：写进去的 `0x86` 读回 0，`CPU_CORESTALLED_ST` 也是 0） |
+
+所以能确认的只有一条：**core 1 在复位域外时烧不了，`reset_core1()` 把它拉回去
+就能烧**。做双核实验时，在收尾路径里调一次 `reset_core1()` 再去 idle，就能免掉
+BOOT 流程。至于"核在跑"还是"核只要出复位"才是真正的条件，现有数据还分不开。
+
+已经排除的原因：在 multicore 程序里分别于「launch 之前」「core 1 运行中」
+「stall 之后」三处 dump 过 `HP_POR_RST_BYPASS_CTRL`、`HP_SYS_CLKRST.HP_RST_EN0`、
+`PMU.CPU_SW_STALL`、`HP_SYS.CPU_CORESTALLED_ST`，`HP_POR_RST_BYPASS_CTRL` 全程
+都是复位值 `0xff00ff00`，所以不是我们改坏了某个配置位；`USB_SERIAL_JTAG` 的
+`DTR_CHG`/`RTS_CHG` 原始中断位能正常锁存，说明主机侧的 DTR/RTS 请求是送到了外设
+的。真正把复位挡下来的那一位（或那个握手）还没定位到，已知的约束只有一条：
+**core 1 必须在复位域内**。
 
 ### 日志怎么才能看见（选一个 logger）
 
