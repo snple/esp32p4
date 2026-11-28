@@ -28,7 +28,7 @@
 | `sdhost` | [sdhost.rs](../esp32p4-hal/src/sdhost.rs) | SD 卡识别、容量解码、1/4 位总线块读写、CMD6 高速模式（40 MHz）、CSD 写保护位 |
 | `twai` | [twai.rs](../esp32p4-hal/src/twai.rs) | TWAI0/1/2 经典 CAN 2.0B（P4 无 CAN-FD） |
 | `emac` / `net` | [emac/](../esp32p4-hal/src/emac) · [net.rs](../esp32p4-hal/src/net.rs) | RMII + MDIO + DMA，smoltcp 同步栈 |
-| `usb` | [esp32p4-usb](../esp32p4-usb/) | OTG 设备/主机 DWC 驱动（slave、轮询） |
+| `usb` | [esp32p4-usb](../esp32p4-usb/) | OTG 设备/主机 DWC 驱动（slave、轮询；设备侧含等时端点，UAC 2.0 声卡在板上验证） |
 | `usb_serial_jtag` | [usb_serial_jtag.rs](../esp32p4-hal/src/usb_serial_jtag.rs) | USB Serial/JTAG 控制台 |
 | `adc` | [adc.rs](../esp32p4-hal/src/adc.rs) | ADC1/2 one-shot + 样式表扫描 + ADC1/2 连续采样（GDMA 环）+ IIR + 阈值监控 + ETM 启停（`START0`/`STOP0` 与阈值事件；`START0` 留下的启动条件要块复位才清） |
 | `tsens` | [tsens.rs](../esp32p4-hal/src/tsens.rs) | LP_TSENS 温度传感器：读数与五档位、硬件采样率与阈值监测、ETM（`StartSample` 取一次样、`OverLimit` 事件） |
@@ -46,8 +46,7 @@
 
 | 模块 | 缺什么 | 前置 |
 |------|--------|------|
-| `uart` | LP UART | LP 引脚 |
-| `i2c` | 10 位地址、双地址模式；LP I2C | —；LP 引脚 |
+| `i2c` | 10 位地址、双地址模式；LP I2C 在地址字节后停住（驱动已写） | —；LP 引脚 |
 | `spi` | 2/4/8 线、SCT 分段、从机 HD（DMA 与主机半双工已完成） | 2/4/8 线需先补 QIO/OCT 引脚信号 |
 | `dma` | GDMA-AXI 的加权仲裁 | v3.0+ 芯片（本仓库的 v1.3 实测：逐通道权重可写但不改变仲裁结果，打开全局 `WEIGHT_EN` 后传输不再完成） |
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；UHS-I（1.8 V/SDR50/104）、MMC 8 位、卡检测/写保护引脚这三项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；UHS-I 需 1.8 V 供电与电平切换，8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成） |
@@ -56,9 +55,9 @@
 | `tsens` | LP 核唤醒路径（`LP_TSENS_INTR` 送给 LP 核；`StopSample` 在这颗芯片上没有可观测效果，只能靠 `enable_sampling` 停） | — |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `usb` | 主机 TT（高速 HUB 后 FS/LS 拆分事务）、主机侧等时传输（设备侧等时已可用：UAC 2.0 声卡实测不丢包） | — |
+| `usb` | 主机 TT（高速 HUB 后 FS/LS 拆分事务）、主机侧等时传输（设备侧等时已可用：UAC 2.0 声卡实测不丢包，但服务间隔不能小于 1 ms——核每 2 个微帧才收 1 包，125/250 µs 实测掉到一半/七成） | — |
 | `multicore` | 抢占式调度、Systimer 跨核共享、`msip`、核间队列、跨核 cache 维护 | — |
-| `machine_timer` | `delay`/`micros` 默认按 `BOOT_CPU_HZ`=100 MHz 计数，而启动后 CPU 是 90 MHz：没有 `MachineTimer::init` 的示例里延时偏长、时间偏短 11 %（`i2s` 的 `stream` 计数检查因此 FAIL） | — |
+| `machine_timer` | `delay`/`micros` 固定按 `BOOT_CPU_HZ`=100 MHz 换算 `mtime`，而 bootloader 交出来的 CPU 只有 CPLL 的四分之一（v3.0+ 是 100 MHz，早期 die 是 90 MHz）：没调 `MachineTimer::init` 的示例在早期芯片上延时偏长、时间偏短 11 %（`i2s` 的 `stream` 计数检查因此 FAIL），在新芯片上则恰好正确——靠运气对上，不是设计 | — |
 | `interrupt` | 中断嵌套与优先级分级 | — |
 
 ### 2.2 完全没有驱动
@@ -70,7 +69,8 @@
 | PMU / 低功耗管理 | `PMU` | light/deep sleep、HP 电源域、唤醒源 |
 | ~~LP 核（ULP RISC-V）~~ | `LP_SYS` / `LP_PERI` / `LP_INTR` | 已完成并在 v3.2 上验证（[`esp32p4-lp`](../esp32p4-lp/)）：加载、启动/停止、共享内存、信箱、LP GPIO |
 | ~~LP 引脚模型~~ | `LP_IO_MUX` / `LP_GPIO` | 已完成：`LpPin` 模式/上下拉/迟滞/保持与 14 路矩阵输入、16 路输出选择，v3.2 上回读与边沿中断通过 |
-| LP 外设 | `LP_UART` / `LP_I2C0` / `LP_I2S0` / `LP_ADC` / `LP_TIMER` / `LP_WDT` / `LP_TOUCH` | 驱动已写、寄存器定义取自 PAC（mailbox 由 `lp_mailbox.svd` 补入）；WDT、TIMER、UART（内部环回/矩阵/直连）通过，I2C 未通 |
+| ~~LP UART / LP I2C / LP TIMER / LP WDT~~ | `LP_UART` / `LP_I2C0` / `LP_TIMER` / `LP_WDT` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/)）：WDT、TIMER、UART（内部环回/矩阵/直连）通过，寄存器定义取自 PAC；I2C 驱动已写但未通，见 2.1 |
+| LP 语音与模拟前端 | `LP_I2S0` / `LP_ADC` / `LP_TOUCH` | 尚无驱动；LP ADC 见 2.1，VAD 与 LP I2S 一起做 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | 睡眠寄存器备份 | `PAU` | — |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
@@ -89,7 +89,6 @@
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
 | I3C | `I3C_MST` / `I3C_SLV` | — |
-| UHCI | `UHCI0` | UART0/1 的 DMA 前端 |
 | PARL_IO | `PARL_IO` | 通用并行 IO，挂 GDMA-AXI |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
@@ -100,8 +99,6 @@
 
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
-| GDMA-AXI | `AXI_DMA` | SPI2/3、PARLIO、AES、SHA 用；见 2.1 |
-| DW_GDMA | `DMA` | JPEG/摄像头的纯存储搬运引擎，与 GDMA 无关 |
 | AXI_ICM | `AXI_ICM` | AXI 互连/QoS 配置 |
 | ASSIST_DEBUG | `ASSIST_DEBUG` | 总线/栈/区域监控 |
 | TRACE | `TRACE0` / `TRACE1` | RISC-V 追踪编码器 |
@@ -112,11 +109,11 @@
 TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有寄存器块：
 
 - **AXI 性能监测器**（TRM 第 23 章）：9 个监测端口、2 个监测单元。
-- **LP 信箱控制器**（TRM 第 24 章）：16 个 32 位消息寄存器，LP CPU ↔ HP CPU 通信；
-  手写寄存器块的使用方式见 [lp-core.md §5.2](lp-core.md#52-缺口)。
 - **权限控制 PMS/APM**（TRM 第 21 章）：机器/用户模式访问控制。
 
-补法：等 SVD 补块，或按 `emac.svd` 先例手写寄存器定义合并进 PAC。TRNG 与 VAD 不属于
+补法：等 SVD 补块，或按 `emac.svd` 先例手写寄存器定义合并进 PAC。LP 信箱控制器
+（TRM 第 24 章）就是这样补上的：[`lp_mailbox.svd`](../lp_mailbox.svd) 由 `xtask`
+合并进 PAC，现在可用，见 [lp-core.md §5.2](lp-core.md#52-缺口)。TRNG 与 VAD 不属于
 此类（寄存器分别在 `LP_SYS` 与 `LP_I2S0` 内，等 LP 引脚与 LP I2S 驱动落地即可）。
 
 ## 3. 关键依赖
