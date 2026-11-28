@@ -18,6 +18,12 @@
 //!   out in a 2:1 ratio and neither may disturb the other.
 //!
 //! Every line prints `ok` or `FAIL`, and the whole set repeats once a second.
+//!
+//! The main loop also feeds [`Multicore::poll_reset_assist`]: while core 1 runs
+//! it sits outside the chip's global reset, and an externally requested reset
+//! then never completes, which is what leaves `espflash` stuck at
+//! `Connecting...`. Parking core 1 as soon as the host moves the serial control
+//! lines is what makes the board flashable again without the BOOT button.
 
 #![no_std]
 #![no_main]
@@ -102,7 +108,7 @@ fn core1_main() -> ! {
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
-    let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+    let serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
 
     let systimer = Systimer::init(dp.SYSTIMER);
     systimer.unit0.start();
@@ -135,7 +141,19 @@ fn main() -> ! {
     interrupt::raise_machine_software(CoreId::Core1.as_index() as u32);
 
     loop {
-        delay::delay_ms(1_000);
+        // Ten millisecond ticks: `espflash` moves the serial control lines about
+        // 100 ms before it resets the chip, and core 1 has to be back in reset
+        // before that reset lands.
+        for _ in 0..100 {
+            delay::delay_ms(10);
+            if mc.poll_reset_assist(&serial) {
+                defmt::warn!("host asked for a reset; core 1 parked, reset can land");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
         let msip0 = MSIP_RUNS[0].load(Ordering::Relaxed);
         let msip1 = MSIP_RUNS[1].load(Ordering::Relaxed);
         let alarm0 = ALARM_RUNS[0].swap(0, Ordering::Relaxed);

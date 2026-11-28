@@ -115,35 +115,46 @@ espflash save-image --chip esp32p4 \
   ../target/riscv32imafc-unknown-none-elf/release/blink /tmp/blink.bin
 ```
 
-#### 烧过双核示例之后怎么再烧录
+#### 双核程序与「烧不进去」的复位问题（已修复）
 
-**核心 1 一旦离开复位就再也进不了下载模式，而且这次复位失败会「粘住」：之后按
-RESET 也没用。** 恢复办法是让 ROM 直接进下载模式，绕开这条路径：
+**根因**：core 1 一跑起来就在芯片的 global reset 之外（`launch_core1` 必须先清掉
+`HP_SYS_CLKRST.HP_RST_EN0.REG_RST_EN_CORE1_GLOBAL`，否则它根本不会取指）。而在这种
+状态下，**从芯片外部请求的复位永远完成不了**：`espflash` 一直停在 `Connecting...`，
+之后每一次复位请求都会被吞掉，直到用 BOOT 键把它强制拖进下载模式。ESP-IDF 受同一
+条限制约束，它的做法是在 `esp_restart_noos()` 里先对另一个核调 `esp_cpu_reset()`
+再复位芯片。
 
-1. 按住 **BOOT** 键，再按一下 **RESET**（BOOT 保持按住进下载模式）；
-2. 烧一个固件（任何单核示例，比如 `blink`）；
-3. 再按一次 RESET。此后 `cargo run` / `espflash` 恢复正常。
+**HAL 的处理**：`Multicore::poll_reset_assist(&serial)`。主机要复位芯片之前约 100 ms
+会先动 DTR/RTS（`espflash` 的 `UsbJtagSerialReset` 的全部动作就是这些控制线），
+这个调用看到控制线移动就把 core 1 放回复位树，挂起的复位随即落地。三个双核示例
+（`multicore`、`multicore_queue`、`multicore_timers`）都在主循环里以 10 ms 的节拍
+调用它，**所以现在跑双核示例可以直接烧写，不用按 BOOT**（已实测：core 1 运行中直接
+`espflash flash` 连续两轮成功）。
 
-实测过的对照（`espflash` 全程停在 `Connecting...`，没有别的错误信息）：
+两点代价要知道：
 
-| 固件运行到的那一刻 | 能否直接再烧 |
+- 一旦触发，core 1 就停了 —— 它本来就是为了让你能重新烧录；
+- **用串口终端连上这块板子也会顺便停掉 core 1**，因为打开端口同样会动 DTR/RTS。
+
+**如果你自己的双核程序没有调用它**，症状和退路是：
+
+1. 按住 **BOOT** 键，再按一下 **RESET**（ROM 直接进下载模式）；
+2. 烧任意固件（单核的 `blink` 最省事）；
+3. 再按一次 RESET，此后恢复正常。
+
+排查时实测过的对照（`espflash` 全程只停在 `Connecting...`，没有别的错误信息）：
+
+| 那一刻的状态 | 能否直接再烧 |
 |---|---|
-| 单核示例（含 UAC2 声卡那一系列） | 能，反复烧 |
-| `multicore_queue` / `multicore_timers` 跑着 | 不能 |
-| core 1 已 `Multicore::reset_core1()` 拉回复位 | 能 |
-| core 1 只写 PMU stall、未拉回复位 | 不能（这次 stall 是否真的生效没验证：写进去的 `0x86` 读回 0，`CPU_CORESTALLED_ST` 也是 0） |
+| 单核示例运行中 | 能，反复烧 |
+| core 1 运行中，无协助 | 不能 |
+| core 1 运行中，已调用 `poll_reset_assist` | 能 |
+| core 1 睡在 `wfi`（静止但仍在复位域外） | 不能 |
+| core 1 已 `reset_core1()` 拉回复位 | 能 |
 
-所以能确认的只有一条：**core 1 在复位域外时烧不了，`reset_core1()` 把它拉回去
-就能烧**。做双核实验时，在收尾路径里调一次 `reset_core1()` 再去 idle，就能免掉
-BOOT 流程。至于"核在跑"还是"核只要出复位"才是真正的条件，现有数据还分不开。
-
-已经排除的原因：在 multicore 程序里分别于「launch 之前」「core 1 运行中」
-「stall 之后」三处 dump 过 `HP_POR_RST_BYPASS_CTRL`、`HP_SYS_CLKRST.HP_RST_EN0`、
-`PMU.CPU_SW_STALL`、`HP_SYS.CPU_CORESTALLED_ST`，`HP_POR_RST_BYPASS_CTRL` 全程
-都是复位值 `0xff00ff00`，所以不是我们改坏了某个配置位；`USB_SERIAL_JTAG` 的
-`DTR_CHG`/`RTS_CHG` 原始中断位能正常锁存，说明主机侧的 DTR/RTS 请求是送到了外设
-的。真正把复位挡下来的那一位（或那个握手）还没定位到，已知的约束只有一条：
-**core 1 必须在复位域内**。
+顺带排掉的两个猜测：`HP_POR_RST_BYPASS_CTRL` 全程是复位值 `0xff00ff00`，不是我们
+改坏了某个 bypass 位；`USB_SERIAL_JTAG` 的 `DTR_CHG`/`RTS_CHG` 原始中断位能正常
+锁存，说明主机侧的控制线请求确实送到了外设，外设没有「卡死」。
 
 ### 日志怎么才能看见（选一个 logger）
 

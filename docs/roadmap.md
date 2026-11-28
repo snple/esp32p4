@@ -37,7 +37,7 @@
 | `ledc` / `rmt` / `pcnt` / `mcpwm` | [ledc.rs](../esp32p4-hal/src/ledc.rs) · [rmt.rs](../esp32p4-hal/src/rmt.rs) · [pcnt.rs](../esp32p4-hal/src/pcnt.rs) · [mcpwm.rs](../esp32p4-hal/src/mcpwm.rs) | PWM 家族全功能，RMT 通道 3/7 支持 GDMA，MCPWM 无剩余 |
 | `etm` | [etm.rs](../esp32p4-hal/src/etm.rs) | SOC_ETM 50 通道事件/任务连接 |
 | `dma` | [dma/](../esp32p4-hal/src/dma) | GDMA-AHB + GDMA-AXI：通道句柄、描述符链/环、mem2mem、突发宽度、硬件 CRC；DW_GDMA（`DMA`）：4 通道、LLI 块传输、mem2mem（它的 CSI/DSI/ISP 外设角色属第 6 节排除项，不做） |
-| `multicore` | [multicore.rs](../esp32p4-hal/src/multicore.rs) | 双 HP 核启动、跨核软中断（矩阵源 79/80 与 CLINT `msip`）、软件 Mutex、SPSC `Queue` |
+| `multicore` | [multicore.rs](../esp32p4-hal/src/multicore.rs) | 双 HP 核启动、跨核软中断（矩阵源 79/80 与 CLINT `msip`）、软件 Mutex、SPSC `Queue`、`poll_reset_assist`（core 1 运行期间也能被重新烧录） |
 | `spin` | [spin.rs](../esp32p4-hal/src/spin.rs) | 有界自旋助手 |
 
 ## 2. 缺口
@@ -134,7 +134,7 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 | 3 | ~~I2C（I2C0/1）~~ | 已完成：`i2c_scan` 示例通过 |
 | 4 | ~~GDMA-AHB~~ | 已完成：mem2mem 逐字节校验通过 |
 | 5 | ~~SPI/SD、ADC/TSENS、PWM 家族~~ | 已完成：各自示例通过 |
-| 6 | ~~双 HP 核~~ | 已完成：`multicore` 示例跨核互踢与加锁计数通过 |
+| 6 | ~~双 HP 核~~ | 已完成：`multicore` 示例跨核互踢与加锁计数通过；core 1 运行时的下载复位问题也已在 `poll_reset_assist` 里解决 |
 | 7 | ~~LP 核 bring-up（[lp-core.md](lp-core.md)）~~ | 已完成：`lp_core` 示例（心跳 + 信箱 ping-pong + LP GPIO 闪灯），v3.2 实机通过 |
 | 8 | LP 引脚模型 | LP 外设可复用现有驱动 |
 | 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |

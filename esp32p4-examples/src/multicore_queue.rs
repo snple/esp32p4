@@ -79,7 +79,7 @@ fn consumer() -> ! {
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
-    let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+    let serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
 
     let mut mc = Multicore::init(dp.LP_SYS, dp.HP_SYS, dp.PMU, dp.HP_SYS_CLKRST);
     // SAFETY: `CONSUMER_STACK` is a static nothing else touches, and
@@ -96,6 +96,14 @@ fn main() -> ! {
     while !CONSUMER_DONE.load(Ordering::Acquire) {
         if RING.push(produced + 1).is_ok() {
             produced += 1;
+        }
+        // Rare enough not to disturb the throughput number, frequent enough to
+        // keep the board flashable while this runs.
+        if produced & 0xffff == 0 && mc.poll_reset_assist(&serial) {
+            defmt::warn!("host asked for a reset; core 1 parked, reset can land");
+            loop {
+                core::hint::spin_loop();
+            }
         }
     }
     let elapsed = delay::micros() - start;
@@ -123,6 +131,14 @@ fn main() -> ! {
     }
 
     loop {
-        delay::delay_ms(1_000);
+        for _ in 0..100 {
+            delay::delay_ms(10);
+            if mc.poll_reset_assist(&serial) {
+                defmt::warn!("host asked for a reset; core 1 parked, reset can land");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
     }
 }

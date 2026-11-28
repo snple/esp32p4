@@ -228,7 +228,7 @@ fn read_clock_hard(core: usize) {
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
-    let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+    let serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
 
     let mut mc = Multicore::init(dp.LP_SYS, dp.HP_SYS, dp.PMU, dp.HP_SYS_CLKRST);
     // Core 0's own line for the poke from core 1.
@@ -272,7 +272,18 @@ fn main() -> ! {
         check_counter_reload();
         check_per_core_timers();
         check_identity_seen_by_core1();
-        delay::delay_ms(1_000);
+        // Core 1 is out of the chip's global reset while it runs, so a reset
+        // requested from outside only lands once it is parked; answer the host
+        // within its ~100 ms head start.
+        for _ in 0..100 {
+            delay::delay_ms(10);
+            if mc.poll_reset_assist(&serial) {
+                defmt::warn!("host asked for a reset; core 1 parked, reset can land");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+        }
     }
 }
 

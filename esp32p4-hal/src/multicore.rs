@@ -311,6 +311,34 @@ impl Multicore {
             && !self.clkrst.hp_rst_en0.reg_rst_en_core1_global()
     }
 
+    /// Gives core 1 back to the reset tree when the host asks for a reset.
+    ///
+    /// Core 1 is out of the global reset for as long as it runs — [`launch_core1`]
+    /// has to clear that mask for it to fetch at all — and while it is out, a
+    /// reset requested from outside the chip never completes: `espflash` sits at
+    /// `Connecting...` forever, and every later reset request is swallowed too,
+    /// until the chip is forced into download mode with the BOOT button.
+    /// ESP-IDF has the same constraint and handles it the same way, by calling
+    /// `esp_cpu_reset` on the other core inside `esp_restart_noos` before it
+    /// resets the chip.
+    ///
+    /// The earliest warning an application gets is the host moving the serial
+    /// control lines, which `espflash` does about 100 ms before it resets the
+    /// chip. Call this from a loop that comes round at least a few times per
+    /// 100 ms. Returning `true` means core 1 has been parked, which frees the
+    /// pending reset to land; after that core 1 is gone, so call it from a place
+    /// that does not expect to run again.
+    ///
+    /// This costs core 1 its life, so it is meant for interactive work — a
+    /// terminal attaching to the port moves the same lines.
+    pub fn poll_reset_assist(&mut self, serial: &crate::usb_serial_jtag::UsbSerialJtag) -> bool {
+        if serial.take_line_change().is_none() {
+            return false;
+        }
+        self.reset_core1();
+        true
+    }
+
     /// Puts core 1 back into reset.
     ///
     /// The core stops where it is; nothing is unwound, so this is for a core
