@@ -57,7 +57,6 @@
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
 | `usb` | 主机 TT（高速 HUB 后 FS/LS 拆分事务）、主机侧等时传输（设备侧等时已可用：UAC 2.0 声卡实测不丢包，但服务间隔不能小于 1 ms——核每 2 个微帧才收 1 包，125/250 µs 实测掉到一半/七成） | — |
 | `multicore` | 抢占式调度、Systimer 跨核共享、`msip`、核间队列、跨核 cache 维护 | — |
-| `machine_timer` | `delay`/`micros` 固定按 `BOOT_CPU_HZ`=100 MHz 换算 `mtime`，而 `mtime` 数的是 `CPU_CLK`。bootloader 交出来的是 CPLL 的四分之一（v3.0+ 100 MHz，早期 die 90 MHz），所以不调 `MachineTimer::init` 时新芯片恰好正确、早期芯片偏 11 %（`i2s` 的 `stream` 计数检查因此 FAIL）；运行时 `set_cpu_frequency` 之后不调 `set_cpu_hz` 则偏差更大——100 → 400 MHz 会让每个延时和 `micros` 时间戳短 4 倍。**这是调用者的责任，驱动不代劳**：默认值对启动频率是对的，需要精度时显式设置（已有 `clock`、`machine_timer`、`usb_uac2` 三个示例示范） | — |
 | `interrupt` | 中断嵌套与优先级分级 | — |
 
 ### 2.2 完全没有驱动
