@@ -56,7 +56,7 @@
 | `tsens` | LP 核唤醒路径（`LP_TSENS_INTR` 送给 LP 核；`StopSample` 在这颗芯片上没有可观测效果，只能靠 `enable_sampling` 停） | — |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `usb` | 主机 TT（高速 HUB 后 FS/LS 拆分事务）；等时端点设备侧已可用（播放方向高速下仍有约 2.4 % 的链路丢包，见 usage.md 的 UAC 2.0 小节），主机侧等时尚未实现 | — |
+| `usb` | 主机 TT（高速 HUB 后 FS/LS 拆分事务）、主机侧等时传输（设备侧等时已可用：UAC 2.0 声卡实测不丢包） | — |
 | `multicore` | 抢占式调度、Systimer 跨核共享、`msip`、核间队列、跨核 cache 维护 | — |
 | `machine_timer` | `delay`/`micros` 默认按 `BOOT_CPU_HZ`=100 MHz 计数，而启动后 CPU 是 90 MHz：没有 `MachineTimer::init` 的示例里延时偏长、时间偏短 11 %（`i2s` 的 `stream` 计数检查因此 FAIL） | — |
 | `interrupt` | 中断嵌套与优先级分级 | — |
