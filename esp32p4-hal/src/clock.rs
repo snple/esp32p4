@@ -1023,6 +1023,20 @@ impl ClockTree {
     /// and the mux is switched to the CPLL last, exactly like ESP-IDF's
     /// `rtc_clk.c`.
     ///
+    /// # `delay` has to be told
+    ///
+    /// `mtime` counts `CPU_CLK`, and
+    /// [`MachineTimer`](crate::machine_timer::MachineTimer) converts it with
+    /// whatever rate it was last given — [`BOOT_CPU_HZ`](crate::machine_timer::BOOT_CPU_HZ),
+    /// 100 MHz, until the program says otherwise. This call does **not** update
+    /// that rate: call
+    /// [`MachineTimer::set_cpu_hz`](crate::machine_timer::MachineTimer::set_cpu_hz)
+    /// or [`MachineTimer::init`](crate::machine_timer::MachineTimer::init) with
+    /// the new `CPU_CLK`, or [`delay::micros`](crate::delay::micros) and every
+    /// [`DelayUs`](crate::delay::DelayUs) keep converting at the old one. Moving
+    /// from the 100 MHz boot rate to 400 MHz without it makes every delay and
+    /// timestamp four times too short.
+    ///
     /// # Safety
     ///
     /// - The CPLL must already run at [`Sources::cpll_hz`] and be gated on; this
