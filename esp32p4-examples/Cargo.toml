@@ -190,6 +190,11 @@ path = "src/dma_axi.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "dma_weight"
+path = "src/dma_weight.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "dw_gdma"
 path = "src/dw_gdma.rs"
 required-features = ["defmt"]

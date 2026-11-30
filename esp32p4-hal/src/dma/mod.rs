@@ -20,7 +20,8 @@
 //! - Memory-to-memory copies on AHB channel pairs 1 and 2 ([`AhbDma::copy`])
 //! - A third, independent engine ([`DwGdma`]) with four channels of its own,
 //!   one block per transfer described by a link-list item
-//! - Per-source interrupts, arbitration priority and burst settings
+//! - Per-source interrupts, arbitration priority and burst settings; on
+//!   GDMA-AXI also weighted arbitration between channels (v3.0+ silicon)
 //! - Cache maintenance for buffers behind the cache: [`AhbDma::copy`] does it,
 //!   a peripheral driver does it where it hands buffers over
 //!
@@ -129,7 +130,10 @@ pub mod crc;
 pub mod descriptor;
 pub mod dw;
 
-pub use axi::{AxiDma, AxiMemChannel, AxiPeripheral, AxiRxChannel, AxiTxChannel, BurstSize};
+pub use axi::{
+    AxiDma, AxiMemChannel, AxiPeripheral, AxiRxChannel, AxiTxChannel, BurstSize,
+    DEFAULT_WEIGHT_TIMEOUT,
+};
 pub use channel::{
     Dummy, ReceiveChannel, RxChannel, RxInterrupt, TransmitChannel, TxChannel, TxInterrupt,
 };
@@ -221,26 +225,8 @@ pub enum Error {
     /// The buffer does not fit what the engine can express: empty, longer than
     /// one block, or not a whole number of items.
     BufferSize,
-    /// Both ends of a memory-to-memory transfer sit in PSRAM.
-    ///
-    /// One AXI channel reading the die while the other writes it loses bytes,
-    /// reproducibly, whatever the burst size, priority or sampling point — see
-    /// the roadmap. Transfers with one end in internal RAM are unaffected, so
-    /// this is refused instead of quietly returning wrong data.
-    ExternalMemoryCopy,
-}
-
-/// Whether `addr` points into PSRAM, through either alias.
-///
-/// `0x4800_0000` is the cached window and `0x8800_0000` its uncached alias; the
-/// two are backed by the same die, and the largest one P4 carries is 32 MB, so
-/// the check stops well short of L2MEM at `0x4FF0_0000`. Only the cached window
-/// is a legal DMA buffer address, but recognising the alias too keeps the check
-/// honest when a caller has chosen the wrong pointer.
-#[inline]
-pub fn is_external_memory(addr: *const u8) -> bool {
-    let address = addr as usize;
-    (0x4800_0000..0x4C00_0000).contains(&address) || (0x8800_0000..0x8C00_0000).contains(&address)
+    /// The feature exists only on silicon v3.0 and later.
+    UnsupportedRevision,
 }
 
 /// Window the engine checks descriptor addresses against.

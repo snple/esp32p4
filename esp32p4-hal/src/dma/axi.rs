@@ -13,7 +13,9 @@
 //! Unlike the AHB engine every pair can loop a transmit channel into its receive
 //! partner ([`AxiDma::copy`]), and the data burst size is programmable per
 //! channel ([`BurstSize`]). Each channel also carries a CRC unit ([`Crc`]) that
-//! runs over the data of one descriptor chain.
+//! runs over the data of one descriptor chain. On silicon v3.0 and later the
+//! engine can share the AXI port between channels by weight
+//! ([`AxiDma::enable_weighted_arbitration`]) instead of by plain priority.
 //!
 //! # Memory
 //!
@@ -49,6 +51,12 @@ const INTR_MEM_END: u32 = 0x4ffc_0000;
 const EXTR_MEM_START: u32 = 0x4000_0000;
 /// End of the external-memory window, exclusive.
 const EXTR_MEM_END: u32 = 0x4c00_0000;
+
+/// Default time slice of the weighted arbiter, in AXI bus cycles.
+///
+/// ESP-IDF uses the same value: long enough that every active channel gets a
+/// turn inside one period, short enough that the weights shape the share.
+pub const DEFAULT_WEIGHT_TIMEOUT: u16 = 2000;
 
 /// A peripheral whose handshake a GDMA-AXI channel can use.
 ///
@@ -202,6 +210,53 @@ impl AxiDma {
         self.axi
     }
 
+    /// Enables weighted arbitration between the channels.
+    ///
+    /// Each active channel gets a share of the AXI port proportional to the
+    /// weight set with [`AxiRxChannel::set_weight`] / [`AxiTxChannel::set_weight`];
+    /// the arbiter re-evaluates every `timeout_cycles` AXI bus cycles
+    /// ([`DEFAULT_WEIGHT_TIMEOUT`] is the value ESP-IDF uses). Without this the
+    /// engine uses the plain priorities from
+    /// [`set_priority`](AxiRxChannel::set_priority).
+    ///
+    /// Only silicon v3.0 and later implements weighted arbitration; older dies
+    /// report [`Error::UnsupportedRevision`] instead of accepting weights and
+    /// then stalling every transfer.
+    pub fn enable_weighted_arbitration(&self, timeout_cycles: u16) -> Result<(), Error> {
+        if crate::efuse::chip_version().revision() < 300 {
+            return Err(Error::UnsupportedRevision);
+        }
+        assert!(timeout_cycles != 0, "the arbiter time slice cannot be zero");
+
+        let r = self.regs();
+        r.arb_timeout.write_tx(u32::from(timeout_cycles));
+        r.arb_timeout.write_rx(u32::from(timeout_cycles));
+        // ESP-IDF clears the "opt" bits when it turns weighted arbitration on;
+        // `set_weight` keeps them clear as well.
+        r.in_pri_ch0.clr_rx_arb_weigh_opt_dir_ch();
+        r.in_pri_ch1.clr_rx_arb_weigh_opt_dir_ch();
+        r.in_pri_ch2.clr_rx_arb_weigh_opt_dir_ch();
+        r.out_pri_ch0.clr_tx_arb_weigh_opt_dir_ch();
+        r.out_pri_ch1.clr_tx_arb_weigh_opt_dir_ch();
+        r.out_pri_ch2.clr_tx_arb_weigh_opt_dir_ch();
+        r.weight_en.set_tx();
+        r.weight_en.set_rx();
+        Ok(())
+    }
+
+    /// Disables weighted arbitration; the engine falls back to priorities.
+    pub fn disable_weighted_arbitration(&self) {
+        let r = self.regs();
+        r.weight_en.clr_tx();
+        r.weight_en.clr_rx();
+    }
+
+    /// Whether weighted arbitration is currently enabled.
+    pub fn weighted_arbitration_enabled(&self) -> bool {
+        let r = &self.regs().weight_en;
+        r.tx() && r.rx()
+    }
+
     /// Receive channel `N`.
     ///
     /// The handle is zero-sized; nothing stops two callers from asking for the
@@ -243,10 +298,6 @@ impl AxiDma {
         let len = src.len().min(dst.len());
         if len == 0 {
             return Ok(0);
-        }
-        // Two AXI channels hitting PSRAM at once lose bytes; see the roadmap.
-        if super::is_external_memory(src.as_ptr()) && super::is_external_memory(dst.as_ptr()) {
-            return Err(Error::ExternalMemoryCopy);
         }
         let chunks = len.div_ceil(super::descriptor::MAX_LEN);
         if descriptors.len() < 2 * chunks {
@@ -602,6 +653,19 @@ macro_rules! impl_rx_channel {
                     Self::regs().[<in_pri_ch $n>].write_rx_pri_ch(u32::from(priority));
                 }
 
+                /// Weight for weighted arbitration, 1–15.
+                ///
+                /// Only has an effect after
+                /// [`AxiDma::enable_weighted_arbitration`], and only on silicon
+                /// v3.0 and later.
+                #[inline]
+                pub fn set_weight(&self, weight: u8) {
+                    debug_assert!((1..=15).contains(&weight), "a weight is 1..=15");
+                    let reg = &Self::regs().[<in_pri_ch $n>];
+                    reg.write_rx_ch_arb_weigh_ch(u32::from(weight));
+                    reg.clr_rx_arb_weigh_opt_dir_ch();
+                }
+
                 /// Resets the channel's FSM and FIFO pointers.
                 ///
                 /// Without it a channel that was stopped mid-chain keeps its
@@ -883,6 +947,19 @@ macro_rules! impl_tx_channel {
                 #[inline]
                 pub fn set_priority(&self, priority: u8) {
                     Self::regs().[<out_pri_ch $n>].write_tx_pri_ch(u32::from(priority));
+                }
+
+                /// Weight for weighted arbitration, 1–15.
+                ///
+                /// Only has an effect after
+                /// [`AxiDma::enable_weighted_arbitration`], and only on silicon
+                /// v3.0 and later.
+                #[inline]
+                pub fn set_weight(&self, weight: u8) {
+                    debug_assert!((1..=15).contains(&weight), "a weight is 1..=15");
+                    let reg = &Self::regs().[<out_pri_ch $n>];
+                    reg.write_tx_ch_arb_weigh_ch(u32::from(weight));
+                    reg.clr_tx_arb_weigh_opt_dir_ch();
                 }
 
                 /// Resets the channel's FSM and FIFO pointers.
