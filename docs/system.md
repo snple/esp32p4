@@ -267,7 +267,8 @@ espflash save-image --chip esp32p4 \
 - 复位控制与复位原因（`system::software_reset` / `software_reset_cpu` / `reset_reason`，纯寄存器实现）；
   外设复位（`reset::Resettable`：`HP_SYS_CLKRST.HP_RST_EN0/1/2` 上的 HP 外设位，
   `init()` / `reset()` / `unreset()`，掩码可用 `|` 组合）
-- 封装内 PSRAM 初始化（MPLL 250 MHz、16/32 MB 自动检测、MMU 映射、`PsramAllocator`）；
+- 封装内 PSRAM 初始化（仅 v3.0+：MPLL 500 MHz、250 MHz 总线、DQS 读窗口校准、
+  16/32 MB 自动检测、MMU 映射、`PsramAllocator`）；
   `mmu::Region` 提供外部内存页的 map/unmap 与 cached/uncached 地址
 - eFuse 只读访问（芯片/块版本、MAC、Flash 与 PSRAM 参数），`clock`/`psram` 可按版本取默认值
 - cache 维护补齐 `writeback_invalidate` 与 L1 I/D + L2 的 `suspend`/`resume`

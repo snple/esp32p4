@@ -21,10 +21,10 @@
 | `gpio` | [gpio/](../esp32p4-hal/src/gpio) | 电气配置、四路中断、完整 HP 交换矩阵路由、IO MUX 功能表、ETM 事件与任务（`GPIO_EXT` 手写布局，限 GPIO0–GPIO7） |
 | `cache` / `mmu` / `tcm` | [cache.rs](../esp32p4-hal/src/cache.rs) · [mmu.rs](../esp32p4-hal/src/mmu.rs) · [tcm.rs](../esp32p4-hal/src/tcm.rs) | cache 维护、外部内存映射、8 KB HP SPM 代码放置；内部 SRAM 的 ROM 数据窗口与 L2 cache 位置随 die 版本变化，`memory.x` 按版本给（见 [boot.md §3](boot.md)） |
 | `efuse` | [efuse.rs](../esp32p4-hal/src/efuse.rs) | 只读：芯片/块版本、MAC、Flash/PSRAM 参数 |
-| `psram` | [psram/](../esp32p4-hal/src/psram) | MPLL、MSPI、MMU 映射、分配器（DMA 一致性语义与双向拷贝限制见 2.1） |
+| `psram` | [psram/](../esp32p4-hal/src/psram) | MPLL、MSPI、MMU 映射、250 MHz 总线、DQS + delayline 读窗口校准、分配器（仅 v3.0+） |
 | `uart` | [uart.rs](../esp32p4-hal/src/uart.rs) | UART0–4 轮询 + 按源中断、流控、GPIO 矩阵路由、UHCI + GDMA 的 DMA 收发 |
-| `i2c` | [i2c.rs](../esp32p4-hal/src/i2c.rs) | I2C0/1 主机与从机 |
-| `spi` | [spi.rs](../esp32p4-hal/src/spi.rs) | SPI2/3 主机与从机（CPU 传输 64 B + GDMA-AXI 的 DMA 与半双工） |
+| `i2c` | [i2c.rs](../esp32p4-hal/src/i2c.rs) · [lp/i2c.rs](../esp32p4-lp/src/lp/i2c.rs) | I2C0/1 主机与从机（7/10 位地址）；LP I2C 主机 |
+| `spi` | [spi.rs](../esp32p4-hal/src/spi.rs) | SPI2/3 主机与从机：CPU 64 B 与 GDMA-AXI 的 DMA（含从机 `Wr_DMA`/`Rd_DMA`）、1/2/4/8 线数据阶段、帧（CMD/ADDR/DUMMY/DATA）、从机半双工共享缓冲与 QPI |
 | `sdhost` | [sdhost.rs](../esp32p4-hal/src/sdhost.rs) | SD 卡识别、容量解码、1/4 位总线块读写、CMD6 高速模式（40 MHz）、CSD 写保护位 |
 | `twai` | [twai.rs](../esp32p4-hal/src/twai.rs) | TWAI0/1/2 经典 CAN 2.0B（P4 无 CAN-FD） |
 | `emac` / `net` | [emac/](../esp32p4-hal/src/emac) · [net.rs](../esp32p4-hal/src/net.rs) | RMII + MDIO + DMA，smoltcp 同步栈 |
@@ -36,7 +36,7 @@
 | `apll` | [apll.rs](../esp32p4-hal/src/apll.rs) | 音频 PLL：系数搜索、regi2c、三步标定 |
 | `ledc` / `rmt` / `pcnt` / `mcpwm` | [ledc.rs](../esp32p4-hal/src/ledc.rs) · [rmt.rs](../esp32p4-hal/src/rmt.rs) · [pcnt.rs](../esp32p4-hal/src/pcnt.rs) · [mcpwm.rs](../esp32p4-hal/src/mcpwm.rs) | PWM 家族全功能，RMT 通道 3/7 支持 GDMA，MCPWM 无剩余 |
 | `etm` | [etm.rs](../esp32p4-hal/src/etm.rs) | SOC_ETM 50 通道事件/任务连接 |
-| `dma` | [dma/](../esp32p4-hal/src/dma) | GDMA-AHB + GDMA-AXI：通道句柄、描述符链/环、mem2mem、突发宽度、硬件 CRC；DW_GDMA（`DMA`）：4 通道、LLI 块传输、mem2mem（它的 CSI/DSI/ISP 外设角色属第 6 节排除项，不做） |
+| `dma` | [dma/](../esp32p4-hal/src/dma) | GDMA-AHB + GDMA-AXI：通道句柄、描述符链/环、mem2mem、突发宽度、硬件 CRC、加权仲裁（v3.0+）；DW_GDMA（`DMA`）：4 通道、LLI 块传输、mem2mem（它的 CSI/DSI/ISP 外设角色属第 6 节排除项，不做） |
 | `multicore` | [multicore.rs](../esp32p4-hal/src/multicore.rs) | 双 HP 核启动（启动后清 core1 的 boot address，core1 运行期间照样能重新烧录）、跨核软中断（矩阵源 79/80 与 CLINT `msip`）、软件 Mutex、SPSC `Queue` |
 | `spin` | [spin.rs](../esp32p4-hal/src/spin.rs) | 有界自旋助手 |
 
@@ -46,12 +46,8 @@
 
 | 模块 | 缺什么 | 前置 |
 |------|--------|------|
-| `i2c` | 10 位地址、双地址模式；LP I2C 在地址字节后停住（驱动已写） | —；LP 引脚 |
-| `spi` | 2/4/8 线、SCT 分段、从机 HD（DMA 与主机半双工已完成） | 2/4/8 线需先补 QIO/OCT 引脚信号 |
-| `dma` | GDMA-AXI 的加权仲裁 | v3.0+ 芯片（本仓库的 v1.3 实测：逐通道权重可写但不改变仲裁结果，打开全局 `WEIGHT_EN` 后传输不再完成） |
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；UHS-I（1.8 V/SDR50/104）、MMC 8 位、卡检测/写保护引脚这三项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；UHS-I 需 1.8 V 供电与电平切换，8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成） |
 | `adc` | LP ADC（LP 域自己的 one-shot 与阈值唤醒；HP 侧 ADC1/ADC2 的 one-shot、扫描、连续、滤波、阈值都已实现） | LP 核与 LP 外设时钟 |
-| `psram` | 引擎**读** PSRAM 时偶发丢 16–32 字节：40 轮 4080 字节的 PSRAM→SRAM 有 10 轮错（176 字节），PSRAM→PSRAM 12–15 轮（uncached 别名复核后确认 192 字节），SRAM→PSRAM 写方向 0 错，CPU 同条件 memcpy 0 错；丢块起点都在 `64k + 2`、长度为 16 字节倍数，指向 MSPI 读数据通路。已排除：读采样相位（`EXTRA_DUMMY_CYCLELEN` 0–7）、DQS 相位（4 档）× 每引脚 delayline（0–15）64 个组合、burst 宽度（B8–B64）、通道优先级、64 字节对齐。「单向传输正常」来自一次只移动 64 字节的测量，40 轮下不成立。`AxiDma::copy` 对两端都在 PSRAM 的传输返回 `Error::ExternalMemoryCopy`；一端在内部 RAM 的传输照常可用，但读 PSRAM 的那一侧仍可能丢字节 | 按 ESP-IDF 的 DQS + delayline 校准流程重做读采样窗口，或确认这是硬件限制 |
 | `tsens` | LP 核唤醒路径（`LP_TSENS_INTR` 送给 LP 核；`StopSample` 在这颗芯片上没有可观测效果，只能靠 `enable_sampling` 停） | — |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
@@ -164,6 +160,8 @@ bring-up，8–9 补齐 LP 外设与低功耗路径；10 起是安全与高速�
 - 图形与图像：`LCD_CAM`、MIPI DSI/CSI、`JPEG`、`ISP`、`H264`、`PPA`、VDMA（TRM 第 7
   章）、2D-DMA（TRM 第 8 章）。
 - 无线：ESP32-P4 没有 WiFi/蓝牙射频。
+- I2C 从机的**双地址模式**：第二个地址字节被当作寄存器地址，要求 RAM 走 non-FIFO 直址
+  访问；本仓库的从机只提供 FIFO 模型（`read` / `write`），10 位地址已经支持。
 - 安全启动 / Flash 加密的完整流程：镜像布局见 [`boot.md`](boot.md)，相关 eFuse 编程排
   在第三档。
 - **任务调度器**（协作式或抢占式）：HAL 提供原语，不提供调度模型。`multicore` 给出

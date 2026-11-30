@@ -21,7 +21,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
-| `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、单向传输、双向拷贝的已知限制 |
+| `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
 | `defmt_log` | 用 `defmt-rtt` 输出日志（需 `--no-default-features --features defmt-rtt`，JTAG 读取） |
 | `usb_serial` | 通过 USB Serial/JTAG 打印并回显，同时翻转 GPIO2（两个驱动共享 `HP_SYS_CLKRST`） |
 | `usb_cdc` | 全速 OTG（GPIO26/27）上的 CDC-ACM 虚拟串口，回显主机发来的字节 |
@@ -39,15 +39,18 @@ USB、网络、DMA、PWM 和定时器。
 | `uart` | `UART1` 内部回环自检：三组数据原样收发，并打印波特率与帧格式 |
 | `uart_dma` | UHCI + GDMA-AHB 的 UART DMA：单/多描述符往返、短包超时恢复、换串口重挂、描述符不足与超长接收 |
 | `i2c_scan` | `I2C0` 扫描 7 位地址空间，逐个探测并打印应答的从机 |
-| `i2c_slave` | `I2C0` 主机 + `I2C1` 从机：地址应答、收发、满 FIFO、寄存器访问、非阻塞接口、START/STOP 标志与时钟拉伸 |
+| `i2c_slave` | `I2C0` 主机 + `I2C1` 从机：7/10 位地址应答、收发、满 FIFO、寄存器访问、非阻塞接口、START/STOP 标志与时钟拉伸 |
 | `adc` | 报告 eFuse 校准是否可用，并在四档衰减下采样 13 个 ADC 焊盘 |
 | `adc_etm` | ADC 的 ETM 集成：`SYSTIMER` 启动扫描、ADC 阈值事件与 `SYSTIMER` 停流、ADC 事件驱动 GPIO、GPIO 边沿启动扫描、`arm_scan` 不启动的对照 |
 | `adc2` | ADC2 的三条路径：五个焊盘的 one-shot、两通道 GDMA 扫描（内部通道 2/3 交替）、200 ms 连续采样并核对采样率 |
 | `dma_mem2mem` | GDMA-AHB 的存储到存储拷贝：单描述符 64 B 与四描述符 16 KB 两种链路，逐字节校验并打印吞吐，另用 `CRC-32/MPEG-2` 校验两个方向的 CRC 单元 |
 | `dma_axi` | GDMA-AXI 的存储到存储：三组通道对、四种突发宽度、16 位 CRC（引擎 vs 软件），打印吞吐 |
+| `dma_weight` | GDMA-AXI 加权仲裁：两路 8×4095 B 拷贝并发，在 7:7 / 15:1 / 1:15 下比较完成时间 |
 | `dw_gdma` | DW_GDMA（`DMA`）：四种传输宽度 × 三种 burst 的 mem2mem 全部逐字节校验，实测 164 MB/s |
 | `spi` | GP-SPI2 主机对 GP-SPI3 从机（四根飞线）：时钟模式 0–3 × 1/4/32/64 字节双向校验 |
 | `spi_dma` | GDMA-AXI 驱动的 SPI 主机 DMA：MOSI→MISO 回环跑 64 B–8192 B（含多描述符、奇长度、越界检查）、对从机的半双工收发、描述符不足的拒绝 |
+| `spi_frames` | 帧 API（CMD/ADDR/DUMMY/DATA）对半双工从机：1/2/4 线数据阶段，两个方向各自校验 |
+| `spi_octal` | SPI2 8 线数据阶段：从机逐根采样 D0–D7，确认每一位落在正确的线上 |
 | `sd` | SDHOST 上的 SD 卡：识别、读 CID/CSD 与容量、读第 0 块、双块写入后回读比对、CMD6 高速模式与 25/40 MHz 吞吐对比 |
 | `adc_scan` | ADC1 样式表扫描：两个通道经 GDMA-AHB 交替采样 32 个样本，打印样本数与读数 |
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
@@ -868,12 +871,15 @@ uart.read_dma(&uhci, &dma.rx_channel::<0>(), &mut buffer, &descriptors, 10_000)?
 
 - 100 kHz / 400 kHz 及介于其间的任意 SCL 频率，时钟源 XTAL 或 RC_FAST；
   时序按 ESP-IDF `i2c_ll_master_cal_bus_clk` 的公式算（预分频 + 低/高/等待高/保持/建立）；
-- `write`、`read`、`write_read`（重复起始）与 `probe`；每个等待都有以
+- 7 位与 10 位地址：`write` / `read` / `probe` 及对应的 `write_10bit` / `read_10bit` /
+  `probe_10bit`；10 位读会先写两个地址字节、重复起始后再发一次带读标志的首字节；
+- `write_read`（重复起始）与 `probe`；每个等待都有以
   `delay::micros()` 为准的截止时间，从机拉伸时钟不会误判超时；
 - NACK / 仲裁丢失 / 总线忙 / 超时都有独立错误值；`clear_bus` 发 9 个 SCL 脉冲救总线，
   `reset_fsm` 复位控制器状态机；
-- 一条事务最多 8 个命令寄存器、一 FIFO（32 字节，含地址字节）；写 31 字节、读 32 字节、
-  写读组合写 30 字节，超出返回 `TooManyCommands`/`TooMuchData`；
+- 一条事务最多 8 个命令寄存器、一 FIFO（32 字节，含地址字节）；7 位写 31 字节、读 32 字节、
+  写读组合写 30 字节；10 位因地址多一个字节，写 30 字节、读 32 字节，且 10 位组合读写会超过
+  8 个命令寄存器，所以只提供单次写/读/探测；超出返回 `TooManyCommands`/`TooMuchData`；
 - SCL/SDA 配成开漏、输出使能交给外设，需要外部上拉。
 
 ```rust
@@ -893,7 +899,8 @@ i2c.write_read(0x48, &[0x0f], &mut value).unwrap();
 共用一个外设，所以一个控制器不可能同时是主和从。寄存器布局同一份宏展开，仍然零 trait、
 零实例分派。
 
-- `SlaveConfig`：7 位地址、时钟源、截止时间、是否应答广播地址 `0x00`、是否拉伸、是否开滤波；
+- `SlaveConfig`：7/10 位地址（`address` + `ten_bit`）、时钟源、截止时间、是否应答广播地址
+  `0x00`、是否拉伸、是否开滤波；运行中可用 `set_address_7bit` / `set_address_10bit` 切换；
 - 收发走 32 字节 FIFO：`read`（等主机写完的停止位，把收到的字节取出来）与 `write`
   （把字节排进发送 FIFO 供主机读走），另有 `read_available` / `write_available` 不等人的版本；
 - 状态：`is_addressed`、`master_requests_read`、`stretch_cause`（地址匹配 / 发送空 / 接收满 /
@@ -913,14 +920,22 @@ i2c.write_read(0x48, &[0x0f], &mut value).unwrap();
 - 从机模式下 `TRANS_START` 有个坑：手动模式要求每次地址匹配前都置位，否则从机会 ACK 地址但
   状态机不前进。这里用 `SLV_TX_AUTO_START_EN`（被寻址即自动开始发送）；
 - 主机中途放弃（自己超时后复位状态机）会让从机停在传输中间，光发新的 START 并不能让它复位；
-  这是故障态，正常路径不会出现，但现场调试时要知道。
+  这是故障态，正常路径不会出现，但现场调试时要知道；
+- **改从机地址后要 `CONF_UPGATE`**：`SLAVE_ADDR`/`ADDR_10BIT_EN` 和时序寄存器一样要等
+  `CTR.CONF_UPGATE` 同步一次；不触发时寄存器回读是新值，但硬件仍按旧地址匹配（现场表现：
+  刚切到 10 位地址时探测全 NACK）。10 位从机还要置 `ADDR_10BIT_RW_CHECK_EN`，并把
+  `SLAVE_ADDR[14:7]` 放地址低 8 位、`[6:0]` 放 `0x78 | addr[9:8]`；
+- **一次读事务会清掉从机 RX FIFO**：主从连测时若先写再读，读事务结束后再读 RX FIFO 就只剩
+  0；`i2c_slave` 的 10 位项因此先写、立即取走收到的字节，再做读。
 
 示例 [`i2c_slave`](../esp32p4-examples/src/i2c_slave.rs) 让 `I2C0` 当主机、`I2C1` 当从机，
-跳线 `GPIO16`–`GPIO20`（SDA）与 `GPIO17`–`GPIO21`（SCL），每轮跑 8 项检查：
+跳线 `GPIO6`–`GPIO7`（SDA）与 `GPIO14`–`GPIO15`（SCL）：主机走 GPIO7/GPIO15，从机走
+GPIO6/GPIO14。每轮跑 9 项检查：
 
 | 检查 | 结果 |
 |------|------|
 | 地址 | `0x55` 被应答、`0x56` 被 NACK、回读地址正确 |
+| 10 位地址 | 从机切到 `0x2a5`：探测应答、`0x2a6` 被 NACK、写 2 字节、读 1 字节，再切回 7 位 |
 | 接收 | 主机写 4 字节，从机 `read` 拿到的内容一致 |
 | 发送 | 从机 `write` 排 4 字节，主机读到同样的 4 字节，发送 FIFO 清空 |
 | 满 FIFO | 主机一次写 31 字节（命令寄存器允许的上限），从机读回 31 字节且内容一致 |
@@ -1202,6 +1217,38 @@ dma.copy(MemChannel::Ch1, &src, &mut dst, &descriptors).unwrap();
   `cache::writeback(src)` + `cache::writeback_invalidate(dst)`，否则引擎读到的是缓存里
   还没落盘的旧数据 —— 上板表现是数据与 CRC 都“慢一拍”，看着像引擎少算了一次。
 
+### GDMA-AXI 的加权仲裁
+
+AXI 引擎可以在多个通道同时活跃时按**权重**分配总线份额。权重是每通道、每方向独立的：
+
+```rust
+let dma = AxiDma::init(dp.AXI_DMA, &clocks);
+dma.enable_weighted_arbitration(DEFAULT_WEIGHT_TIMEOUT)?;   // 2000 个 AXI 总线周期
+dma.rx_channel::<0>().set_weight(15);
+dma.tx_channel::<0>().set_weight(15);
+dma.rx_channel::<1>().set_weight(1);
+dma.tx_channel::<1>().set_weight(1);
+```
+
+- 权重 `1..=15`；不启用时引擎回到 `set_priority` 的 0–5 优先级仲裁；
+- `enable_weighted_arbitration` 会设置时间片、把 ESP-IDF 里与权重配套的 "opt" 位清零并打开
+  `WEIGHT_EN.TX/RX`；`set_weight` 自己也会清对应方向的 "opt" 位；
+- **只有 v3.0+ 支持**。更早的 die 上打开全局 `WEIGHT_EN` 会让所有传输永远不完成——这正是
+  roadmap 原先在 v1.3 上记录的现象。驱动现在先读 eFuse，旧 die 返回
+  `Error::UnsupportedRevision`，不会把引擎卡死。
+
+示例 [`dma_weight`](../esp32p4-examples/src/dma_weight.rs) 让两个通道对各拷 8 × 4095 字节，
+同一时刻启动。v3.2 实测（取 5 次最快的一轮）：
+
+| 权重（ch0:ch1） | ch0 | ch1 |
+|---|---|---|
+| 7:7 | 331 µs | 329 µs |
+| 15:1 | 329 µs | 633 µs |
+| 1:15 | 632 µs | 330 µs |
+
+权重 15 的一侧保持原速，权重 1 的一侧被压到约两倍时间；交换权重后结果对称，说明仲裁确实
+按权重生效。
+
 ### DW_GDMA
 
 第三套引擎 `DMA`（[`DwGdma`](../esp32p4-hal/src/dma/dw.rs)）是 DesignWare AHB DMA：4 个通道，
@@ -1238,21 +1285,43 @@ channel.copy(src, dst, &mut item, 100_000)?;   // item: &mut LinkListItem
 
 [`spi`](../esp32p4-hal/src/spi.rs) 覆盖 GP-SPI2 与 GP-SPI3，两条传输通路：
 
-- **CPU 传输**：CPU 填/读控制器里 64 字节的数据缓冲（`SPI_W0..W15`），自己触发每次事务，
+- **字节传输**：CPU 填/读控制器里 64 字节的数据缓冲（`SPI_W0..W15`），自己触发每次事务，
   不依赖任何 DMA；
-- **DMA 传输**：数据由 GDMA-AXI 搬运（SPI2 = `AxiPeripheral::Spi2`，SPI3 = `Spi3`），
-  长度只受描述符链限制，一个描述符 4095 字节。主机仍然自己控制事务与 CS。
+- **帧传输**（`Frame`）：命令 + 地址 + DUMMY + 一个数据阶段，每个阶段的行宽单独给，
+  正是 flash 类器件要的时序。CPU 路径每段 64 字节一截、CS 跨段保持低电平。
+
+数据搬运有两条路：CPU 走 64 字节缓冲，DMA 由 GDMA-AXI 搬运（SPI2 = `AxiPeripheral::Spi2`，
+SPI3 = `Spi3`），长度只受描述符链限制，一个描述符 4095 字节。
 
 - 主机 `Spi2`/`Spi3`：`init` 里配好时钟分频（源为 XTAL 40 MHz）、时钟模式 0–3、位序、
-  CS 建立/保持时间；`transfer` 做全双工，`write`/`read` 是它的两个退化情形
-  （读的时候 MOSI 输出 `0xFF`，因为时钟只在有数据可发时才转）；
+  CS 建立/保持时间、数据线数；`transfer` 做全双工（只能 1 线），`write`/`read` 是它的
+  两个退化情形（1 线读时 MOSI 输出 `0xFF`，因为时钟只在有数据可发时才转）；
   `set_mode`/`set_bit_order` 可在配置后切换；
+- 数据线数：`Config::lines` 取 `Single`/`Dual`/`Quad`/`Octal`，`set_data_pins` 按顺序给
+  D0..Dn 的焊盘（单个 pin，或 2/4/8 元组）。数据线是双向的，焊盘的输出使能取自外设的
+  `spi*_pad_oe`，所以控制器只在发数据的阶段驱动它，接收阶段让给对端；GP-SPI3 没有
+  8 线模式，初始化时就会拒绝；
+- 帧传输：`execute`（CPU）、`execute_write_dma` / `execute_read_dma`（DMA）；
+  `LineWidths` 给命令/地址/数据三个阶段的行宽，`LineWidths::QUAD` 即 1-1-4，
+  `QPI` 即 4-4-4；
 - 主机 DMA：`transfer_dma`（全双工，收发等长）、`write_dma` / `read_dma`（半双工，单向）。
   三者自己把通道接到本实例、开好 owner 检查与描述符写回，调用者只给通道和描述符数组；
   完成判据是最后一个描述符的 owner 位回到 CPU；
 - 从机 `SpiSlave2`/`SpiSlave3`：`start` 先武装（填 TX、设长度），`finish` 等主机把时钟
   打完后取回数据，并回报主机实际打了多少位；
-- 引脚全部经 GPIO 矩阵，任意焊盘都能当 SCK/MOSI/MISO/CS；`set_cs` 可选，用硬件 CS 时
+- 从机半双工 `SpiSlaveHd2`/`SpiSlaveHd3`：主机先用 CMD + ADDR + 8 个 DUMMY 时钟开场，
+  命令字节高 4 位选数据阶段的行宽（`0x21` = 1-1-4 写、`0xA2` = 1-4-4 读…），低 4 位选
+  方向（`0x1` Wr_BUF、`0x2` Rd_BUF）。`load_at` 往共享缓冲（`W0..W15`）里放数据、
+  `arm` 清事务状态、`wait_read`/`wait_written` 等主机那一笔；`copy_from` 回读缓冲。
+  单核上必须先 `arm`，再 `load_at`，等主机跑完再 `wait_*`；
+- 从机 DMA 命令：`Wr_DMA`（`0x03`，4 线是 `0x23`）走 `arm_receive_dma` +
+  `finish_receive_dma`，`Rd_DMA`（`0x04`/`0x24`）走 `arm_send_dma` + `finish_send_dma`；
+  同样是先武装列表、主机跑完再收尾，字节数取描述符写回的长度。通道连到
+  `AxiPeripheral::Spi2`/`Spi3`，描述符与缓存规则和主机侧一致；
+- QPI：主机发 `En_QPI`（`0x06`）后从机进入 4 线命令模式（`SPI_USER.QPI_MODE` 置位），
+  `0xA1`/`0xA2`/`0xA3`/`0xA4` 的 CMD/ADDR/DATA 全是 4 线，`Ex_QPI`（`0xDD`）退回 1 线；
+  `qpi_mode()` 回读状态、`exit_qpi()` 可直接清掉；
+- 引脚全部经 GPIO 矩阵，任意焊盘都能当 SCK/数据线/CS；`set_cs` 可选，用硬件 CS 时
   一次传输的多段 64 字节之间 CS 保持低电平。
 
 ```rust
@@ -1286,6 +1355,22 @@ spi.transfer_dma(&tx, &rx, &sent, &mut received, &descriptors, 400_000).unwrap()
 字节 × 2 种模式 × 2 种位序逐字节比对，并在接收缓冲后面放了 8 字节哨兵检查引擎有没有写越界
 （没有）；再用 SPI3 从机验证两个半双工方向。1 MHz 下 8192 字节实测 65.8 ms，与理论值
 （65.5 ms）相差不到 0.5 %。
+
+多线、帧与从机半双工由两个示例覆盖，接线都是 SPI2 主机对 SPI3 从机：
+
+| 示例 | 接线 | 覆盖 |
+|------|------|------|
+| [`spi_frames`](../esp32p4-examples/src/spi_frames.rs) | `SCK 20↔16`、`CS 23↔19`、`D0 21↔17`、`D1 22↔18`、`D2 32↔26`、`D3 33↔27` | 帧 API + 1/2/4 线数据阶段两个方向各校验一遍，最后用 GDMA-AXI 再跑一遍 64 字节收发 |
+| [`spi_octal`](../esp32p4-examples/src/spi_octal.rs) | 同上再加 `D4 46↔2`、`D5 47↔3`、`D6 48↔4`、`D7 6↔5` | 8 线数据阶段：从机 1 线模式逐个采样 8 根线，比对每一位落在哪根线上 |
+| [`spi_slave_dma`](../esp32p4-examples/src/spi_slave_dma.rs) | 同 `spi_frames` 的 6 根 | 从机 `Wr_DMA`/`Rd_DMA`（1 线与 4 线数据阶段各一遍，通道 1、64 字节）+ QPI（`0x06` → `0xA1`/`0xA2` → `0xDD`） |
+
+两个只在多线/半双工上才暴露的点：
+
+- **数据线的输出使能必须来自外设**：一根线两个方向都用，焊盘的 `OEN_SEL` 要选
+  `spi*_pad_oe`（`route_output_signal_peripheral_enable`），控制器在发数据阶段才驱动它，
+  接收阶段让给对端。用 `GPIO_ENABLE` 常开的话两边会互相顶；
+- **LP 域焊盘要先交还**：GPIO6 这类 LP 焊盘的 `PAD_MUX_SEL` 跨热复位保留，LP 侧用过之后
+  从 HP 侧驱动不到管脚（`esp32p4_lp::release_lp_pad`，示例 `spi_octal` 里就是这一条）。
 
 四个只在硬件上才暴露的点：
 
@@ -2011,23 +2096,27 @@ alias.unmap();
 - 引擎写进 `dst` 的数据要 `invalidate` 之后 core 才读得到；
 - **别用 `0x8800_0000` 别名给 DMA**：引擎不认这个别名（描述符挂上去通道永远不完成）。
 
-示例 [`psram_dma`](../esp32p4-examples/src/psram_dma.rs) 把这四条逐一验过。它同时钉住了一个
-**限制**：**引擎从 PSRAM 读的时候会偶发丢字节**。16 轮 4080 字节的 PSRAM→SRAM 通常有 2 轮
-出错（32 字节），同一个循环拉长到 40 轮是 10 轮、176 字节；PSRAM→PSRAM 则 12–15 轮（用
-uncached 别名复核后仍有 192 字节是真的丢了）。**写方向是干净的**：SRAM→PSRAM 40 轮 0 错，
-同样的缓冲区交给 CPU 自己 memcpy 也 0 错，所以不是缓冲区或校验的问题。丢掉的块起点总是落在
-`64k + 2`、长度是 16 字节的倍数，指向 MSPI 的读数据通路。已排除采样点相关的一切：
-`EXTRA_DUMMY_CYCLELEN` 0–7、DQS 相位 4 档 × 每引脚 delayline 0–15（64 个组合里偶发 0 错、
-复测又不稳定）、burst 宽度 B8–B64、通道优先级、长度 64 字节对齐。
+示例 [`psram_dma`](../esp32p4-examples/src/psram_dma.rs) 把这些规则逐一验过，并在 40 轮
+4080 字节上断言读写两个方向都 0 错。
 
-早先「单向干净、只有双向丢 32–128 字节」的结论不成立：那次单向测量里 `copy` 只取了两端的
-较短者，而 SRAM 端当时只有一个 cache line，实际只移动了 64 字节，日志里的「4080 bytes」是
-BULK 常量而不是传输长度。
+### PSRAM 的时钟与读采样校准
 
-因此 [`AxiDma::copy`](../esp32p4-hal/src/dma/axi.rs) 在两端都落在 PSRAM 时返回
-`Error::ExternalMemoryCopy`，而不是悄悄返回错数据；一端在内部 RAM 的双向传输照常可用。
-剩下的路只有照 ESP-IDF 的完整 DQS + delay-line 校准流程重做一遍，或者确认这是硬件限制
-（roadmap 的 `psram` 行跟这条）。
+PSRAM 驱动只支持 **v3.0 及以后**的芯片，总线固定 250 MHz（MPLL 500 MHz）。
+
+[`Psram::init`](../esp32p4-hal/src/psram/mod.rs) 在 bring-up 里会扫读采样窗口：先扫 DQS
+相位 4 档，再在选中的相位下扫 31 组「数据 delayline / DQS delayline」组合；每组要连续
+100 次读回同一份 128 字节参考数据才算出窗口，最后把最宽窗口的中点写进 `IOMUX_MSPI_PIN`
+（相位取窗口的第一点）。算法与 ESP-IDF 的 `mspi_timing_by_dqs.c` 一致，数据通过
+`PSRAM_MSPI1` 的直连事务搬运，不依赖 MMU 映射，所以在 `map()` 之前就能跑。v3.0 专属的
+rev3 workaround 只在 `revision == 300` 时启用。
+
+校准结果打在 debug 日志里（`PSRAM: read window phase … data delay …`）。v3.2 板实测窗口是
+phase 0、data delay 1 / dqs 0（18 组连续可用）。上板压力结果：200 轮 64 KB 读、200 轮
+`64k + 2` 起点的 4080 字节读、50 轮 64 KB PSRAM→PSRAM 全部 0 错；`psram_dma` 的 40 轮
+4080 字节读写也各 0 错。
+
+两端都在 PSRAM 的 [`AxiDma::copy`](../esp32p4-hal/src/dma/axi.rs) 同样可用，上面那 50 轮
+就是用这条路径跑的；一端在内部 RAM 的传输不受影响。
 
 ## 定时器
 
@@ -2281,7 +2370,7 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 | `gpio` | 引脚模型：`LpPin<Input/Output/OpenDrain/Analog>`、上下拉、驱动强度、迟滞/保持、LP GPIO 矩阵路由（14 个输入信号、16 个输出选择） |
 | `interrupt` | LP 中断分发：注册 `fn()`、按中断 ID 使能、`LP_INTR.STATUS` 驱动的派发 |
 | `uart` | LP UART：矩阵或 IO MUX 引脚、波特率按 `LP_PERI_CLK` 计算、阻塞收发 |
-| `i2c` | LP I2C 主机：命令列表、100 kHz 时序、`write`/`read`/`probe` |
+| `i2c` | LP I2C 主机：命令列表（START/WRITE/STOP/END）、100 kHz 时序、`write`/`read`/`probe` |
 | `timer` | LP TIMER：48 位计数器与比较器 0 中断 |
 | `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
 | `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
@@ -2331,7 +2420,7 @@ always-on 慢时钟）、外设自己的门控（`LP_UART_CONF1.CLK_EN`、
 | LP UART 经矩阵收发（GPIO6↔GPIO7 短接，3 字节帧） | 通过，可重复 |
 | LP UART 走 IO MUX 直连（GPIO14↔GPIO15 短接） | 通过，可重复 |
 | I2C 空闲电平（上拉后 SCL/SDA 为高） | 通过 |
-| LP I2C `probe` | **未通过**：`TRANS_START`、`BYTE_TRANS_DONE`、`DET_START` 都出现，但没有 `NACK` 也没有 `TRANS_COMPLETE`，FSM 在地址字节后停住 |
+| LP I2C 与 HP 从机对通 | 通过：GPIO14/15 作 SCL、GPIO6/7 作 SDA，HP `I2C1` 从机在 `0x50` 应答；空地址 `0x51` 返回 NACK，LP 写 1 字节到从机、再读回从机预置的 `0xa5` |
 
 UART 矩阵路径曾经一直不通，根因是**漏了 `SIGn_IN_SEL`**：TRM 10.4.7.1 的第一步就
 要求置位它，外设才会从矩阵取输入；不清零它时外设读的是自己的 IO MUX 直连输入，
@@ -2350,8 +2439,10 @@ LP TIMER 曾经失败，原因不在时钟而在**中断组选错**：TRM 19.6 �
 目标时刻 0"，`LP_INT_RAW` 是"到达目标时刻 1"；目标写在 `tar0` 却使能、读取
 `LP_INT_*`，就永远等不到。改用 `INT_ENA/INT_RAW/INT_CLR` 后三次匹配都能进 handler。
 
-I2C 的下一步是硬件层面的上拉强度/速率：内部上拉能让空闲读回高电平，但边沿可能
-不够陡，先试 10 kHz 或加 4.7 kΩ 外部上拉。
+LP I2C 最初在地址字节后停住，根因在命令列表而不是电气：`RSTART` 的 `byte_num`
+没有意义，地址必须由紧随其后的 `WRITE` 发出；`READ`/`STOP` 的操作码是 3/2（从 HP
+驱动复制时抄反成了 2/3），并且 STOP 后还要一条 `END`，否则状态机会继续执行陈旧的
+命令槽。改正后 100 kHz 下用内部上拉就能与 HP 从机对通。
 
 ### 编译 LP 固件
 

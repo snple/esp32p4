@@ -466,7 +466,7 @@ P3 之后。
 | **P2** | `LP_MAILBOX` PAC 块 + 共享 ABI + 双向中断 + `lp_pingpong` | P1 | 1000 次 ping-pong 无丢包 |
 | **P3** | LP 睡眠请求、HP 唤醒、唤醒源、异常上报、`lp_sleep_wake` | P1/P2、PMU | 睡眠-唤醒计数正确 |
 | **P4** | LP 引脚模型 + LP GPIO + `lp_blink` | P1 | 已完成：引脚模型（模式、上下拉、迟滞/保持、矩阵路由）与 GPIO 边沿中断在 v3.2 通过 |
-| **P5** | LP UART / LP I2C / LP TIMER / LP WDT | P4 | 部分：WDT、TIMER 周期中断与 UART 全部通过；I2C 在地址字节后停住，见 usage.md 的验证状态 |
+| **P5** | LP UART / LP I2C / LP TIMER / LP WDT | P4 | 完成：WDT、TIMER 周期中断、UART 与 I2C 全部通过（I2C 与 HP 从机对通，见 usage.md 的验证状态） |
 | **P6** | LP ADC / TSENS / TOUCH / I2S / VAD + LP ETM | P4/P5 | 各自示例 |
 | **P7** | LP JTAG 调试、性能计数、PAU/深睡 | P3 | 可选 |
 
