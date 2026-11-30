@@ -16,11 +16,13 @@
 //! 4. enable the DLL, configure the pads and the CS timing,
 //! 5. program the PSRAM mode registers through `PSRAM_MSPI1`,
 //! 6. detect the density, configure the AXI controller,
-//! 7. map the pages into the `0x4800_0000` window.
+//! 7. sweep the read sampling window ([`super::tuning`]),
+//! 8. map the pages into the `0x4800_0000` window.
 //!
-//! Mode-register access is the only part that needs ROM helpers: the command
-//! sequencer setup (`esp_rom_spi_cmd_config`) is not documented anywhere but
-//! in the ESP-IDF HAL, so the two ROM entry points are provided by `link.x`.
+//! Mode-register access and the calibration read-out are the only parts that
+//! need ROM helpers: the command sequencer setup (`esp_rom_spi_cmd_config`) is
+//! not documented anywhere but in the ESP-IDF HAL, so the three ROM entry
+//! points are provided by `link.x`.
 
 use core::ptr::null_mut;
 
@@ -42,6 +44,12 @@ const MR8_MR9: u32 = 0x8;
 const CMD_MR_READ: u16 = 0x4040;
 /// Write mode-register command (OPI-DTR, 16-bit command).
 const CMD_MR_WRITE: u16 = 0xc0c0;
+/// Synchronous read command (OPI-DTR, 16-bit command).
+pub(super) const CMD_SYNC_READ: u16 = 0x0000;
+/// Synchronous write command (OPI-DTR, 16-bit command).
+pub(super) const CMD_SYNC_WRITE: u16 = 0x8080;
+/// Most bytes one ROM command transaction can move through the FIFO.
+pub(super) const FIFO_MAX: usize = 64;
 
 /// ROM's controller index for the PSRAM MSPI.
 const ROM_PSRAM_MSPI: i32 = 3;
@@ -65,7 +73,7 @@ pub(crate) struct Timing {
     pub reg_dummy_bits: u32,
 }
 
-/// 250 MHz, the fastest frequency the default MPLL configuration supports.
+/// 250 MHz, the PSRAM bus clock on v3.0 and later dies.
 pub(crate) const MHZ_250: Timing = Timing {
     bus_clock_mhz: 250,
     mr0_read_latency: 6,
@@ -95,6 +103,13 @@ struct RomSpiCmd {
 unsafe extern "C" {
     fn esp_rom_spi_set_op_mode(spi_num: i32, mode: u32);
     fn esp_rom_spi_cmd_config(spi_num: i32, pcmd: *mut RomSpiCmd);
+    fn esp_rom_spi_cmd_start(
+        spi_num: i32,
+        rx_buf: *mut u8,
+        rx_len: u16,
+        cs_en_mask: u8,
+        is_write_erase: bool,
+    );
 }
 
 /// Powers the MSPI PHY LDOs.
@@ -256,6 +271,83 @@ fn kick_and_wait() -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// Runs one synchronous read or write through the direct (`PSRAM_MSPI1`) path.
+///
+/// `tx` and `rx` are at most [`FIFO_MAX`] bytes; the caller splits longer
+/// transfers. This is the path the timing calibration reads its reference data
+/// with, so it must not depend on the cache controller or the MMU mapping.
+pub(super) fn direct_transaction(
+    cmd: u16,
+    addr: u32,
+    dummy_bits: u32,
+    tx: &[u8],
+    rx: &mut [u8],
+) -> Result<(), Error> {
+    debug_assert!(tx.len() <= FIFO_MAX && rx.len() <= FIFO_MAX);
+    let rx_ptr = if rx.is_empty() {
+        null_mut()
+    } else {
+        rx.as_mut_ptr()
+    };
+    let mut addr = addr;
+    let mut conf = RomSpiCmd {
+        cmd,
+        cmd_bit_len: 16,
+        addr: &raw mut addr,
+        addr_bit_len: 32,
+        tx_data: if tx.is_empty() {
+            null_mut()
+        } else {
+            tx.as_ptr() as *mut u32
+        },
+        tx_data_bit_len: (tx.len() * 8) as u32,
+        rx_data: if rx.is_empty() {
+            null_mut()
+        } else {
+            rx.as_mut_ptr().cast()
+        },
+        rx_data_bit_len: (rx.len() * 8) as u32,
+        dummy_bit_len: dummy_bits,
+    };
+
+    // SAFETY: the ROM helpers only touch the MSPI controller, and both buffers
+    // live for the duration of the call.
+    unsafe {
+        esp_rom_spi_set_op_mode(ROM_PSRAM_MSPI, ROM_MODE_OPI_DTR);
+        esp_rom_spi_cmd_config(ROM_PSRAM_MSPI, &raw mut conf);
+        // CS1 selects the PSRAM die; the ROM sets the CS enables from the mask.
+        esp_rom_spi_cmd_start(ROM_PSRAM_MSPI, rx_ptr, rx.len() as u16, 1 << 1, false);
+    }
+
+    // `cmd_start` is synchronous in the ROM, but waiting on `USR` makes a
+    // different ROM revision's early return harmless.
+    let spi = unsafe { PSRAM_MSPI1::steal() };
+    let mut timeout = 1_000_000;
+    while spi.spi_mem_cmd.spi_mem_usr() {
+        if timeout == 0 {
+            return Err(Error::Timeout);
+        }
+        timeout -= 1;
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
+/// Enables the variable-dummy mode on the direct controller, as ESP-IDF does
+/// once tuning has picked the sampling window.
+pub(super) fn enable_variable_dummy() {
+    unsafe { PSRAM_MSPI1::steal() }
+        .spi_mem_ddr
+        .set_spi_fmem_var_dummy();
+}
+
+/// Disables the variable-dummy mode on the direct controller for the sweep.
+pub(super) fn disable_variable_dummy() {
+    unsafe { PSRAM_MSPI1::steal() }
+        .spi_mem_ddr
+        .clr_spi_fmem_var_dummy();
 }
 
 /// Reads a mode-register pair from the PSRAM die.
@@ -428,6 +520,40 @@ pub(crate) fn init(timing: &Timing, is_hex: bool, rev3: bool) -> Result<usize, E
     );
 
     configure_controller(timing, is_hex);
+
+    // The calibration moves its reference data with the same dummy lengths the
+    // cache controller uses; `Timing` stores the register value (`n - 1`).
+    match super::tuning::run(
+        is_hex,
+        timing.read_dummy_bits as u32 + 1,
+        timing.write_dummy_bits as u32 + 1,
+    ) {
+        Some(window) => {
+            debug!(
+                "PSRAM: read window phase {} ({} points), data delay {} / dqs delay {} ({} points)",
+                window.phase,
+                window.phase_run,
+                window.data_delayline,
+                window.dqs_delayline,
+                window.delayline_run
+            );
+            // Without `defmt` the log above compiles out; keep the fields used
+            // so a bare HAL build has no dead-code warning.
+            let _ = (
+                window.phase,
+                window.data_delayline,
+                window.dqs_delayline,
+                window.phase_run,
+                window.delayline_run,
+            );
+        }
+        None => {
+            warn!("PSRAM: timing calibration found no clean read window, using 0/0");
+        }
+    }
+    // ESP-IDF turns the variable-dummy mode on for both controllers once the
+    // sampling window is fixed.
+    enable_variable_dummy();
 
     if rev3 {
         rev3_workaround();

@@ -7,12 +7,13 @@
 //! - the core writes into L1, which L2 cannot see until it is written back, so
 //!   a transmit buffer needs `cache::writeback` — L1 only, L2 already has it;
 //! - a bus master writes into L2, which the core then has to re-read, so a
-//!   receive buffer needs `cache::invalidate` — again L1 only. Invalidating L2
-//!   would throw away exactly the data the engine just put there.
+//!   receive buffer needs `cache::invalidate` — again L1 only. The engine's
+//!   write also reaches the die, so invalidating L2 afterwards does not undo
+//!   it; the last check probes exactly that.
 //!
-//! The checks below are the four cases in order: a transmit buffer, a receive
-//! buffer, a 260 kB copy through PSRAM, and a demonstration that the L2 half of
-//! the map is harmful (it drops the engine's writes).
+//! The checks below are the transmit and receive directions, a few hundred
+//! kilobytes each way in 40 rounds, a PSRAM-to-PSRAM copy, and a probe of what
+//! an L2 invalidate does to the engine's data.
 
 #![no_std]
 #![no_main]
@@ -44,7 +45,7 @@ const LINE: usize = 64;
 /// Rounds the one-direction checks run. A single pass reads clean often
 /// enough to look correct, which is how "only the both-ways copy is lossy"
 /// was concluded once.
-const ROUNDS: usize = 16;
+const ROUNDS: usize = 40;
 /// Where the one-direction rounds start, past the two buffers above.
 const ROUND_BASE: usize = 2 * BULK;
 /// Bytes between rounds, so no round reuses a cached line.
@@ -237,8 +238,6 @@ fn main() -> ! {
             write_wrong += wrong;
         }
     }
-    // Reported, not asserted: the engine drops bytes when it *reads* PSRAM. See
-    // the roadmap entry for the missing SPI timing tuning.
     defmt::info!(
         "psram read {} x {} bytes: {} bad rounds, {} wrong; write: {} bad rounds, {} wrong",
         ROUNDS,
@@ -248,20 +247,26 @@ fn main() -> ! {
         write_bad_rounds,
         write_wrong
     );
+    // The read timing is calibrated during `Psram::init`; losing a burst here
+    // means the window moved (temperature, a different die) or the calibration
+    // found nothing.
+    assert_eq!(read_wrong, 0, "the engine lost bytes reading PSRAM");
+    assert_eq!(write_wrong, 0, "the engine lost bytes writing PSRAM");
 
-    // Both directions at once is the one case that does not survive: the two
-    // AXI channels read and write the same die and lose bytes, whatever the
-    // timing. The driver refuses it instead of returning wrong data.
-    let refused = dma.copy(AxiMemChannel::Ch0, src, dst, descriptors);
-    defmt::info!("psram to psram copy: {:?} (refused)", refused);
-    assert_eq!(
-        refused,
-        Err(esp32p4_hal::dma::Error::ExternalMemoryCopy),
-        "a PSRAM to PSRAM copy has to be refused"
+    // Both directions at once, verified through the uncached alias.
+    let copied = dma
+        .copy(AxiMemChannel::Ch0, src, dst, descriptors)
+        .expect("the PSRAM to PSRAM copy failed");
+    let held = unsafe { core::slice::from_raw_parts(psram.base().add(0x4000_0000 + BULK), BULK) };
+    let wrong = src.iter().zip(held.iter()).filter(|(a, b)| a != b).count();
+    defmt::info!(
+        "psram to psram copy: {} bytes, {} wrong through the alias",
+        copied,
+        wrong
     );
+    assert_eq!(wrong, 0, "the PSRAM to PSRAM copy lost bytes");
 
-    // Finally, why the L2 half of the map is not merely unnecessary but wrong:
-    // invalidating L2 throws away what the engine wrote there.
+    // Finally, what invalidating L2 as well does to the engine's data.
     let probe = unsafe { core::slice::from_raw_parts_mut(psram.base().add(2 * BULK), LINE) };
     probe.fill(0x33);
     cache::writeback(probe.as_ptr().cast(), LINE);
@@ -278,13 +283,11 @@ fn main() -> ! {
         cache_regs.sync_ctrl.write_bits(1);
         while !cache_regs.sync_ctrl.sync_done() {}
     }
-    // What is left is what PSRAM really holds: the engine's 0x44 went down with
-    // the dirty L2 line, and 0x33 — the value before the copy — comes back.
+    // What comes back is what PSRAM really holds. The engine's write reached the
+    // die, so dropping the cache lines cannot lose it; 0x44 here means the L2
+    // invalidate did not (and should not) undo the engine's write.
     let lost = probe[0];
-    defmt::info!(
-        "after an L1+L2 invalidate: {=u8:x} (0x33 means the engine's 0x44 was dropped)",
-        lost
-    );
+    defmt::info!("after an L1+L2 invalidate: {=u8:x}", lost);
 
     defmt::info!("psram dma: cache rules hold, bulk transfers reported above");
 

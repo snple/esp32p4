@@ -1,7 +1,8 @@
 //! In-package PSRAM support.
 //!
 //! ESP32-P4 dies with embedded PSRAM stack 16 MB or 32 MB of pseudo-static RAM
-//! on top of the SoC, wired to dedicated MSPI pads. It is invisible until the
+//! on top of the SoC, wired to dedicated MSPI pads. Only silicon v3.0 and later
+//! is supported. It is invisible until the
 //! MSPI controllers, the PHY and the MMU are programmed, so [`Psram::init`]
 //! runs the full bring-up and maps the die into the `0x4800_0000` window.
 //!
@@ -14,8 +15,10 @@
 //!
 //! - 16-line (hex, default) and 8-line (oct) DDR interfaces
 //! - Automatic density detection through mode register 2 (16/32 MB)
-//! - 250 MHz bus clock from the MPLL, no PLL configuration from the
-//!   application required
+//! - 250 MHz bus clock from the MPLL; the application does not configure the
+//!   PLL itself
+//! - Read-timing calibration (DQS phase and per-pin delay lines), so the
+//!   sampling point sits in the middle of the eye instead of at its edge
 //! - Optional allocator: [`PsramAllocator`]
 //! - Mapping through [`crate::mmu::Region`], with the cached and uncached
 //!   addresses exposed as `Psram::base` / `Psram::uncached_base`
@@ -43,6 +46,7 @@ mod alloc;
 mod mpll;
 mod mspi;
 mod pads;
+mod tuning;
 
 pub use alloc::PsramAllocator;
 
@@ -80,9 +84,10 @@ pub struct PsramConfig {
     pub size: PsramSize,
     /// Enable the silicon revision 3.0 workaround.
     ///
-    /// ESP32-P4 v3.0 (ECO5) needs two dummy reads and a controller reset before
-    /// the MMU mapping is committed. Use [`PsramConfig::from_efuse`] to set it
-    /// from the chip version instead of hard-coding the revision.
+    /// Exactly ESP32-P4 v3.0 (ECO5) needs two dummy reads and a controller
+    /// reset before the MMU mapping is committed. Use
+    /// [`PsramConfig::from_efuse`] to set it from the chip version instead of
+    /// hard-coding the revision.
     pub rev3_workaround: bool,
     /// Write and read back a pattern after mapping.
     pub verify: bool,
@@ -102,11 +107,12 @@ impl Default for PsramConfig {
 impl PsramConfig {
     /// Build a configuration whose revision-dependent parts come from eFuse.
     ///
-    /// Currently that is [`rev3_workaround`](Self::rev3_workaround): dies at
-    /// v3.0 or later need the workaround, older ones do not.
+    /// Currently that is [`rev3_workaround`](Self::rev3_workaround): ESP-IDF
+    /// applies it only on v3.0, where the bug exists; v3.1 and later have it
+    /// fixed.
     pub fn from_efuse(efuse: &crate::efuse::Efuse) -> Self {
         Self {
-            rev3_workaround: efuse.chip_version().revision() >= 300,
+            rev3_workaround: efuse.chip_version().revision() == 300,
             ..Self::default()
         }
     }
