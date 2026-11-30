@@ -96,10 +96,12 @@ pub(crate) fn run(is_hex: bool, read_dummy: u32, write_dummy: u32) -> Option<Win
     let (phase_run, phase_end) = longest_run(&good);
     // ESP-IDF takes the first point of the widest run for the phase and the
     // middle of the widest run for the delay line.
+    // `phase_end + 1 - phase_run`, not `phase_end - phase_run + 1`: a run that
+    // starts at index 0 makes the second form subtract one from zero.
     let phase_id = if phase_run == 0 {
         0
     } else {
-        phase_end - phase_run + 1
+        phase_end + 1 - phase_run
     };
     let phase = PHASES[phase_id];
     pads::set_phase(is_hex, phase);
