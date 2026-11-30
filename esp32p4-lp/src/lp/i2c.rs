@@ -20,14 +20,16 @@ use esp32p4_pac::{
     lp_peri::{ClkEn, ResetEn},
 };
 
-/// `RESTART` op code: send the address byte from the FIFO and (re)start.
+/// `RSTART` op code: send a START (or repeated START) condition.
 const OPCODE_RSTART: u32 = 6;
 /// `WRITE` op code: send `byte_num` bytes from the FIFO.
 const OPCODE_WRITE: u32 = 1;
+/// `STOP` op code: send a STOP and finish the command sequence.
+const OPCODE_STOP: u32 = 2;
 /// `READ` op code: receive `byte_num` bytes into the FIFO.
-const OPCODE_READ: u32 = 2;
-/// `STOP` op code.
-const OPCODE_STOP: u32 = 3;
+const OPCODE_READ: u32 = 3;
+/// `END` op code: hold SCL low and stop fetching commands.
+const OPCODE_END: u32 = 4;
 
 fn i2c() -> &'static esp32p4_pac::lp_i2c0::RegisterBlock {
     // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
@@ -172,47 +174,71 @@ impl LpI2c {
         }
     }
 
-    /// Writes `bytes` to the 7-bit `address`.
-    pub fn write(&mut self, address: u8, bytes: &[u8]) -> Result<(), Error> {
+    /// Prepares the FIFOs and interrupt flags for one command sequence.
+    fn begin(&self) {
         let i2c = i2c();
         i2c.int_clr.write_bits(u32::MAX);
         i2c.fifo_conf
             .modify_bits(|v| v | FifoConf::TX_FIFO_RST | FifoConf::RX_FIFO_RST);
         i2c.fifo_conf
             .modify_bits(|v| v & !(FifoConf::TX_FIFO_RST | FifoConf::RX_FIFO_RST));
+    }
 
+    /// Writes `bytes` to the 7-bit `address`.
+    pub fn write(&mut self, address: u8, bytes: &[u8]) -> Result<(), Error> {
+        assert!(bytes.len() + 1 <= 32, "the TX FIFO holds 32 bytes");
+        self.begin();
+
+        let i2c = i2c();
         i2c.data.write_bits(u32::from(address) << 1);
         for &byte in bytes {
             i2c.data.write_bits(u32::from(byte));
         }
 
-        i2c.comd0.write_bits(command(1, true, false, OPCODE_RSTART));
-        if bytes.is_empty() {
-            i2c.comd1.write_bits(command(0, false, false, OPCODE_STOP));
-        } else {
-            i2c.comd1
-                .write_bits(command(bytes.len() as u32, false, false, OPCODE_WRITE));
-            i2c.comd2.write_bits(command(0, false, false, OPCODE_STOP));
-        }
+        i2c.comd0
+            .write_bits(command(0, false, false, OPCODE_RSTART));
+        // The address and the payload are one WRITE command; `ack_check_en`
+        // makes the controller stop and report when the slave NACKs.
+        i2c.comd1
+            .write_bits(command(1 + bytes.len() as u32, true, false, OPCODE_WRITE));
+        i2c.comd2.write_bits(command(0, false, false, OPCODE_STOP));
+        // Without END the state machine keeps fetching the stale slots after
+        // STOP and stalls the bus (same trap as the HP controller).
+        i2c.comd3.write_bits(command(0, false, false, OPCODE_END));
         i2c.ctr.modify_bits(|v| v | Ctr::TRANS_START);
         self.wait()
     }
 
     /// Reads into `buf` from the 7-bit `address`.
     pub fn read(&mut self, address: u8, buf: &mut [u8]) -> Result<(), Error> {
-        let i2c = i2c();
-        i2c.int_clr.write_bits(u32::MAX);
-        i2c.fifo_conf
-            .modify_bits(|v| v | FifoConf::TX_FIFO_RST | FifoConf::RX_FIFO_RST);
-        i2c.fifo_conf
-            .modify_bits(|v| v & !(FifoConf::TX_FIFO_RST | FifoConf::RX_FIFO_RST));
+        if buf.is_empty() {
+            return Ok(());
+        }
+        assert!(buf.len() <= 32, "the RX FIFO holds 32 bytes");
+        self.begin();
 
+        let i2c = i2c();
         i2c.data.write_bits(u32::from(address) << 1 | 1);
-        i2c.comd0.write_bits(command(1, true, false, OPCODE_RSTART));
-        // The last byte gets a NACK so the slave releases SDA.
-        i2c.comd1
-            .write_bits(command(buf.len() as u32, true, true, OPCODE_READ));
-        i2c.comd2.write_bits(command(0, false, false, OPCODE_STOP));
+
+        i2c.comd0
+            .write_bits(command(0, false, false, OPCODE_RSTART));
+        i2c.comd1.write_bits(command(1, true, false, OPCODE_WRITE));
+        // Every byte but the last is acknowledged; the last one is NACKed so
+        // the slave releases SDA.
+        let mut slot = 2;
+        if buf.len() > 1 {
+            Self::write_command(
+                slot,
+                command(buf.len() as u32 - 1, false, false, OPCODE_READ),
+            );
+            slot += 1;
+        }
+        Self::write_command(slot, command(1, false, true, OPCODE_READ));
+        slot += 1;
+        Self::write_command(slot, command(0, false, false, OPCODE_STOP));
+        slot += 1;
+        Self::write_command(slot, command(0, false, false, OPCODE_END));
+
         i2c.ctr.modify_bits(|v| v | Ctr::TRANS_START);
         self.wait()?;
 
@@ -220,6 +246,21 @@ impl LpI2c {
             *slot = i2c.data.read_bits() as u8;
         }
         Ok(())
+    }
+
+    /// Writes one command word; the eight registers are separate PAC types.
+    fn write_command(index: usize, value: u32) {
+        let i2c = i2c();
+        match index {
+            0 => i2c.comd0.write_bits(value),
+            1 => i2c.comd1.write_bits(value),
+            2 => i2c.comd2.write_bits(value),
+            3 => i2c.comd3.write_bits(value),
+            4 => i2c.comd4.write_bits(value),
+            5 => i2c.comd5.write_bits(value),
+            6 => i2c.comd6.write_bits(value),
+            _ => i2c.comd7.write_bits(value),
+        }
     }
 
     /// Whether a device answers at the 7-bit `address`.

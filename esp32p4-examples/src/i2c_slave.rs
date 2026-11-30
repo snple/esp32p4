@@ -6,7 +6,8 @@
 //! a bench wire but not for a real bus — fit the usual 2.2-4.7 kΩ pull-ups for
 //! that.
 //!
-//! Wiring: `GPIO16`–`GPIO20` carries SDA, `GPIO17`–`GPIO21` carries SCL.
+//! Wiring: `GPIO6`–`GPIO7` carries SDA, `GPIO14`–`GPIO15` carries SCL; the
+//! master drives 7/15 and the slave answers on 6/14.
 //!
 //! Clock stretching is configured off. It exists so that a slow slave can hold
 //! SCL while it services its FIFO, which means the master blocks inside
@@ -65,21 +66,33 @@ fn slave_isr() {
 }
 
 /// Master SDA, jumpered to [`SDA_SLAVE`].
-const SDA_MASTER: u32 = 16;
+const SDA_MASTER: u32 = 7;
 /// Master SCL, jumpered to [`SCL_SLAVE`].
-const SCL_MASTER: u32 = 17;
+const SCL_MASTER: u32 = 15;
 /// Slave SDA.
-const SDA_SLAVE: u32 = 20;
+const SDA_SLAVE: u32 = 6;
 /// Slave SCL.
-const SCL_SLAVE: u32 = 21;
+const SCL_SLAVE: u32 = 14;
 
-/// The address the slave answers to.
+/// The 7-bit address the slave answers to.
 const ADDRESS: u8 = 0x55;
+/// The 10-bit address the slave answers to.
+const ADDRESS_10: u16 = 0x2a5;
+/// Byte the slave queues for the 10-bit read.
+const TEN_BIT_READ: u8 = 0xc3;
 
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
     let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+
+    // The LP pad mux survives a warm reset, so a pad an LP image used stays
+    // routed away from the HP GPIO block. Release the four wires first.
+    dp.LP_PERI.clk_en.set_ck_en_lp_iomux();
+    for pin in [SDA_MASTER, SCL_MASTER, SDA_SLAVE, SCL_SLAVE] {
+        esp32p4_lp::release_lp_pad(pin as u8);
+    }
+
     let pins = Pins::init(dp.GPIO, dp.IO_MUX, &dp.HP_SYS_CLKRST);
 
     let mut sda_master = pins.pin::<SDA_MASTER>();
@@ -97,7 +110,9 @@ fn main() -> ! {
 
     let slave = I2c1Slave::init(
         dp.I2C1,
-        &SlaveConfig::default().address(ADDRESS).stretch(false),
+        &SlaveConfig::default()
+            .address(ADDRESS.into())
+            .stretch(false),
         &dp.HP_SYS_CLKRST,
     );
     slave.set_pins(scl_slave, sda_slave);
@@ -113,6 +128,7 @@ fn main() -> ! {
     let _slave_interrupt = install_slave_interrupt(&slave);
 
     loop {
+        check_10bit(&master, &slave);
         check_address(&master, &slave);
         check_receive(&master, &slave);
         check_transmit(&master, &slave);
@@ -152,9 +168,64 @@ fn report(label: &str, ok: bool) {
     defmt::info!("{=str}: {} ", label, if ok { "ok" } else { "FAIL" });
 }
 
+/// The slave answers a 10-bit address: probe, write and read.
+fn check_10bit(master: &I2c0, slave: &I2c1Slave) {
+    let configured = slave.set_address_10bit(ADDRESS_10).is_ok()
+        && slave.is_10bit()
+        && slave.address() == ADDRESS_10;
+    slave.reset_fifos();
+    slave.clear_stop();
+
+    let acked = master.probe_10bit(ADDRESS_10);
+    slave.clear_stop();
+    let silent = master.probe_10bit(ADDRESS_10 + 1);
+    slave.clear_stop();
+
+    // Write first and drain the receive FIFO before reading: a read transfer
+    // clears it, so a later read would hide the byte the write delivered.
+    let sent = [0x5a, 0xa5];
+    let wrote = master.write_10bit(ADDRESS_10, &sent);
+    let mut received = [0u8; 4];
+    let count = slave.read_available(&mut received);
+    slave.clear_stop();
+    let write_ok = count == sent.len() && received[..count] == sent[..];
+
+    let queued = slave.write(&[TEN_BIT_READ]).unwrap_or(0) == 1;
+    let mut read_back = [0u8; 1];
+    let read = master.read_10bit(ADDRESS_10, &mut read_back);
+    slave.clear_stop();
+    let read_ok = queued && read.is_ok() && read_back[0] == TEN_BIT_READ;
+
+    // Back to 7-bit for the checks that follow this one.
+    let _ = slave.set_address_7bit(ADDRESS.into());
+    slave.reset_fifos();
+    slave.clear_stop();
+
+    defmt::info!(
+        "address 10-bit: configured {=bool}, probe {=?}, wrong-probe {=?}, write {=?} {=[u8]}, read {=?} {=[u8]}",
+        configured,
+        acked,
+        silent,
+        wrote,
+        received[..count],
+        read,
+        read_back
+    );
+    report(
+        "address 10-bit",
+        configured
+            && acked.is_ok()
+            && silent == Err(Error::NoAcknowledge)
+            && wrote.is_ok()
+            && write_ok
+            && read.is_ok()
+            && read_ok,
+    );
+}
+
 /// The slave answers its own address and nothing else.
 fn check_address(master: &I2c0, slave: &I2c1Slave) {
-    let configured = slave.address() == ADDRESS;
+    let configured = slave.address() == u16::from(ADDRESS);
     let answered = master.probe(ADDRESS).is_ok();
     let silent = master.probe(ADDRESS + 1) == Err(Error::NoAcknowledge);
     slave.clear_stop();

@@ -15,10 +15,12 @@ use defmt_rtt as _;
 defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 
 use esp32p4_hal::delay;
+use esp32p4_hal::gpio::{PinOps, Pins};
+use esp32p4_hal::i2c::{I2c1Slave, SlaveConfig};
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::usb_serial_jtag::UsbSerialJtag;
-use esp32p4_lp::abi::LpState;
+use esp32p4_lp::abi::{LP_SHARED_LEN, LpState};
 use esp32p4_lp::{Config, LpCore};
 
 const LP_PERIPHERALS: &[u8] =
@@ -27,10 +29,22 @@ const LP_PERIPHERALS: &[u8] =
 /// How long to wait for the image to fill its slots, in 10 us steps.
 const WAIT_STEPS: u32 = 2_000_000;
 
+/// SCL is the GPIO14–GPIO15 shorted pair, SDA the GPIO6–GPIO7 pair; the LP
+/// image drives 15/7 and this side answers on 14/6.
+const SLAVE_SCL_PIN: u32 = 14;
+const SLAVE_SDA_PIN: u32 = 6;
+/// Address the LP image talks to.
+const SLAVE_ADDRESS: u16 = 0x50;
+/// Byte the LP image reads back.
+const SLAVE_READ_BYTE: u8 = 0xa5;
+/// Byte the LP image writes.
+const SLAVE_WRITE_BYTE: u8 = 0x5a;
+
 #[main]
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
     let _serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+    let pins = Pins::init(dp.GPIO, dp.IO_MUX, &dp.HP_SYS_CLKRST);
 
     // The LP peripheral clocks have to be opened from the HP side: the image
     // cannot do it itself. Confirm by deleting this block — the UART and the
@@ -47,6 +61,29 @@ fn main() -> ! {
     aon.set_lp_aonclkrst_clk_slow_oen();
     aon.set_lp_aonclkrst_clk_aon_slow_oen();
 
+    // The LP image leaves these pads on the LP matrix after a run, and a warm
+    // reset does not clear that. Hand them back before the HP slave claims
+    // them, or its SCL/SDA never reach the pins.
+    esp32p4_lp::release_lp_pad(SLAVE_SCL_PIN as u8);
+    esp32p4_lp::release_lp_pad(SLAVE_SDA_PIN as u8);
+
+    // The slave the LP image talks to. It is answered entirely by hardware:
+    // the receive byte lands in the RX FIFO and the read byte is preloaded
+    // into the TX FIFO, so no CPU service is needed while the LP core runs.
+    let mut scl = pins.pin::<SLAVE_SCL_PIN>();
+    let mut sda = pins.pin::<SLAVE_SDA_PIN>();
+    scl.set_pull_up_enabled(true);
+    sda.set_pull_up_enabled(true);
+    let slave = I2c1Slave::init(
+        dp.I2C1,
+        &SlaveConfig::default().address(SLAVE_ADDRESS).stretch(false),
+        &dp.HP_SYS_CLKRST,
+    );
+    slave.set_pins(scl, sda);
+    slave
+        .write(&[SLAVE_READ_BYTE])
+        .expect("preload the slave transmit FIFO");
+
     let mut lp = LpCore::init(
         dp.LP_PERI,
         dp.LP_SYS,
@@ -60,6 +97,11 @@ fn main() -> ! {
             delay::delay_ms(1_000);
         }
     }
+    let shared = lp.shared();
+    // LP SRAM survives a warm reset, so stale slots would look like results.
+    // SAFETY: the LP core is stopped, and the window is ordinary SRAM.
+    unsafe { core::ptr::write_bytes(shared.addr() as *mut u8, 0, LP_SHARED_LEN) };
+
     if let Err(error) = lp.start() {
         defmt::error!("start failed: {:?}", error);
         loop {
@@ -67,11 +109,18 @@ fn main() -> ! {
         }
     }
 
-    let shared = lp.shared();
     let mut steps = 0;
+    let mut received = [0u8; 4];
+    let mut received_len = 0;
     while shared.result() == 0 && steps < WAIT_STEPS {
         if shared.decoded_state() == Some(LpState::Fault) {
             break;
+        }
+        // Heartbeat 3 is "I2C is done"; read the slave FIFO before the LP
+        // image's UART checks take over the wires, then release it.
+        if shared.heartbeat() >= 3 && shared.arg0() == 0 {
+            received_len = slave.read_available(&mut received);
+            shared.set_arg0(1);
         }
         steps += 1;
         delay::delay_us(10);
@@ -139,14 +188,34 @@ fn main() -> ! {
             )
         },
     );
-    check("i2c probe", shared.slot(4) == 1, || {
-        defmt::info!(
-            "result = {}, int_raw = {:#06x}, conf_upgate = {}",
-            shared.slot(4),
-            shared.slot(10),
-            shared.slot(19)
-        )
+    check("i2c nack", shared.slot(13) == 1, || {
+        defmt::info!("absent address did not NACK")
     });
+    check(
+        "i2c slave received",
+        received_len == 1 && received[0] == SLAVE_WRITE_BYTE,
+        || {
+            defmt::info!(
+                "bytes = {}, first = {:#04x}, int_raw = {:#06x}",
+                received_len,
+                received[0],
+                shared.slot(10)
+            )
+        },
+    );
+    check(
+        "i2c read",
+        shared.slot(4) == 3 && shared.slot(7) == u32::from(SLAVE_READ_BYTE),
+        || {
+            defmt::info!(
+                "result = {}, byte = {:#04x}, int_raw = {:#06x}, conf_upgate = {}",
+                shared.slot(4),
+                shared.slot(7),
+                shared.slot(10),
+                shared.slot(19)
+            )
+        },
+    );
     check("lp timer", shared.slot(5) >= 1, || {
         defmt::info!(
             "ticks = {}, counter delta = {}, lp_int_raw = {:#010x}",

@@ -13,7 +13,7 @@
 //!
 //! - Any SCL rate the clock source and the timing constraints allow, 100 kHz
 //!   (standard) and 400 kHz (fast) included
-//! - 7-bit addresses; write, read and combined write-read transactions
+//! - 7- and 10-bit addresses; write, read and combined write-read transactions
 //! - Hardware clock stretching, bounded by [`I2cConfig::timeout_us`]
 //! - NACK, arbitration-lost and timeout reporting, bus-busy detection
 //! - Bus recovery by pulsing SCL, and a controller state-machine reset
@@ -21,7 +21,7 @@
 //!
 //! As a slave:
 //!
-//! - 7-bit addresses, with the general call address `0x00` if asked for
+//! - 7- and 10-bit addresses, with the general call address `0x00` if asked for
 //! - Receive and transmit through 32-byte FIFOs, blocking or by hand
 //! - Clock stretching, so a master waits instead of over- or underrunning a
 //!   FIFO, with the cause readable and the release under software control. The
@@ -45,6 +45,11 @@
 //! | write       | 3-4      | 31 bytes |
 //! | read        | 3-4      | 32 bytes |
 //! | write-read  | 7-8      | 30 written, 32 read |
+//!
+//! A 10-bit address costs one more FIFO byte and, for a read, two more commands
+//! (write both address bytes, repeat the start, then send the first byte with
+//! the read flag). Plain 10-bit writes and reads therefore still fit, but a
+//! 10-bit write-read does not; use one transaction per direction instead.
 //!
 //! Longer transfers belong in the caller's hands: split them into several
 //! transactions, or wait for the DMA path that the roadmap lists.
@@ -198,8 +203,11 @@ impl I2cConfig {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SlaveConfig {
-    /// The 7-bit address the slave answers to.
-    pub address: u8,
+    /// The address the slave answers to: 7-bit unless [`ten_bit`](Self::ten_bit)
+    /// is set, in which case the low ten bits are used.
+    pub address: u16,
+    /// Answer the 10-bit form of [`address`](Self::address).
+    pub ten_bit: bool,
     /// Clock source; sets the resolution of the SDA timing.
     pub clock: I2cClock,
     /// How long the blocking calls wait, in microseconds.
@@ -226,6 +234,7 @@ impl Default for SlaveConfig {
     fn default() -> Self {
         Self {
             address: 0x55,
+            ten_bit: false,
             clock: I2cClock::Xtal,
             timeout_us: 100_000,
             stretch: true,
@@ -236,9 +245,15 @@ impl Default for SlaveConfig {
 }
 
 impl SlaveConfig {
-    /// Sets the 7-bit address.
-    pub const fn address(mut self, address: u8) -> Self {
+    /// Sets the address.
+    pub const fn address(mut self, address: u16) -> Self {
         self.address = address;
+        self
+    }
+
+    /// Answers the 10-bit form of the address.
+    pub const fn ten_bit(mut self, enabled: bool) -> Self {
+        self.ten_bit = enabled;
         self
     }
 
@@ -304,8 +319,64 @@ pub enum Error {
     TooManyCommands,
     /// The transaction moves more data than the FIFO holds.
     TooMuchData,
-    /// The address is outside the 7-bit range.
+    /// The address is outside the supported range.
     InvalidAddress,
+}
+
+/// Address of a master transaction.
+#[derive(Clone, Copy, Debug)]
+enum Address {
+    /// A 7-bit address.
+    Seven(u8),
+    /// A 10-bit address.
+    Ten(u16),
+}
+
+impl Address {
+    /// Validates a 7-bit address.
+    fn seven(address: u8) -> Result<Self, Error> {
+        if address > 0x7f {
+            return Err(Error::InvalidAddress);
+        }
+        Ok(Self::Seven(address))
+    }
+
+    /// Validates a 10-bit address.
+    fn ten(address: u16) -> Result<Self, Error> {
+        if address > 0x3ff {
+            return Err(Error::InvalidAddress);
+        }
+        Ok(Self::Ten(address))
+    }
+
+    /// Bytes the address phase moves, excluding the read-direction repeat.
+    const fn bytes(self) -> usize {
+        match self {
+            Self::Seven(_) => 1,
+            Self::Ten(_) => 2,
+        }
+    }
+
+    /// First address byte with the write flag.
+    const fn first_write(self) -> u8 {
+        match self {
+            Self::Seven(address) => address << 1,
+            Self::Ten(address) => (0x78 | ((address >> 8) as u8)) << 1,
+        }
+    }
+
+    /// First address byte with the read flag.
+    const fn first_read(self) -> u8 {
+        self.first_write() | 1
+    }
+
+    /// Second address byte of a 10-bit address.
+    const fn second(self) -> Option<u8> {
+        match self {
+            Self::Seven(_) => None,
+            Self::Ten(address) => Some(address as u8),
+        }
+    }
 }
 
 /// One step of a transaction.
@@ -629,22 +700,40 @@ macro_rules! impl_i2c {
                 // Transfers
                 // ============================================================
 
-                /// Checks whether a device answers at `address`.
+                /// Checks whether a device answers at the 7-bit `address`.
                 ///
                 /// This is an address-only write, so it reports
                 /// [`Error::NoAcknowledge`] when nothing is there.
                 pub fn probe(&self, address: u8) -> Result<(), Error> {
-                    self.transaction(address, &mut [])
+                    self.transaction_address(Address::seven(address)?, &mut [])
                 }
 
-                /// Writes `data` to `address`.
+                /// Checks whether a device answers at the 10-bit `address`.
+                pub fn probe_10bit(&self, address: u16) -> Result<(), Error> {
+                    self.transaction_address(Address::ten(address)?, &mut [])
+                }
+
+                /// Writes `data` to the 7-bit `address`.
                 pub fn write(&self, address: u8, data: &[u8]) -> Result<(), Error> {
-                    self.transaction(address, &mut [Operation::Write(data)])
+                    self.transaction_address(
+                        Address::seven(address)?,
+                        &mut [Operation::Write(data)],
+                    )
                 }
 
-                /// Reads `data.len()` bytes from `address`.
+                /// Writes `data` to the 10-bit `address`.
+                pub fn write_10bit(&self, address: u16, data: &[u8]) -> Result<(), Error> {
+                    self.transaction_address(Address::ten(address)?, &mut [Operation::Write(data)])
+                }
+
+                /// Reads `data.len()` bytes from the 7-bit `address`.
                 pub fn read(&self, address: u8, data: &mut [u8]) -> Result<(), Error> {
-                    self.transaction(address, &mut [Operation::Read(data)])
+                    self.transaction_address(Address::seven(address)?, &mut [Operation::Read(data)])
+                }
+
+                /// Reads `data.len()` bytes from the 10-bit `address`.
+                pub fn read_10bit(&self, address: u16, data: &mut [u8]) -> Result<(), Error> {
+                    self.transaction_address(Address::ten(address)?, &mut [Operation::Read(data)])
                 }
 
                 /// Writes `write`, then reads into `read` without releasing the
@@ -655,23 +744,28 @@ macro_rules! impl_i2c {
                     write: &[u8],
                     read: &mut [u8],
                 ) -> Result<(), Error> {
-                    self.transaction(
-                        address,
+                    self.transaction_address(
+                        Address::seven(address)?,
                         &mut [Operation::Write(write), Operation::Read(read)],
                     )
                 }
 
-                /// Runs a sequence of operations against `address`.
+                /// Runs a sequence of operations against the 7-bit `address`.
                 ///
                 /// Each operation after the first starts with a repeated start,
                 /// so the bus stays owned for the whole sequence. See the
                 /// [module documentation](self) for the command and FIFO
                 /// limits.
                 pub fn transaction(&self, address: u8, ops: &mut [Operation<'_>]) -> Result<(), Error> {
-                    if address > 0x7f {
-                        return Err(Error::InvalidAddress);
-                    }
+                    self.transaction_address(Address::seven(address)?, ops)
+                }
 
+                /// Runs a sequence of operations against `address`.
+                fn transaction_address(
+                    &self,
+                    address: Address,
+                    ops: &mut [Operation<'_>],
+                ) -> Result<(), Error> {
                     let r = self.regs();
                     if r.sr.bus_busy() {
                         return Err(Error::BusBusy);
@@ -686,44 +780,49 @@ macro_rules! impl_i2c {
                     let mut list = CommandList::new();
                     let mut tx_used = 0usize;
                     let mut rx_expected = 0usize;
+                    let address_bytes = address.bytes();
 
                     list.push(command(0, false, false, op::RESTART))?;
 
                     if ops.is_empty() {
                         // Address-only write: the probe.
-                        list.push(command(1, true, false, op::WRITE))?;
-                        r.data.write_bits(u32::from(address << 1));
-                        tx_used += 1;
+                        list.push(command(address_bytes as u32, true, false, op::WRITE))?;
+                        Self::push_write_address(r, address);
+                        tx_used += address_bytes;
                     }
 
                     for (index, operation) in ops.iter().enumerate() {
                         match operation {
                             Operation::Write(data) => {
-                                if tx_used + 1 + data.len() > FIFO_DEPTH {
+                                if tx_used + address_bytes + data.len() > FIFO_DEPTH {
                                     return Err(Error::TooMuchData);
                                 }
                                 if index > 0 {
                                     list.push(command(0, false, false, op::RESTART))?;
                                 }
-                                // The address byte shares the command with the
+                                // The address bytes share the command with the
                                 // payload: one WRITE covers both.
                                 list.push(command(
-                                    (1 + data.len()) as u32,
+                                    (address_bytes + data.len()) as u32,
                                     true,
                                     false,
                                     op::WRITE,
                                 ))?;
-                                r.data.write_bits(u32::from(address << 1));
+                                Self::push_write_address(r, address);
                                 for &byte in data.iter() {
                                     r.data.write_bits(u32::from(byte));
                                 }
-                                tx_used += 1 + data.len();
+                                tx_used += address_bytes + data.len();
                             }
                             Operation::Read(data) => {
                                 if data.is_empty() {
                                     continue;
                                 }
-                                if tx_used + 1 > FIFO_DEPTH
+                                // A 10-bit read first writes both address
+                                // bytes, then repeats the start and sends the
+                                // first byte again with the read flag.
+                                let read_bytes = if address_bytes == 2 { 3 } else { 1 };
+                                if tx_used + read_bytes > FIFO_DEPTH
                                     || rx_expected + data.len() > FIFO_DEPTH
                                 {
                                     return Err(Error::TooMuchData);
@@ -731,8 +830,14 @@ macro_rules! impl_i2c {
                                 if index > 0 {
                                     list.push(command(0, false, false, op::RESTART))?;
                                 }
+                                if address_bytes == 2 {
+                                    list.push(command(2, false, false, op::WRITE))?;
+                                    Self::push_write_address(r, address);
+                                    tx_used += 2;
+                                    list.push(command(0, false, false, op::RESTART))?;
+                                }
                                 list.push(command(1, true, false, op::WRITE))?;
-                                r.data.write_bits(u32::from((address << 1) | 1));
+                                r.data.write_bits(u32::from(address.first_read()));
                                 tx_used += 1;
 
                                 // All bytes but the last carry an ACK; the last
@@ -758,6 +863,14 @@ macro_rules! impl_i2c {
 
                     self.run_commands(list.as_slice())?;
                     self.collect(ops, rx_expected)
+                }
+
+                /// Pushes the write-direction address bytes into the TX FIFO.
+                fn push_write_address(r: &esp32p4_pac::$mod::RegisterBlock, address: Address) {
+                    r.data.write_bits(u32::from(address.first_write()));
+                    if let Some(second) = address.second() {
+                        r.data.write_bits(u32::from(second));
+                    }
                 }
 
                 /// Writes command slot `index`.
@@ -820,6 +933,17 @@ macro_rules! impl_i2c {
                         // Leave the peripheral in a defined state: a slave may
                         // still hold SDA low.
                         r.ctr.trigger_fsm_rst();
+                    }
+                    if outcome.is_err() {
+                        // A NACK ends the transfer by generating a STOP; letting
+                        // it finish keeps the next call from seeing BUS_BUSY.
+                        let deadline = crate::delay::micros() + self.timeout_us;
+                        while r.sr.bus_busy() {
+                            if crate::delay::micros() > deadline {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                        }
                     }
                     outcome
                 }
@@ -1080,8 +1204,7 @@ macro_rules! impl_i2c_slave {
                     r.fifo_conf.clr_tx_fifo_rst();
                     r.fifo_conf.clr_rx_fifo_rst();
 
-                    r.slave_addr.write_slave_addr(u32::from(config.address));
-                    r.slave_addr.clr_addr_10bit_en();
+                    Self::write_slave_address(r, config.address, config.ten_bit);
 
                     // Ten core cycles: the sample point of an incoming bit and
                     // the hold time of an outgoing one.
@@ -1129,24 +1252,83 @@ macro_rules! impl_i2c_slave {
                 // Address
                 // ============================================================
 
-                /// The address the slave answers to.
+                /// The address the slave answers to, in its 7- or 10-bit form.
                 #[inline]
-                pub fn address(&self) -> u8 {
-                    self.regs().slave_addr.slave_addr() as u8
+                pub fn address(&self) -> u16 {
+                    let r = self.regs();
+                    let packed = r.slave_addr.slave_addr();
+                    if r.slave_addr.addr_10bit_en() {
+                        (((packed & 0x3) << 8) | ((packed >> 7) & 0xff)) as u16
+                    } else {
+                        (packed & 0x7f) as u16
+                    }
                 }
 
-                /// Changes the address.
+                /// Whether the slave answers the 10-bit form of its address.
+                #[inline]
+                pub fn is_10bit(&self) -> bool {
+                    self.regs().slave_addr.addr_10bit_en()
+                }
+
+                /// Changes the address, keeping the current address width.
                 ///
-                /// The write is guarded by reset mode on the master side; a
-                /// slave must simply not be addressed while this runs.
-                pub fn set_address(&self, address: u8) -> Result<(), Error> {
-                    if address > 0x7f {
+                /// A slave must not be addressed while this runs.
+                pub fn set_address(&self, address: u16) -> Result<(), Error> {
+                    let ten_bit = self.is_10bit();
+                    self.set_address_width(address, ten_bit)
+                }
+
+                /// Switches to the 10-bit form of `address`.
+                ///
+                /// A slave must not be addressed while this runs.
+                pub fn set_address_10bit(&self, address: u16) -> Result<(), Error> {
+                    self.set_address_width(address, true)
+                }
+
+                /// Switches to the 7-bit form of `address`.
+                ///
+                /// A slave must not be addressed while this runs.
+                pub fn set_address_7bit(&self, address: u16) -> Result<(), Error> {
+                    self.set_address_width(address, false)
+                }
+
+                /// Writes `address` in the requested width after checking it.
+                fn set_address_width(&self, address: u16, ten_bit: bool) -> Result<(), Error> {
+                    if ten_bit && address > 0x3ff {
                         return Err(Error::InvalidAddress);
                     }
-                    self.regs()
-                        .slave_addr
-                        .write_slave_addr(u32::from(address));
+                    if !ten_bit && address > 0x7f {
+                        return Err(Error::InvalidAddress);
+                    }
+                    Self::write_slave_address(self.regs(), address, ten_bit);
                     Ok(())
+                }
+
+                /// Programs `SLAVE_ADDR` for a 7- or 10-bit address.
+                ///
+                /// The 10-bit layout keeps the low eight address bits in
+                /// `[14:7]` and the `11110xx` prefix in `[6:0]`, and turns on
+                /// the R/W-bit check so the first address byte must be a write.
+                fn write_slave_address(
+                    r: &esp32p4_pac::$mod::RegisterBlock,
+                    address: u16,
+                    ten_bit: bool,
+                ) {
+                    if ten_bit {
+                        assert!(address <= 0x3ff, "a 10-bit address does not fit in 10 bits");
+                        let packed =
+                            (((address & 0xff) << 7) | (0x78 | ((address >> 8) & 0x3))) as u32;
+                        r.slave_addr.write_slave_addr(packed);
+                        r.slave_addr.set_addr_10bit_en();
+                        r.ctr.set_addr_10bit_rw_check_en();
+                    } else {
+                        assert!(address <= 0x7f, "a 7-bit address does not fit in 7 bits");
+                        r.slave_addr.write_slave_addr(u32::from(address));
+                        r.slave_addr.clr_addr_10bit_en();
+                        r.ctr.clr_addr_10bit_rw_check_en();
+                    }
+                    // The address registers are latched like the timing ones.
+                    r.ctr.trigger_conf_upgate();
                 }
 
                 /// Enables or disables clock stretching.

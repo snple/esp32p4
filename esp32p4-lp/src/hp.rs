@@ -25,6 +25,31 @@ use crate::abi::{
 /// Wakeup-source bit for "the HP core asked for it" (`PMU_LP_CPU_WAKEUP_EN`).
 pub const WAKEUP_HP_CPU: u32 = 1 << 22;
 
+/// Hands an LP pad back to the HP GPIO block.
+///
+/// `LP_PAD_MUX_SEL` is not cleared by a warm reset, so an HP peripheral that
+/// wants a pad an LP image has driven must clear it first. Otherwise the pad
+/// stays on the LP matrix and the HP side can neither drive nor read it.
+///
+/// # Panics
+///
+/// Panics when `pin` is above 15.
+pub fn release_lp_pad(pin: u8) {
+    assert!(pin < 16, "only GPIO0..GPIO15 have LP pads");
+    const PAD_BASE: usize = 0x08;
+    const _: () =
+        assert!(core::mem::offset_of!(esp32p4_pac::lp_io_mux::RegisterBlock, pad0) == PAD_BASE);
+    // SAFETY: `PADn` is `PAD0` plus 4 * n, and every pad register is inside
+    // `LP_IO_MUX`.
+    let reg = unsafe {
+        (esp32p4_pac::LP_IO_MUX::PTR as *const u8).add(PAD_BASE + 4 * pin as usize) as *mut u32
+    };
+    // SAFETY: see above.
+    unsafe {
+        reg.write_volatile(reg.read_volatile() & !esp32p4_pac::lp_io_mux::Pad0::REG_PAD0_MUX_SEL);
+    }
+}
+
 /// How long [`LpCore::start`] waits for the image to publish itself.
 const START_SPIN_LIMIT: u32 = 5_000_000;
 

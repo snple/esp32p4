@@ -42,7 +42,7 @@ mod hp;
 #[cfg(not(lp_target))]
 pub use hp::{
     BootMode, Config, Error, LpClockSource, LpCore, LpFault, LpMailbox, LpStatus, SHARED_ADDR,
-    WAKEUP_HP_CPU,
+    WAKEUP_HP_CPU, release_lp_pad,
 };
 
 #[cfg(lp_target)]

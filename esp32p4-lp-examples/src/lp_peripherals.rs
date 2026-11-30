@@ -2,9 +2,10 @@
 //!
 //! Every check writes a number into a shared-window slot and the HP side prints
 //! it; a slot of `0` means the check failed, a non-zero value is the measured
-//! result. Nothing is wired: the UART loops back through one pad, the GPIO
-//! interrupt is raised by driving the pin it watches, and the I2C result is the
-//! count of addresses that answered (zero on an empty bus).
+//! result. The UART loops back through one shorted pad pair, the GPIO interrupt
+//! is raised by driving the pin it watches, and the I2C check talks to an
+//! `I2C1` slave the HP side leaves at `0x50`: SCL runs over the GPIO14–GPIO15
+//! pair, SDA over GPIO6–GPIO7.
 //!
 //! Slot map:
 //!
@@ -14,7 +15,10 @@
 //! | 1 | GPIO: times polling `LP_GPIO_STATUS` found the pin's bit raised |
 //! | 2 | GPIO interrupt: edges counted by the handler |
 //! | 3 | UART: byte echoed through `CONF0.LOOPBACK`, `0x100` when nothing arrived |
-//! | 4 | I2C: `1` NACK, `2` other error, `3` acknowledged |
+//! | 4 | I2C: `1` NACK, `2` other error, `3` write and read matched, `4` read mismatched |
+//! | 7 | I2C: byte read back from the HP slave |
+//! | 13 | I2C: `1` when probing an absent address returned NACK |
+//! | — | heartbeat `3` gates the UART checks until the HP side has read the slave FIFO (`arg0`) |
 //! | 5 | LP timer: comparator matches counted |
 //! | 6 | LP watchdog: stage 0 interrupts counted |
 //! | 16 | UART through GPIO14/15 on the IO MUX direct route |
@@ -46,8 +50,10 @@ const UART_RX_PIN: u8 = 7;
 /// wired together on the board.
 const UART_DIRECT_TX_PIN: u8 = 14;
 const UART_DIRECT_RX_PIN: u8 = 15;
-const I2C_SCL_PIN: u8 = 3;
-const I2C_SDA_PIN: u8 = 4;
+/// SCL is the GPIO14–GPIO15 shorted pair, SDA the GPIO6–GPIO7 pair; the HP
+/// side answers as an `I2C1` slave on GPIO14/GPIO6.
+const I2C_SCL_PIN: u8 = 15;
+const I2C_SDA_PIN: u8 = 7;
 
 static GPIO_EDGES: AtomicU32 = AtomicU32::new(0);
 static TIMER_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -89,17 +95,27 @@ pub extern "C" fn main() -> ! {
     shared.set_slot(1, status_seen);
     shared.set_slot(2, irq_edges);
     shared.set_heartbeat(2);
+    // I2C runs before the UART checks: those take over GPIO6/7 and GPIO14/15,
+    // which are the wires the HP slave answers on.
+    let (i2c_result, i2c_raw, i2c_idle, i2c_upgate, i2c_nack, i2c_byte) = check_i2c();
+    shared.set_slot(4, i2c_result);
+    shared.set_slot(10, i2c_raw);
+    shared.set_slot(17, i2c_idle);
+    shared.set_slot(19, i2c_upgate);
+    shared.set_slot(13, i2c_nack);
+    shared.set_slot(7, i2c_byte);
+    shared.set_heartbeat(3);
+    // The UART checks below take over GPIO6/7 and GPIO14/15, which are the
+    // wires the HP slave sits on. Wait until the HP side has drained the byte
+    // this core wrote before touching them.
+    while shared.arg0() == 0 {
+        core::hint::spin_loop();
+    }
     let (uart_internal, uart_txd, uart_pad_loop, uart_status) = check_uart();
     shared.set_slot(3, uart_internal);
     shared.set_slot(8, uart_txd);
     shared.set_slot(12, uart_pad_loop);
     shared.set_slot(9, uart_status);
-    shared.set_heartbeat(3);
-    let (i2c_result, i2c_raw, i2c_idle, i2c_upgate) = check_i2c();
-    shared.set_slot(4, i2c_result);
-    shared.set_slot(10, i2c_raw);
-    shared.set_slot(17, i2c_idle);
-    shared.set_slot(19, i2c_upgate);
     shared.set_heartbeat(4);
     shared.set_slot(16, check_uart_direct());
     shared.set_heartbeat(7);
@@ -273,20 +289,37 @@ fn i2c_idle_level() -> u32 {
     scl | (sda << 1)
 }
 
-/// Probes one address: an empty bus must NACK it without timing out.
+/// Talks to the HP slave left at `0x50`, and probes an absent address.
 ///
-/// `(result, raw interrupt flags)`.
-fn check_i2c() -> (u32, u32, u32, u32) {
+/// `(result, raw interrupt flags, idle levels, CONF_UPGATE, nack seen, byte)`.
+fn check_i2c() -> (u32, u32, u32, u32, u32, u32) {
     let mut i2c = LpI2c::new(I2C_SCL_PIN, I2C_SDA_PIN, 100_000);
     // After `new`, so the pads and the pull-ups are in place.
     let idle = i2c_idle_level();
     let upgate = i2c.conf_upgate();
-    let result = match i2c.write(0x50, &[]) {
-        Err(I2cError::Nack) => 1,
-        Err(_) => 2,
-        Ok(()) => 3,
+    // Nothing answers at 0x51, so the controller has to report a NACK and
+    // release the bus.
+    let nack = u32::from(matches!(i2c.write(0x51, &[]), Err(I2cError::Nack)));
+
+    // Read first, then write: the HP side drains the slave's receive FIFO
+    // right after this, and a later read transaction may reset it.
+    let mut byte = [0u8; 1];
+    let read = i2c.read(0x50, &mut byte);
+    let write = i2c.write(0x50, &[0x5a]);
+    let result = match (write, read) {
+        (Ok(()), Ok(())) if byte[0] == 0xa5 => 3,
+        (Ok(()), Ok(())) => 4,
+        (Err(I2cError::Nack), _) | (_, Err(I2cError::Nack)) => 1,
+        _ => 2,
     };
-    (result, i2c.raw_interrupts(), idle, u32::from(upgate))
+    (
+        result,
+        i2c.raw_interrupts(),
+        idle,
+        u32::from(upgate),
+        nack,
+        u32::from(byte[0]),
+    )
 }
 
 /// Counts comparator 0 matches after arming it.
