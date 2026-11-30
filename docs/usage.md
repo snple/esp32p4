@@ -31,6 +31,7 @@ USB、网络、DMA、PWM 和定时器。
 | `usb_host_hub` | 全速 OTG 作主机：枚举 HUB，端口上电/复位后枚举下游键盘并读按键 |
 | `timer` | `TIMG0` 的两路通用定时器：100 ms 周期中断闪灯，外加 1 s 的倒计时闹钟 |
 | `machine_timer` | CLINT machine timer（每核一个的 SysTick 等价物）：对 `SYSTIMER` 实测频率、单调性、比较器中断与周期重装、溢出标志 |
+| `interrupt_nesting` | 中断级别与嵌套：级别 6 抢占级别 2 的处理器、同级与低级别不抢占、`mintthresh` 阈值压住低级别请求、两条同时挂起时按级别排队 |
 | `sleep` | 睡眠回归测试：两核同时睡、错开重叠睡、CPU 变频后再睡，全部以 `SYSTIMER` 为准测量 |
 | `alarm` | `SYSTIMER` 比较器：250 ms 周期闹钟 + 5 s 一次性 deadline，主循环用 `sleep_until` 睡到下一个检查点 |
 | `watchdog` | `TIMG0` 的 MWDT：1 s 超时复位系统，主循环每 100 ms `feed()` 一次 |
@@ -652,7 +653,10 @@ P4 没有 PLIC，用的是 Espressif 自己的 CLIC（TRM 第 1 章）：
 `esp32p4-rt` 提供最小可用的中断框架：
 
 - `_start_trap` 保存整数寄存器 + 被调用者保存的 FPU 寄存器（`fsw/flw`，只在带 F 的
-  target 上生成），调用 Rust 侧分发后 `mret` 返回。
+  target 上生成），调用 Rust 侧分发后 `mret` 返回。除了这些，它还保存 `mepc`、`mcause`
+  和 `mstatus`：硬件只有一份 trap 上下文，允许嵌套后就必须自己存一份在栈上，否则外层
+  处理器返回时会跳到内层的中断点、并且 CLIC 的当前级别永远降不回来（实测表现为第一个
+  嵌套中断之后主循环再也不恢复）。
 - CLIC 配置成 **direct 模式**（`SHV = 0`），所有中断都进同一个入口，按 `mcause` 分发，
   不需要 RAM 里的向量表。
 - **矩阵里的目标写的是 CLIC ID**（线号 + 16），不是线号本身：`CORE0_xxx_INT_MAP_REG`
@@ -664,7 +668,8 @@ P4 没有 PLIC，用的是 Espressif 自己的 CLIC（TRM 第 1 章）：
 - `interrupt::epoch()` 在每次中断分发时自增，`sleep_ticks` 用它判断"这轮睡眠是否被别的中断
   打断"，从而把 CPU 让给调用者。实测有 200 pkt/s 广播流量时，20 ms 的睡眠平均 4.2 ms 就被
   MAC 中断打断，wfi 与忙轮询收到的帧数相同（1195 vs 1199 帧/5 s）。
-- 处理器是普通 `fn()`，注册到按 CPU 中断线索引的表里；处理期间 `MIE = 0`，不支持嵌套。
+- 处理器是普通 `fn()`，注册到按 CPU 中断线索引的表里；默认处理期间 `MIE = 0`，因此
+  不会被任何中断打断。需要抢占的线可以显式打开（见下面的「级别、嵌套与阈值」）。
 
 HAL 固定占用两条线（见 [`interrupt::lines`](../esp32p4-hal/src/interrupt.rs)）：
 
@@ -677,7 +682,7 @@ HAL 固定占用两条线（见 [`interrupt::lines`](../esp32p4-hal/src/interrup
 
 ```rust
 // 打开 MAC 中断，处理器只做两件事：清 DMASTATUS、置一个标志
-emac.enable_interrupts(esp32p4_hal::interrupt::lines::EMAC);
+emac.enable_interrupts(esp32p4_hal::interrupt::lines::EMAC, Level::LOW);
 // 全局开关（启动最后一步）
 unsafe { esp32p4_hal::interrupt::enable() };
 
@@ -722,12 +727,55 @@ interrupt::free(|cs| COUNTER.borrow(cs).set(0));
   `InterruptHandler` 在 drop 时 mask、注销处理器并归还线，`leak()` 表示“这条线归程序
   所有”（`Delay` 就是这么做的）。
 - **级别**：`mcliccfg.MNLBITS = 3`，每级编码成 8 位字节（级别 0 = `0x1f`，级别 7 =
-  `0xff`，低 5 位硬连线为 1）。级别只决定**同时挂起时谁先被取走**；trap 入口里
-  `MIE = 0`，所以不会发生嵌套抢占。
+  `0xff`，低 5 位硬连线为 1）。同时挂起时高一级先被取走；是否还能抢占正在运行的处理
+  器，见下一节。
 - **临界区**：`free(|cs| ...)` 把 `CriticalSection` 令牌传给闭包，`Mutex<T>` 只有拿到
   令牌才能借数据；`disable_all()` 返回 RAII guard，drop 时恢复 `MIE`。
 - **矩阵状态**：`source_pending(source)` 读 `CORE0_INTR_STATUS_REG_n`，共享中断线的
   处理器据此判断是自己的哪个源。
+
+### 级别、嵌套与阈值
+
+级别的三个用法各自独立，可以只用其中一部分：
+
+```rust
+use esp32p4_hal::interrupt::{self, CpuInterrupt, Interrupt, Level};
+
+// 1. 排队顺序：两条线同时挂起时，级别高的先跑。给驱动传级别即可，例如
+//    systimer/timer/emac 的 enable_*_interrupt 都接受 Level。
+let handler = unsafe {
+    interrupt::claim(Interrupt::TG0_T0, CpuInterrupt::new(21), Level::new(2), isr)
+};
+
+// 2. 抢占：只有显式打开后，级别更高的中断才能打断这条线的处理器。
+handler.enable_preemption();
+handler.enable();
+
+// 3. 阈值：级别 3 及以下的请求先压住，4 以上的照常进入。
+interrupt::set_threshold(Level::new(3));
+interrupt::with_threshold(Level::new(3), || { /* 短代码段 */ });
+```
+
+- **默认不嵌套**：trap 入口里 `MIE = 0`，处理器跑完才返回，这是所有驱动的默认假设。
+  `InterruptHandler::enable_preemption()` 才会在进入该处理器后重新打开 `MIE`。
+- **只有更高一级能抢占**：硬件在进入处理器时把 `mintstatus.MIL` 设成该处理器的级别，
+  有效阈值取 `max(TH, MIL)`，所以同级和更低级的请求一直排队到它返回；处理器也不会
+  重入自己。上板实测（`interrupt_nesting`）：级别 6 的 `COMP2` 在级别 2 的 `COMP1`
+  处理器里就地执行，级别 4 打不断级别 4，级别 3 打不断级别 6。
+- **可抢占的处理器按主循环的规矩写**：它会在任意位置被更高一级打断，共享状态要么用
+  `free`/`Mutex`，要么用原子量；不要在里面 `sleep`、不要用 `Delay` 睡眠、也不要把
+  `Mutex::borrow` 的引用带出临界区。
+- **阈值是“分级临界区”**：`set_threshold`/`with_threshold` 抬起 CLIC 的
+  `mintthresh.TH`，级别在其之下的请求压住、之上的照常进入，比关闭全部中断更温和；
+  它不提供 `CriticalSection` 令牌，所以借不到 `Mutex`。
+- **`mintthresh` 有两个坑（v3.2 实测）**：`TH` 在寄存器的**低字节**（TRM 写在最高
+  字节），`CLIC + 0x8` 的内存映射镜像**不接受写入**（读回恒为 0），所以只能走 CSR
+  `0x347`。另外这颗寄存器到 v3.0 才存在（v1.3 上 `csrr/csrw` 会非法指令），
+  `interrupt::threshold_supported()` 用 eFuse 版本判断，老芯片上 `set_threshold`
+  是空操作。
+- **`mintstatus`/`mintthresh` 只当成硬件内部状态用**：运行时不去读 `mintstatus`
+  （老 die 上同样不存在），`in_interrupt()`/`current_level()` 由软件按栈式记录，
+  嵌套时会自动恢复成外层的值。
 
 ### GPIO 中断与外设信号路由
 

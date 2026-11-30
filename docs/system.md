@@ -289,8 +289,10 @@ espflash save-image --chip esp32p4 \
   存储到存储拷贝、双方向硬件 CRC）
 - PWM 家族：LEDC（4 定时器 × 8 通道、渐变）、RMT（4 发 4 收脉冲波形）、PCNT（4 单元计数）、
   MCPWM（定时器/比较器/发生器/死区/强制电平/同步/故障/捕获/载波/事件比较器/中断/ETM，上板验证）
-- CLIC 中断框架（direct 模式、按 CPU 线分发、trap 保存 FPU 上下文）与 EMAC/SYSTIMER
-  中断驱动
+- CLIC 中断框架（direct 模式、按 CPU 线分发、trap 保存 FPU 与 `mepc`/`mcause`/`mstatus`）
+  与 EMAC/SYSTIMER 中断驱动
+- 中断级别与嵌套：`enable_preemption` 让高一级抢占正在运行的处理器，`mintthresh` 阈值
+  可以按级别压住低优先请求（v3.0+ 的 CSR，见 [`usage.md`](usage.md)），上板验证
 - `defmt` 日志支持（`Format` 实现 + 关键路径日志 + 基于 `mstatus.MIE` 的
   `critical-section` 实现）
 - `#[main]`（注入 `startup::init()`：关 bootloader 遗留的 RTC/MWDT 看门狗、停放 core 1、
@@ -300,11 +302,10 @@ espflash save-image --chip esp32p4 \
 尚未实现：
 
 - LP 引脚模型与 LP 外设驱动（LP 核本身已完成，见 [`esp32p4-lp`](../esp32p4-lp/)）
-- 中断嵌套与优先级分级、其它外设中断
+- 其它外设中断
 - LP UART / LP I2C / LP SPI / LP RMT（需先补 LP 引脚模型；LP DMA 也在这条线上）
 - EMAC 中断驱动、TX/RX 校验和卸载、PTP 时间戳、MII/RGMII 接口
 - 阻塞式 socket API（当前是 smoltcp 的事件/轮询风格）、DHCP 服务端
 - USB OTG FS/HS 主机与设备栈
 - 低功耗睡眠与 LP 核的独立运行模式（协处理器模式已完成，方案见 [`lp-core.md`](lp-core.md)）
-- trap 入口尚未保存 FPU 寄存器上下文（当前不使能可恢复中断）
 
