@@ -455,6 +455,16 @@ pub trait PinOps {
     fn route_output_signal(&mut self, signal: OutputSignal);
 
     /// Route a peripheral output signal to this pin, with the output enable
+    /// coming from the peripheral instead of `GPIO_ENABLE`.
+    ///
+    /// Use it for a pad whose driver belongs to the peripheral: I2C releases
+    /// the line by driving the enable input of its output driver, and a SPI
+    /// data line that carries both directions (`D0`..`D3`) is only driven while
+    /// the controller shifts a transmit phase — the peripheral's
+    /// `spi*_pad_oe` signal tri-states it otherwise.
+    fn route_output_signal_peripheral_enable(&mut self, signal: OutputSignal);
+
+    /// Route a peripheral output signal to this pin, with the output enable
     /// coming from the peripheral (open-drain buses such as I2C).
     fn route_output_signal_open_drain(&mut self, signal: OutputSignal);
 

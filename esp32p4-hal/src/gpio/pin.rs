@@ -649,8 +649,13 @@ macro_rules! impl_pin {
                 }
 
                 #[inline]
-                fn route_output_signal_open_drain(&mut self, signal: OutputSignal) {
+                fn route_output_signal_peripheral_enable(&mut self, signal: OutputSignal) {
                     Pin::<$n>::set_output_signal_with_oe(self, signal, OutputEnable::Peripheral);
+                }
+
+                #[inline]
+                fn route_output_signal_open_drain(&mut self, signal: OutputSignal) {
+                    Pin::<$n>::route_output_signal_peripheral_enable(self, signal);
                 }
 
                 #[inline]

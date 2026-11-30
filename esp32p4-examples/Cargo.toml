@@ -249,6 +249,21 @@ path = "src/spi.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "spi_frames"
+path = "src/spi_frames.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "spi_octal"
+path = "src/spi_octal.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "spi_slave_dma"
+path = "src/spi_slave_dma.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "sd"
 path = "src/sd.rs"
 required-features = ["defmt"]
