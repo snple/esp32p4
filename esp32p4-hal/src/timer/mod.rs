@@ -36,7 +36,7 @@
 //!
 //! // The group owns the CPU line: it claims it, routes the counter's alarm to
 //! // it, and gives it back when the interrupt or the whole group is dropped.
-//! group.enable_timer0_interrupt(CpuInterrupt::new(21), tick);  // CPU line 21
+//! group.enable_timer0_interrupt(CpuInterrupt::new(21), Level::LOW, tick);  // line 21
 //!
 //! let timer = &group.timer0;
 //! timer.set_reload_value(0);                            // restart from here
@@ -860,16 +860,16 @@ macro_rules! impl_timer_group {
                 self.timg.take().expect("the group releases once")
             }
 
-            /// Route `timer0`'s alarm to `line` and call `handler` in interrupt
-            /// context.
+            /// Route `timer0`'s alarm to `line` at `level` and call `handler` in
+            /// interrupt context.
             ///
             /// Claims the line the way [`interrupt::claim`] does, so this panics
             /// if the line is already taken. The alarm still has to be armed with
             /// `timer0.set_alarm`, and global interrupts have to be enabled with
             /// [`interrupt::enable`].
-            pub fn enable_timer0_interrupt(&self, line: CpuInterrupt, handler: fn()) {
+            pub fn enable_timer0_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
                 $Timer0::HANDLER.set(handler);
-                self.claim(&self.irq0, $Timer0::SOURCE, $Timer0::SHIM, line);
+                self.claim(&self.irq0, $Timer0::SOURCE, $Timer0::SHIM, line, level);
                 self.timer0.clear_alarm();
                 self.timer0.enable_alarm_interrupt();
             }
@@ -890,9 +890,9 @@ macro_rules! impl_timer_group {
             /// context.
             ///
             /// See [`enable_timer0_interrupt`](Self::enable_timer0_interrupt).
-            pub fn enable_timer1_interrupt(&self, line: CpuInterrupt, handler: fn()) {
+            pub fn enable_timer1_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
                 $Timer1::HANDLER.set(handler);
-                self.claim(&self.irq1, $Timer1::SOURCE, $Timer1::SHIM, line);
+                self.claim(&self.irq1, $Timer1::SOURCE, $Timer1::SHIM, line, level);
                 self.timer1.clear_alarm();
                 self.timer1.enable_alarm_interrupt();
             }
@@ -916,6 +916,7 @@ macro_rules! impl_timer_group {
                 source: Interrupt,
                 shim: fn(),
                 line: CpuInterrupt,
+                level: Level,
             ) {
                 assert!(
                     slot.borrow().is_none(),
@@ -925,7 +926,7 @@ macro_rules! impl_timer_group {
                 // SAFETY: the shim only touches its counter's status bits before
                 // calling the user's function, and `claim` makes sure no other
                 // driver uses the line.
-                let claimed = unsafe { interrupt::claim(source, line, Level::LOW, shim) };
+                let claimed = unsafe { interrupt::claim(source, line, level, shim) };
                 claimed.enable();
                 *slot.borrow_mut() = Some(claimed);
             }

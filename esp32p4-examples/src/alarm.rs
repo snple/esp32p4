@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp32p4_hal::delay;
 use esp32p4_hal::gpio::Pins;
-use esp32p4_hal::interrupt::{self, CpuInterrupt};
+use esp32p4_hal::interrupt::{self, CpuInterrupt, Level};
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::systimer::Systimer;
@@ -54,7 +54,7 @@ fn main() -> ! {
     // COMP1: an interrupt every 250 ms. The hardware re-arms the comparator,
     // so the handler only has to acknowledge it (which the shim does).
     let periodic = &systimer.alarm1;
-    systimer.enable_alarm1_interrupt(ALARM_LINE, tick);
+    systimer.enable_alarm1_interrupt(ALARM_LINE, Level::LOW, tick);
     periodic.set_period(Duration::from_millis(250));
 
     // COMP2: a single deadline 5 s out, polled from the main loop.

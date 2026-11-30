@@ -43,20 +43,30 @@
 //! bits and five low bits hardwired to 1 (level 0 reads as `0x1f`, level 7 as
 //! `0xff`). The hardware compares that byte against
 //! `max(mintthresh.TH, mintstatus.MIL)` and takes the interrupt only when the
-//! byte is greater; the threshold keeps its reset value of 0, which accepts
-//! every level — the two CLIC CSRs are not implemented on this chip (see
-//! `esp32p4_rt::interrupt`), so nothing raises it.
+//! byte is greater.
 //!
-//! Levels only decide **which of the pending interrupts is taken first**. The
-//! trap entry runs with `MIE = 0`, so a handler is never preempted by another
-//! interrupt, whatever its level. Keep handlers short and defer the work.
+//! Two things follow, and they are all the "priority" this chip offers:
+//!
+//! - Of several interrupts pending at the same time, the highest level runs
+//!   first. This costs nothing to use — set the level when claiming the line.
+//! - A handler can be *preempted* by a higher level, but only after it opts in
+//!   with [`InterruptHandler::enable_preemption`]: the trap entry runs with
+//!   `MIE = 0`, so without that a handler always runs to completion. With it, the
+//!   dispatcher re-enables interrupts and pins the threshold at the handler's own
+//!   level, so equal and lower levels wait for it to return.
+//!
+//! [`set_threshold`] with [`with_threshold`] is the third piece: it holds off
+//! everything at a level and below while leaving the levels above it running,
+//! which is a cheaper guard than a full critical section.
 //!
 //! # Handler rules
 //!
 //! - Clear the peripheral's status before returning, otherwise a level-triggered
 //!   source re-fires immediately.
 //! - Do not block: [`sleep`] would park the core inside the handler.
-//! - Shared state with the main loop needs [`free`]/[`Mutex`] or atomics.
+//! - Shared state with the main loop needs [`free`]/[`Mutex`] or atomics. A
+//!   preemptible handler shares state with the handlers above it too, so treat it
+//!   like the main loop: no references that outlive their critical section.
 //!
 //! # Example
 //!
@@ -67,10 +77,12 @@
 //!     // acknowledge the peripheral here
 //! }
 //!
-//! // Take line 21 for the timer, at the default level, and start taking it.
+//! // Take line 21 for the timer, at level 2, and start taking it.
 //! let handler = unsafe {
-//!     interrupt::claim(Interrupt::TG0_T0, CpuInterrupt::new(21), Level::LOW, timer_isr)
+//!     interrupt::claim(Interrupt::TG0_T0, CpuInterrupt::new(21), Level::new(2), timer_isr)
 //! };
+//! // Let level 3 and above run over this handler.
+//! handler.enable_preemption();
 //! handler.enable();
 //! unsafe { interrupt::enable() };
 //! ```
@@ -104,9 +116,10 @@ use esp32p4_rt::interrupt as rt;
 pub use esp32p4_pac::Interrupt;
 
 pub use esp32p4_rt::interrupt::{
-    CORES, CPU_INTERRUPT_COUNT, MAX_LEVEL, clear_handler, current_level, disable, enable, epoch,
-    hart, in_interrupt, is_enabled, is_pending, is_unmasked, level, local_epoch, mask, pend,
-    restore, set_handler, set_level, sleep, unmask, unpend,
+    CORES, CPU_INTERRUPT_COUNT, MACHINE_SOFTWARE_ID, MACHINE_TIMER_ID, MAX_LEVEL, clear_handler,
+    current_level, disable, enable, epoch, hart, in_interrupt, is_enabled, is_pending,
+    is_preemptible, is_unmasked, level, local_epoch, mask, pend, restore, set_handler, set_level,
+    set_preemptible, sleep, unmask, unpend,
 };
 pub use esp32p4_rt::interrupt::{
     clear_machine_software, clear_machine_software_handler, machine_software_pending,
@@ -273,6 +286,61 @@ impl Default for Level {
 }
 
 // ============================================================================
+// Threshold
+// ============================================================================
+
+/// Hold off every interrupt at `level` or below.
+///
+/// This is the level-aware alternative to a critical section: lines above
+/// `level` still interrupt, so a short piece of main-loop code can protect itself
+/// from the ordinary traffic without delaying the urgent handler. Level 0 — the
+/// reset value — accepts everything.
+///
+/// Only the *main loop* is affected in practice: a handler that is not
+/// preemptible already runs with interrupts masked, and a preemptible one is
+/// protected by the hardware's own `mintstatus.MIL`.
+///
+/// The CLIC threshold register only exists from die revision 3.0 on, so this does
+/// nothing on older cores — see [`threshold_supported`].
+pub fn set_threshold(level: Level) {
+    if threshold_supported() {
+        rt::set_threshold(level.number());
+    }
+}
+
+/// The level currently held off, level 0 meaning "nothing held off".
+#[inline]
+pub fn threshold() -> Level {
+    if threshold_supported() {
+        Level::new(rt::threshold())
+    } else {
+        Level::LOW
+    }
+}
+
+/// Whether this die has a CLIC threshold register.
+///
+/// Measured: present on v3.2, an illegal instruction on v1.3 (which is also why
+/// the register is only reachable as a CSR — the memory-mapped mirror next to
+/// `mcliccfg` ignores writes).
+#[inline]
+pub fn threshold_supported() -> bool {
+    crate::efuse::chip_version().revision() >= 300
+}
+
+/// Run `f` with the threshold raised to `level`, restoring the old one after.
+///
+/// Unlike [`free`], interrupts above `level` still run, so this hands out no
+/// [`CriticalSection`] and cannot be used to reach a [`Mutex`].
+pub fn with_threshold<R>(level: Level, f: impl FnOnce() -> R) -> R {
+    let previous = threshold();
+    set_threshold(level);
+    let result = f();
+    set_threshold(previous);
+    result
+}
+
+// ============================================================================
 // Interrupt matrix
 // ============================================================================
 
@@ -375,6 +443,40 @@ impl InterruptHandler {
         rt::is_unmasked(self.line.number() as u32)
     }
 
+    /// Let an interrupt of a higher level preempt this line's handler.
+    ///
+    /// Until this is called the handler runs to completion with interrupts
+    /// masked, which is what every driver here relies on. Afterwards the handler
+    /// runs with interrupts enabled and the threshold pinned to its own level, so
+    /// only levels *above* it nest — equal and lower ones wait, and the handler
+    /// cannot re-enter itself.
+    ///
+    /// A preemptible handler shares the stack with whatever it interrupted and
+    /// may itself be interrupted anywhere, so:
+    ///
+    /// - keep it short, and take [`free`]/[`Mutex`] around shared state the way
+    ///   the main loop does;
+    /// - do not call blocking helpers: [`sleep`] and
+    ///   [`Delay::sleep_us`](crate::delay::Delay::sleep_us) park the core, and
+    ///   [`Mutex::borrow`] hands out a reference that outlives its section.
+    ///
+    /// Preemption is a per-core property like the CLIC itself: enabling it on
+    /// core 0 does not touch core 1's line of the same number.
+    pub fn enable_preemption(&self) {
+        rt::set_preemptible(self.line.number() as u32 + rt::FIRST_EXT_INTR_ID, true);
+    }
+
+    /// Go back to running this line's handler with interrupts masked.
+    pub fn disable_preemption(&self) {
+        rt::set_preemptible(self.line.number() as u32 + rt::FIRST_EXT_INTR_ID, false);
+    }
+
+    /// Whether this line's handler may be preempted by a higher level.
+    #[inline]
+    pub fn preemption_enabled(&self) -> bool {
+        rt::is_preemptible(self.line.number() as u32 + rt::FIRST_EXT_INTR_ID)
+    }
+
     /// Keep the handler installed for the rest of the program.
     pub fn leak(self) {
         core::mem::forget(self);
@@ -386,6 +488,7 @@ impl Drop for InterruptHandler {
         let line = self.line.number() as u32;
         rt::mask(line);
         rt::clear_handler(line);
+        rt::set_preemptible(line + rt::FIRST_EXT_INTR_ID, false);
         CLAIMED[rt::hart() as usize].fetch_and(!self.line.bit(), Ordering::AcqRel);
     }
 }
@@ -395,6 +498,7 @@ impl core::fmt::Debug for InterruptHandler {
         f.debug_struct("InterruptHandler")
             .field("line", &self.line)
             .field("enabled", &self.is_enabled())
+            .field("preemptible", &self.preemption_enabled())
             .finish()
     }
 }
@@ -445,6 +549,9 @@ pub unsafe fn claim(
     route(source, line);
     rt::set_level(line.number() as u32, level.number());
     rt::set_handler(line.number() as u32, handler);
+    // A line handed out again starts non-preemptible even if its previous owner
+    // opted in: preemption is a property of the handler, not of the line.
+    rt::set_preemptible(line.number() as u32 + rt::FIRST_EXT_INTR_ID, false);
     // Drop a request left over from before the claim; if the source is still
     // asserting, the level-triggered CLIC sets it again right away.
     rt::unpend(line.number() as u32);

@@ -99,7 +99,8 @@ _start_trap:
        registers in, so they have to be preserved. Targets without the F
        extension skip the block via `.equ` below.
 
-       Frame: 16 integer words (0..60), fcsr (64), 20 FP words (68..144). */
+       Frame: 16 integer words (0..60), fcsr (64), 20 FP words (68..144),
+       mepc (148), mcause (152), mstatus (156). */
     .if {SAVE_FP}
     frcsr t0
     sw t0, 64(sp)
@@ -124,6 +125,18 @@ _start_trap:
     fsw fa6, 140(sp)
     fsw fa7, 144(sp)
     .endif
+
+    /* Save the trap CSRs. A handler that lets a higher level preempt it runs a
+       second `_start_trap` on top of this one, and the hardware keeps only one
+       set: without restoring `mepc` here the outer `mret` would jump back into
+       the middle of its own handler, and without `mcause` its level would never
+       come back down to zero. */
+    csrr t0, mepc
+    sw t0, 148(sp)
+    csrr t0, mcause
+    sw t0, 152(sp)
+    csrr t0, mstatus
+    sw t0, 156(sp)
 
     mv a0, sp
     call _start_trap_rust
@@ -152,6 +165,23 @@ _start_trap:
     lw t0, 64(sp)
     fscsr t0
     .endif
+
+    /* Put the trap CSRs back, keeping this frame's FPU state: only `MPP` and
+       `MPIE` are taken from the saved `mstatus`, so a handler that dirtied the
+       FPU does not make the interrupted context look saved. */
+    lw t0, 148(sp)
+    csrw mepc, t0
+    lw t0, 152(sp)
+    csrw mcause, t0
+    lw t0, 156(sp)
+    li t1, 0x1880
+    and t0, t0, t1
+    csrr t1, mstatus
+    li t2, 0x1880
+    not t2, t2
+    and t1, t1, t2
+    or t0, t0, t1
+    csrw mstatus, t0
 
     lw ra,  0(sp)
     lw t0,  4(sp)

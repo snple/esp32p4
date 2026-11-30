@@ -24,7 +24,7 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp32p4_hal::gpio::Pins;
-use esp32p4_hal::interrupt::{self, CpuInterrupt};
+use esp32p4_hal::interrupt::{self, CpuInterrupt, Level};
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::time::Duration;
@@ -70,7 +70,7 @@ fn main() -> ! {
 
     // 100 ms, counting up from zero: the counter restarts on every alarm, so
     // the time spent in the handler does not accumulate.
-    group.enable_timer0_interrupt(FAST_LINE, fast_tick);
+    group.enable_timer0_interrupt(FAST_LINE, Level::LOW, fast_tick);
     fast.set_reload_value(0);
     fast.set_alarm(fast.ticks(Duration::from_millis(100)));
     fast.set_auto_reload(true);
@@ -78,7 +78,7 @@ fn main() -> ! {
 
     // One second, counting down from the period to zero.
     slow.set_direction(Direction::Down);
-    group.enable_timer1_interrupt(SLOW_LINE, slow_tick);
+    group.enable_timer1_interrupt(SLOW_LINE, Level::LOW, slow_tick);
     slow.set_reload_value(slow.ticks(Duration::from_secs(1)));
     slow.set_alarm(0);
     slow.set_auto_reload(true);

@@ -79,7 +79,11 @@ fn core1_main() -> ! {
     // SAFETY: core 0 created the `Systimer` before starting this core, and this
     // comparator is not used by anybody else.
     let alarm = unsafe { Alarm1::steal() };
-    alarm.claim_interrupt(CpuInterrupt::new(CORE1_ALARM_LINE), core1_alarm);
+    alarm.claim_interrupt(
+        CpuInterrupt::new(CORE1_ALARM_LINE),
+        InterruptLevel::LOW,
+        core1_alarm,
+    );
     alarm.set_period(Duration::from_micros(2_000));
 
     // SAFETY: both handlers are installed and their sources are wired up.
@@ -108,9 +112,11 @@ fn main() -> ! {
     systimer.unit0.start();
 
     // Core 0's own sources.
-    systimer
-        .alarm0
-        .claim_interrupt(CpuInterrupt::new(CORE0_ALARM_LINE), core0_alarm);
+    systimer.alarm0.claim_interrupt(
+        CpuInterrupt::new(CORE0_ALARM_LINE),
+        InterruptLevel::LOW,
+        core0_alarm,
+    );
     systimer.alarm0.set_period(Duration::from_micros(1_000));
 
     interrupt::set_machine_software_handler(core0_msip);

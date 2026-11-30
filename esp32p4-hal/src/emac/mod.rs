@@ -559,7 +559,8 @@ impl<'d, const RX: usize, const TX: usize> Emac<'d, RX, TX> {
         }
     }
 
-    /// Route the MAC's interrupt source to `cpu_int` and start taking it.
+    /// Route the MAC's interrupt source to `line` at `level` and start taking
+    /// it.
     ///
     /// Only the normal summary is unmasked (receive/transmit completion); the
     /// MAC-level sources (power management, LPI, timestamp) stay masked in
@@ -568,7 +569,7 @@ impl<'d, const RX: usize, const TX: usize> Emac<'d, RX, TX> {
     ///
     /// `line` must be a line nobody else owns — in practice
     /// [`crate::interrupt::lines::EMAC`].
-    pub fn enable_interrupts(&self, line: CpuInterrupt) {
+    pub fn enable_interrupts(&self, line: CpuInterrupt, level: Level) {
         // Re-enabling may target a different line: release the previous claim
         // first, which also masks it.
         self.handler.set(None);
@@ -580,7 +581,7 @@ impl<'d, const RX: usize, const TX: usize> Emac<'d, RX, TX> {
         // SAFETY: the handler acknowledges the MAC status, the source was just
         // cleared, and the line stays masked until the DMA interrupts below are
         // enabled.
-        let handler = unsafe { interrupt::claim(Source::SBD, line, Level::LOW, emac_isr) };
+        let handler = unsafe { interrupt::claim(Source::SBD, line, level, emac_isr) };
 
         self.emac
             .dmain_en

@@ -322,7 +322,10 @@ fn main() -> ! {
 
     // Interrupt-driven from here on: the MAC's DMA completion line and the
     // system timer's comparator both wake the core out of `wfi`.
-    emac.enable_interrupts(esp32p4_hal::interrupt::lines::EMAC);
+    emac.enable_interrupts(
+        esp32p4_hal::interrupt::lines::EMAC,
+        esp32p4_hal::interrupt::Level::LOW,
+    );
     // SAFETY: both handlers are installed and the peripheral sources cleared.
     unsafe { esp32p4_hal::interrupt::enable() };
 

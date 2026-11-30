@@ -58,7 +58,7 @@
 //! let systimer = Systimer::init(dp.SYSTIMER);
 //! systimer.unit0.start();  // nothing runs until the program says so
 //!
-//! systimer.enable_alarm1_interrupt(CpuInterrupt::new(23), tick);
+//! systimer.enable_alarm1_interrupt(CpuInterrupt::new(23), Level::LOW, tick);
 //! systimer.alarm1.set_period(Duration::from_millis(10));
 //! interrupt::enable();
 //!
@@ -488,13 +488,21 @@ macro_rules! impl_alarm {
                 paste! { self.regs.int_ena.[<target $N _int_ena>]() }
             }
 
-            /// Unmask the alarm interrupt.
-            fn unmask_interrupt(&self) {
+            /// Unmask the alarm interrupt without routing it to a CPU line.
+            ///
+            /// [`claim_interrupt`](Self::claim_interrupt) does this for a
+            /// comparator it owns. This is the form for a caller that takes the
+            /// line itself with [`interrupt::claim`](crate::interrupt::claim),
+            /// which is what a handler that wants to be preemptible needs.
+            ///
+            /// The handler still has to acknowledge the alarm with
+            /// [`clear`](Self::clear).
+            pub fn unmask_interrupt(&self) {
                 paste! { self.regs.int_ena.[<set_target $N _int_ena>](); }
             }
 
             /// Mask the alarm interrupt and drop a pending request.
-            fn mask_interrupt(&self) {
+            pub fn mask_interrupt(&self) {
                 paste! {
                     self.regs.int_ena.[<clr_target $N _int_ena>]();
                     self.regs.int_clr.[<trigger_target $N _int_clr>]();
@@ -540,7 +548,7 @@ macro_rules! impl_alarm {
             /// A [`steal`](Self::steal)ed copy works here too, which is how a
             /// second core arms its own comparator: the handler slot and the
             /// claimed line are per core, so the two never collide.
-            pub fn claim_interrupt(&self, line: CpuInterrupt, handler: fn()) {
+            pub fn claim_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
                 let core = interrupt::hart() as usize;
                 interrupt::free(|cs| {
                     assert!(
@@ -554,7 +562,7 @@ macro_rules! impl_alarm {
                 // slot above; `claim` makes sure no other driver uses the line.
                 let claimed = unsafe {
                     paste! {
-                        interrupt::claim(Interrupt::[<SYSTIMER_TARGET $N>], line, Level::LOW, $shim)
+                        interrupt::claim(Interrupt::[<SYSTIMER_TARGET $N>], line, level, $shim)
                     }
                 };
                 claimed.enable();
@@ -707,14 +715,15 @@ impl Systimer {
         self.systimer.take().expect("the timer releases once")
     }
 
-    /// Routes `COMP0` to `line` and calls `handler` in interrupt context.
+    /// Routes `COMP0` to `line` at `level` and calls `handler` in interrupt
+    /// context.
     ///
     /// Claims the line the way [`interrupt::claim`] does, so this panics if the
     /// line is already taken. The alarm still has to be armed with
     /// [`Alarm0::set_target`] or [`Alarm0::set_period`], and global interrupts
     /// have to be enabled with [`interrupt::enable`].
-    pub fn enable_alarm0_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        self.alarm0.claim_interrupt(line, handler);
+    pub fn enable_alarm0_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
+        self.alarm0.claim_interrupt(line, level, handler);
     }
 
     /// Masks `COMP0`'s interrupt and gives its CPU line back.
@@ -730,8 +739,8 @@ impl Systimer {
     /// Routes `COMP1` to `line` and calls `handler` in interrupt context.
     ///
     /// See [`enable_alarm0_interrupt`](Self::enable_alarm0_interrupt).
-    pub fn enable_alarm1_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        self.alarm1.claim_interrupt(line, handler);
+    pub fn enable_alarm1_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
+        self.alarm1.claim_interrupt(line, level, handler);
     }
 
     /// Masks `COMP1`'s interrupt and gives its CPU line back.
@@ -747,8 +756,8 @@ impl Systimer {
     /// Routes `COMP2` to `line` and calls `handler` in interrupt context.
     ///
     /// See [`enable_alarm0_interrupt`](Self::enable_alarm0_interrupt).
-    pub fn enable_alarm2_interrupt(&self, line: CpuInterrupt, handler: fn()) {
-        self.alarm2.claim_interrupt(line, handler);
+    pub fn enable_alarm2_interrupt(&self, line: CpuInterrupt, level: Level, handler: fn()) {
+        self.alarm2.claim_interrupt(line, level, handler);
     }
 
     /// Masks `COMP2`'s interrupt and gives its CPU line back.

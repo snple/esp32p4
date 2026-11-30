@@ -7,7 +7,7 @@
 //! ```text
 //!   0x2080_0000  mcliccfg     [3:1] MNLBITS: how many CTL bits encode the level
 //!   0x2080_0004  clicinfo     NUM_INTERRUPTS = 48, CLICINTCTLBITS = 4
-//!   0x2080_0008  mthreshold   machine-mode threshold (`mintthresh` mirror)
+//!   0x2080_0008  mthreshold   `mintthresh` mirror; writes are ignored here
 //!
 //!   0x2080_1000 + 4*i + 0   clicintip[i]    pending
 //!   0x2080_1000 + 4*i + 1   clicintie[i]    enable
@@ -21,8 +21,10 @@
 //! is `(mcause & 0xfff) - 16`.
 //!
 //! Handlers are plain `fn()`s kept in a table indexed by CPU interrupt line. The
-//! trap entry runs with `MIE = 0`, so a handler cannot be preempted by another
-//! interrupt on this core — nesting is not supported.
+//! trap entry runs with `MIE = 0`, so by default a handler is never preempted by
+//! another interrupt on this core. A line can opt into preemption with
+//! [`set_preemptible`]; the dispatcher then re-enables `MIE` around that
+//! handler, and the CLIC lets a *higher* level run over it.
 //!
 //! # Levels
 //!
@@ -31,20 +33,26 @@
 //! hardwired to 1. Level 0 therefore reads as `0x1f`, level 7 as `0xff`.
 //!
 //! The hardware compares that byte with `max(mintthresh.TH, mintstatus.MIL)`
-//! and takes the interrupt only when the byte is *greater*. Levels only order
-//! interrupts that are pending at the same time: preemption would additionally
-//! require re-enabling `MIE` inside the handler, which the runtime deliberately
-//! does not do.
+//! and takes the interrupt only when the byte is *greater*. Two effects follow:
 //!
-//! # `mintthresh` and `mintstatus` are unusable
+//! - Of the interrupts pending at the same time, the highest level is served
+//!   first. This needs no software support.
+//! - A handler that re-enables `MIE` is preempted by levels above its own,
+//!   because the hardware sets `MIL` to that handler's level on trap entry and
+//!   restores it on `mret`. Equal and lower levels therefore wait, which is what
+//!   makes [`set_preemptible`] safe to use on a handler that touches global
+//!   state.
 //!
-//! Both CLIC CSRs (`0x347` and `0xFB1`) raise an illegal-instruction exception
-//! on the ESP32-P4 (measured on chip revision v1.3), so the runtime never
-//! touches them: the threshold keeps its reset value of 0 — which accepts every
-//! level, exactly what a non-nesting dispatcher wants — and the "inside a
-//! handler" state that `mintstatus.MIL` would report is tracked in software
-//! instead (see [`in_interrupt`]). The threshold also has a memory-mapped mirror
-//! at `CLIC + 0x8`, which is the way to raise it if that ever becomes necessary.
+//! # `mintthresh` and `mintstatus` CSRs
+//!
+//! [`set_threshold`] reaches the threshold through the `mintthresh` CSR, because
+//! the mirror at `CLIC + 0x8` ignores writes on this implementation. The CSR
+//! itself only exists from die revision 3.0 on: on v1.3 both it and `mintstatus`
+//! raise an illegal instruction, so the HAL's wrapper checks the eFuse revision
+//! before touching it. Everything else in this module stays away from those two
+//! CSRs — `MIL` is maintained by the hardware for its own preemption decision,
+//! and the "inside a handler" state that `mintstatus.MIL` would report is
+//! tracked in software instead (see [`in_interrupt`]).
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
@@ -95,11 +103,35 @@ pub const fn level_of_byte(byte: u8) -> u8 {
     (byte >> 5) & MAX_LEVEL
 }
 
-// The CLIC ids used by the drivers, spelled out as addresses so a typo in the
-// arithmetic below is a compile error rather than a silent write to the wrong
-// interrupt: id = cpu_int + 16, word = base + 4 * id, field = word + {ip,ie,attr,ctl}.
-const _: () = assert!(CLIC_INTS + (19 + FIRST_EXT_INTR_ID as usize) * 4 + 3 == 0x2080_108f);
-const _: () = assert!(CLIC_INTS + (20 + FIRST_EXT_INTR_ID as usize) * 4 + 3 == 0x2080_1093);
+/// Program the machine interrupt threshold from `level`.
+///
+/// The CLIC takes a pending interrupt only when its level is above
+/// `max(mintthresh.TH, mintstatus.MIL)`, so a threshold of level N holds off
+/// everything at N and below while the levels above it keep running. This is the
+/// level-aware substitute for disabling interrupts; level 0 — the reset value —
+/// accepts every level.
+///
+/// Two hardware quirks, both measured on a v3.2 die: `TH` is the *low* byte of
+/// the register (the reference manual puts it in the top byte, and the
+/// memory-mapped mirror at `CLIC + 0x8` ignores writes), and it is encoded like a
+/// `clicintctl` level byte. The register itself only exists from die revision 3.0
+/// on; earlier cores raise an illegal instruction, which is why the HAL's
+/// [`set_threshold`](crate::interrupt::set_threshold) wrapper checks the eFuse
+/// revision first.
+pub fn set_threshold(level: u8) {
+    assert!(level <= MAX_LEVEL, "level out of range");
+    // SAFETY: writing `mintthresh` only changes which levels may preempt.
+    unsafe { core::arch::asm!("csrw 0x347, {}", in(reg) level_byte(level) as u32) };
+}
+
+/// The programmed threshold level.
+#[inline]
+pub fn threshold() -> u8 {
+    let value: u32;
+    // SAFETY: reading `mintthresh` has no side effects.
+    unsafe { core::arch::asm!("csrr {}, 0x347", out(reg) value) };
+    level_of_byte(value as u8)
+}
 
 /// Number of HP cores this runtime supports.
 pub const CORES: usize = 2;
@@ -111,6 +143,45 @@ pub const CORES: usize = 2;
 /// as well, or a line claimed on one core would run the other core's handler.
 static HANDLERS: [[AtomicUsize; CPU_INTERRUPT_COUNT as usize]; CORES] =
     [const { [const { AtomicUsize::new(0) }; CPU_INTERRUPT_COUNT as usize] }; CORES];
+
+/// CLIC ids whose handlers may be preempted, per core; bit index = CLIC id.
+///
+/// Two words because the ids run 3..=47 and 32-bit atomics are all this target
+/// has.
+static PREEMPTIBLE: [[AtomicU32; 2]; CORES] = [const { [const { AtomicU32::new(0) }; 2] }; CORES];
+
+/// Let a handler of CLIC id `id` be preempted by a higher level.
+///
+/// [`dispatch`] re-enables `MIE` around such a handler and raises the threshold
+/// to the handler's own level, so only interrupts above that level nest. Without
+/// this, a handler runs to completion before any other interrupt on this core is
+/// taken; that is the default for every line.
+///
+/// A preemptible handler shares the stack with the one it interrupted and can be
+/// re-entered by nothing (equal and lower levels are held off), but it runs with
+/// interrupts enabled, so shared state needs the same care as the main loop's.
+pub fn set_preemptible(id: u32, enable: bool) {
+    assert!(
+        id < FIRST_EXT_INTR_ID + CPU_INTERRUPT_COUNT,
+        "no such CLIC id"
+    );
+    let word = &PREEMPTIBLE[hart() as usize][(id / 32) as usize];
+    let bit = 1 << (id % 32);
+    if enable {
+        word.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        word.fetch_and(!bit, Ordering::AcqRel);
+    }
+}
+
+/// Whether a handler of CLIC id `id` may be preempted by a higher level.
+#[inline]
+pub fn is_preemptible(id: u32) -> bool {
+    id < FIRST_EXT_INTR_ID + CPU_INTERRUPT_COUNT
+        && PREEMPTIBLE[hart() as usize][(id / 32) as usize].load(Ordering::Acquire)
+            & (1 << (id % 32))
+            != 0
+}
 
 /// Handler of the machine software interrupt, per core.
 ///
@@ -195,6 +266,16 @@ fn int_byte(cpu_int: u32, field: usize) -> *mut u8 {
     id_byte(cpu_int + FIRST_EXT_INTR_ID, field)
 }
 
+/// The CLIC level of id `id`, matrix line or CLINT interrupt alike.
+///
+/// `#[inline(always)]` for the same reason as [`level_of_byte`]: this runs from
+/// the trap entry.
+#[inline(always)]
+fn level_of_id(id: u32) -> u8 {
+    // SAFETY: fixed MMIO address.
+    level_of_byte(unsafe { core::ptr::read_volatile(id_byte(id, 3)) })
+}
+
 /// Number of interrupt sources the CLIC reports.
 ///
 /// A sanity check on the base address: this chip returns 48.
@@ -211,9 +292,8 @@ pub fn interrupt_count() -> u32 {
 ///
 /// Called once from `_start`.
 ///
-/// This deliberately leaves the interrupt threshold alone: `mintthresh` (CSR
-/// `0x347`) is not implemented on this silicon, and its reset value of 0 already
-/// accepts every level (see the module documentation).
+/// This leaves the interrupt threshold at its reset value of 0, which accepts
+/// every level; [`set_threshold`] is the way to raise it.
 pub fn init() {
     // SAFETY: fixed MMIO addresses, and no interrupt is enabled yet.
     unsafe {
@@ -528,50 +608,55 @@ pub(crate) fn dispatch(id: u32) {
     IRQ_EPOCH.fetch_add(1, Ordering::Release);
     LOCAL_EPOCH[hart() as usize].fetch_add(1, Ordering::Release);
 
-    match id {
-        MACHINE_TIMER_ID => {
-            let handler = MACHINE_TIMER[hart() as usize].load(Ordering::Acquire);
-            if handler != 0 {
-                // SAFETY: `set_machine_timer_handler` only stores a `fn()`.
-                let handler: fn() = unsafe { core::mem::transmute(handler) };
-                handler();
-            }
-            return;
-        }
-        MACHINE_SOFTWARE_ID => {
-            // Acknowledge before calling the handler: `msip` is a pending bit and
-            // the source is level-triggered, so clearing the CLINT bit is the only
-            // acknowledgement needed — the CLIC's pending bit follows it and a
-            // handler that returned without clearing would be entered again at
-            // once.
-            // SAFETY: fixed MMIO address.
-            unsafe { core::ptr::write_volatile((CLINT_BASE + CLINT_MSIP) as *mut u32, 0) };
-            let handler = MACHINE_SOFTWARE[hart() as usize].load(Ordering::Acquire);
-            if handler != 0 {
-                // SAFETY: `set_machine_software_handler` only stores a `fn()`.
-                let handler: fn() = unsafe { core::mem::transmute(handler) };
-                handler();
-            }
-            return;
-        }
-        id if id < FIRST_EXT_INTR_ID => return,
-        _ => {}
+    let core = hart() as usize;
+
+    // `msip` is a pending bit and the source is level-triggered, so clearing the
+    // CLINT bit is the only acknowledgement needed and it has to happen before
+    // the handler runs: a handler that returned without clearing would be
+    // entered again at once. The other sources are acknowledged by their
+    // peripheral, inside the handler.
+    if id == MACHINE_SOFTWARE_ID {
+        // SAFETY: fixed MMIO address.
+        unsafe { core::ptr::write_volatile((CLINT_BASE + CLINT_MSIP) as *mut u32, 0) };
     }
 
-    let cpu_int = id - FIRST_EXT_INTR_ID;
-    if cpu_int >= CPU_INTERRUPT_COUNT {
+    let handler = match id {
+        MACHINE_TIMER_ID => MACHINE_TIMER[core].load(Ordering::Acquire),
+        MACHINE_SOFTWARE_ID => MACHINE_SOFTWARE[core].load(Ordering::Acquire),
+        id if id < FIRST_EXT_INTR_ID => return,
+        id if id < FIRST_EXT_INTR_ID + CPU_INTERRUPT_COUNT => {
+            HANDLERS[core][(id - FIRST_EXT_INTR_ID) as usize].load(Ordering::Acquire)
+        }
+        _ => return,
+    };
+    if handler == 0 {
         return;
     }
 
-    let core = hart() as usize;
     let previous_in_handler = IN_HANDLER[core].swap(true, Ordering::Relaxed);
-    let previous_level = HANDLER_LEVEL[core].swap(level(cpu_int), Ordering::Relaxed);
+    let previous_level = HANDLER_LEVEL[core].swap(level_of_id(id), Ordering::Relaxed);
 
-    let handler = HANDLERS[core][cpu_int as usize].load(Ordering::Acquire);
-    if handler != 0 {
-        // SAFETY: `set_handler` only ever stores a `fn()`.
-        let handler: fn() = unsafe { core::mem::transmute(handler) };
-        handler();
+    // Preemptible line: re-enable interrupts so a higher level can run over this
+    // handler. Nothing needs to be programmed for that — the hardware keeps
+    // `mintstatus.MIL` at the level of the handler it just entered, and the
+    // effective threshold is `max(MIL, TH)`, so equal and lower levels stay
+    // pending until this one returns.
+    let preemptible = is_preemptible(id);
+    if preemptible {
+        // SAFETY: the handler is installed, and the CLIC now lets only higher
+        // levels through.
+        unsafe { enable() };
+    }
+
+    // SAFETY: `set_handler`, `set_machine_timer_handler` and
+    // `set_machine_software_handler` only ever store a `fn()`.
+    let handler: fn() = unsafe { core::mem::transmute(handler) };
+    handler();
+
+    if preemptible {
+        // `mret` restores `MIE` from `MPIE`, which the trap entry saved, so
+        // masking here cannot leak into the interrupted code.
+        mstatus::clear_mie();
     }
 
     HANDLER_LEVEL[core].store(previous_level, Ordering::Relaxed);
@@ -591,7 +676,7 @@ pub(crate) fn decode_cause(cause: usize) -> (bool, usize) {
 /// Whether the core is currently executing an interrupt handler.
 ///
 /// Tracked by [`dispatch`] rather than read from `mintstatus`, which is not
-/// implemented on this chip (see the module documentation).
+/// available on every die revision (see the module documentation).
 #[inline]
 pub fn in_interrupt() -> bool {
     IN_HANDLER[hart() as usize].load(Ordering::Relaxed)

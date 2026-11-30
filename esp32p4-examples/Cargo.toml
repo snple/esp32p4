@@ -90,6 +90,11 @@ name = "multicore"
 path = "src/multicore.rs"
 
 [[bin]]
+name = "interrupt_nesting"
+path = "src/interrupt_nesting.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "machine_timer"
 path = "src/machine_timer.rs"
 
