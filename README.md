@@ -14,11 +14,11 @@
 | [`esp32p4-pac`](esp32p4-pac/) | **PAC**：由 `esp32p4.svd` 生成，提供寄存器块、字段常量和访问器。勿手改 |
 | [`esp32p4-rt`](esp32p4-rt/) | **运行时**：`_start`、trap 入口（保存整数/FPU/`mepc`/`mcause`/`mstatus`，支持嵌套）、CLIC 级别与阈值、`link.x`、CSR/汇编封装 |
 | [`esp32p4-macro`](esp32p4-macro/) | **过程宏**：`#[main]` |
-| [`esp32p4-hal`](esp32p4-hal/) | **HAL**：时钟树、GPIO / IO MUX、UART（含 UHCI DMA）、I2C 主机/从机（7/10 位地址）、SPI 主机/从机（GPSPI2/3，1/2/4/8 线、CMD+ADDR+DUMMY 帧、GDMA-AXI 收发、从机半双工与 QPI）、SD 卡主机（SDHOST）、ADC、温度传感器、GDMA（GDMA-AHB 与 GDMA-AXI，含加权仲裁）与描述符链、SYSTIMER 延时/单调时钟/闹钟、定时器组与看门狗、复位、封装内 PSRAM、USB Serial/JTAG、以太网 MAC、同步 TCP/IP |
+| [`esp32p4-hal`](esp32p4-hal/) | **HAL**：时钟树、GPIO / IO MUX、UART（含 UHCI DMA）、I2C 主机/从机（7/10 位地址）、SPI 主机/从机（GPSPI2/3，1/2/4/8 线、CMD+ADDR+DUMMY 帧、GDMA-AXI 收发、从机半双工与 QPI）、并行 IO（PARL_IO，1/2/4/8/16 位、GDMA-AXI 收发、外部使能接收模式）、SD 卡主机（SDHOST）、ADC、温度传感器、GDMA（GDMA-AHB 与 GDMA-AXI，含加权仲裁）与描述符链、SYSTIMER 延时/单调时钟/闹钟、定时器组与看门狗、复位、封装内 PSRAM、USB Serial/JTAG、以太网 MAC、同步 TCP/IP |
 | [`esp32p4-usb`](esp32p4-usb/) | **USB 栈**：DWC OTG 全速/高速控制器的设备模式与主机模式驱动（slave 模式、轮询）；协议层全部在跨仓库共享的 [`usb-stack`](../../rp2350/usb-stack)（设备状态机、标准请求、class、主机枚举与控制/bulk/interrupt 传输、HID 键盘） |
 | [`esp32p4-lp`](esp32p4-lp/) | **LP 核**：LP 启动代码/向量表/trap、LP GPIO 与信箱、共享内存 ABI，以及 HP 侧 `LpCore`/`LpMailbox`；LP 固件放在 [`esp32p4-lp-examples`](esp32p4-lp-examples/)（独立 workspace，目标 riscv32imac），编 HP 代码时自动构建 |
-| [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、UAC 2.0 声卡、USB HID 主机 |
-| [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac`（`emac.svd`/`timg.svd`/`psram_mspi.svd`/`lp_mailbox.svd` 片段补齐厂商 SVD 缺的外设） |
+| [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、PARL_IO 内部回环、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、UAC 2.0 声卡、USB HID 主机 |
+| [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac`（`emac.svd`/`timg.svd`/`psram_mspi.svd`/`lp_mailbox.svd`/`parlio.svd` 片段补齐厂商 SVD 缺的外设/寄存器） |
 
 依赖方向是单向的：`macro` / `rt` → `pac` → `esp32p4` / `esp32p4-usb` → `examples`；
 `esp32p4-lp` 只依赖 `pac`。
@@ -44,6 +44,7 @@ cargo run --bin blink
 - `uart` / `uart_dma` — UART 回环与 UHCI DMA
 - `i2c_scan` / `i2c_slave` — I2C 主机扫描与从机
 - `spi` / `spi_dma` — SPI 主机/从机与 GDMA-AXI
+- `parlio` — PARL_IO 内部回环（TX 主 → RX 从，4 位）
 - `adc` / `adc_continuous` — ADC 单次、扫描与连续采样
 - `psram` / `psram_dma` — PSRAM 初始化与 DMA 语义
 - `usb_cdc` / `usb_uac2` / `usb_host_hid` — USB 设备（CDC-ACM、UAC 2.0 声卡）与主机
@@ -65,7 +66,7 @@ cargo run --bin blink
 
 ## 当前范围
 
-已实现 PAC、启动/trap、双 HP 核、GPIO/中断、UART/I2C/SPI/SD、ADC/TSENS、
+已实现 PAC、启动/trap、双 HP 核、GPIO/中断、UART/I2C/SPI/PARL_IO/SD、ADC/TSENS、
 GDMA-AHB/AXI 与 DW_GDMA、LEDC/RMT/PCNT/MCPWM、CAN、I2S、USB、EMAC/smoltcp、
 PSRAM/MMU/cache、eFuse、时钟/定时器/看门狗、LP 核（启动 + 信箱，LP 外设待补）。
 

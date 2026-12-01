@@ -97,10 +97,17 @@ fn gen_pac(
     // Some peripherals are incomplete in the vendor SVD: the Ethernet MAC block
     // is missing entirely (see `xtask/gen_emac.py`), both timer groups lack
     // their second counter (see `xtask/gen_timg.py`), the two PSRAM MSPI
-    // controllers are absent altogether, and so is the LP mailbox (see
-    // `xtask/gen_lp_mailbox.py`). Fragments carry the full definition and
-    // replace the vendor's peripheral of the same name.
-    for fragment in ["emac.svd", "timg.svd", "psram_mspi.svd", "lp_mailbox.svd"] {
+    // controllers are absent altogether, so is the LP mailbox (see
+    // `xtask/gen_lp_mailbox.py`), and PARL_IO lacks `TX_CS_CFG`. Fragments
+    // carry the full definition and replace the vendor's peripheral of the same
+    // name.
+    for fragment in [
+        "emac.svd",
+        "timg.svd",
+        "psram_mspi.svd",
+        "lp_mailbox.svd",
+        "parlio.svd",
+    ] {
         let path = root.join(fragment);
         if !path.exists() {
             continue;

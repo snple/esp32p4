@@ -897,18 +897,6 @@ peripheral!(MCPWM1, mcpwm1::RegisterBlock, 0x500c1000);
 /// Motor Control Pulse-Width Modulation 1
 pub mod mcpwm1;
 
-/// Parallel IO Controller
-pub struct PARL_IO {
-    _marker: PhantomData<*const ()>,
-}
-
-unsafe impl Send for PARL_IO {}
-
-peripheral!(PARL_IO, parl_io::RegisterBlock, 0x500cf000);
-
-/// Parallel IO Controller
-pub mod parl_io;
-
 /// PAU Peripheral
 pub struct PAU {
     _marker: PhantomData<*const ()>,
@@ -1377,6 +1365,18 @@ peripheral!(LP_MB, lp_mb::RegisterBlock, 0x50118000);
 /// LP mailbox controller (TRM chapter 24)
 pub mod lp_mb;
 
+/// Parallel IO Controller
+pub struct PARL_IO {
+    _marker: PhantomData<*const ()>,
+}
+
+unsafe impl Send for PARL_IO {}
+
+peripheral!(PARL_IO, parl_io::RegisterBlock, 0x500cf000);
+
+/// Parallel IO Controller
+pub mod parl_io;
+
 // ============================================================================
 // Peripherals - All device peripherals
 // ============================================================================
@@ -1495,8 +1495,6 @@ pub struct Peripherals {
     pub MCPWM0: MCPWM0,
     /// Motor Control Pulse-Width Modulation 1
     pub MCPWM1: MCPWM1,
-    /// Parallel IO Controller
-    pub PARL_IO: PARL_IO,
     /// PAU Peripheral
     pub PAU: PAU,
     /// Pulse Count Controller
@@ -1575,6 +1573,8 @@ pub struct Peripherals {
     pub PSRAM_MSPI1: PSRAM_MSPI1,
     /// LP mailbox controller (TRM chapter 24)
     pub LP_MB: LP_MB,
+    /// Parallel IO Controller
+    pub PARL_IO: PARL_IO,
 }
 
 impl Peripherals {
@@ -1650,7 +1650,6 @@ impl Peripherals {
                 LP_UART: LP_UART::steal(),
                 MCPWM0: MCPWM0::steal(),
                 MCPWM1: MCPWM1::steal(),
-                PARL_IO: PARL_IO::steal(),
                 PAU: PAU::steal(),
                 PCNT: PCNT::steal(),
                 PMU: PMU::steal(),
@@ -1690,6 +1689,7 @@ impl Peripherals {
                 PSRAM_MSPI0: PSRAM_MSPI0::steal(),
                 PSRAM_MSPI1: PSRAM_MSPI1::steal(),
                 LP_MB: LP_MB::steal(),
+                PARL_IO: PARL_IO::steal(),
             }
         }
     }

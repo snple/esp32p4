@@ -66,6 +66,7 @@ USB、网络、DMA、PWM 和定时器。
 | `twai_bus` | TWAI0 + TWAI1 双节点真总线：两根跳线各自成线与总线，帧必须由对端应答才算通过，覆盖标准/扩展/远程帧、过滤器与错误计数 |
 | `apll` | 音频 PLL：regi2c 模拟总线上的系数与标定、PMU 上电、频率回算；24.576 MHz 实测误差 0.16 ppm |
 | `i2s` | I2S0/1/2 标准双槽与 TDM、I2S0 的 PDM 收发、APLL 时钟源；TX 主 / RX 从 + 内部 BCK/WS 共享、SD 单焊盘回环，另用跳线把数据线接到第二个控制器当逻辑分析仪验证密度 |
+| `parlio` | PARL_IO 内部回环：TX 主 4 位 1 MHz 经 GPIO16–23 回送到 RX 从机，TX_CS 作 RX 低有效电平使能，64 B 与 5000 B（多描述符）逐字节校验 |
 
 ## 快速开始
 
@@ -1432,6 +1433,74 @@ spi.transfer_dma(&tx, &rx, &sent, &mut received, &descriptors, 400_000).unwrap()
   （`SPI_DOUTDIN=0`），此时时钟按启用的那一段长度来打，不需要 `0xFF` 填充；
 - **AXI DMA 的描述符要 8 字节对齐**：见 [GDMA](#gdma)。SPI 的收发描述符是同一条链，
   12 字节描述符会让奇数下标直接报 `DSCR_ERR`，接收侧表现为事务永远不结束。
+
+## 并行 IO（PARL_IO）
+
+[`parlio`](../esp32p4-hal/src/parlio.rs) 驱动通用并行总线（`PARL_IO`）：TX 与 RX 各自有
+时钟域，数据经 GDMA-AXI 进出内存，CPU 侧没有可读写的 FIFO。它是「任意并行接口」，
+不是 SPI/I2S 的替代品：既能当 SPI/I2S 的从机收数据，也能当 I8080 类 LCD 或并行 LED
+矩阵的主机发数据。
+
+- 时钟：源可选 XTAL（40 MHz）、`RC_FAST`、`PLL_F160M`（160 MHz）或外部 pad 时钟；
+  `HP_SYS_CLKRST` 里的整数 + 小数分频，最高 40 MHz。`tx_configure` / `rx_configure`
+  返回实际频率，`clock_source: External` 时这一方向就是从机；
+- 位宽 1/2/4/8/16，TX 与 RX 的移位/采样边沿可分别选；1/2/4 位时可翻转字节内位序；
+- API：`tx_write` / `rx_read` 是阻塞式单帧收发；`tx_begin` + `rx_begin` 再分别
+  `tx_wait` / `rx_wait` 可以跑全双工（先起 RX，再起 TX）；
+- 帧长度：`TX_BITLEN` / `RX_BITLEN` **按 bit 计**，单帧上限 `0x7ffff` bit；
+  更长的帧改由 GDMA EOF 结束（`TxConfig::eof_from_dma`，v3.0+），RX 也可由外部使能
+  结束（`RxConfig::eof_from_enable`）；
+- 接收模式：`RxMode::Software`（`RX_SW_EN` + `RX_START`）、`Level`（电平使能，
+  可反相）与 `Pulse`（六种子模式）。外部使能信号占用一根 RXD，
+  `RxConfig::enable_line` 选 0–15；
+- 中断：PARL_IO 自己只有 TX FIFO 空、TX EOF 和 RX FIFO 满；RX 的帧结束走 GDMA
+  `SucEof`，硬件接收超时走 GDMA `ErrEof`（`Error::RxTimeout`）。
+
+最小的 TX 配置与发送：
+
+```rust
+let parlio = ParlIo::init(dp.PARL_IO, &dp.HP_SYS_CLKRST);
+let clock = parlio.tx_configure(
+    &dp.HP_SYS_CLKRST,
+    &dp.LP_AON_CLKRST,
+    &TxConfig {
+        clock_source: ClockSource::Xtal,
+        clock_hz: 1_000_000,
+        bus_width: BusWidth::Eight,
+        ..TxConfig::default()
+    },
+)?;
+parlio.tx_write(&dp.HP_SYS_CLKRST, &tx_dma, &payload, &descriptors)?;
+```
+
+示例 [`parlio`](../esp32p4-examples/src/parlio.rs) 不需要外接器件：把 GPIO20 的
+`CLK_TX_out` 与 `PAD_CLK_RX`、GPIO21/22/23/17 的 `TXD[0..3]` 与 `RXD[0..3]`、
+GPIO16 的 `TX_CS` 与 `RXD[15]` 分别路由到同一个焊盘，芯片自己发、自己收。TX 是
+1 MHz 4 位主机，RX 把同一时钟当外部时钟、下降沿采样。TX_CS 在帧内保持低电平，
+作为 RX 的低有效电平使能，正好对应 I8080 的帧结构。64 字节（单描述符）与 5000 字节
+（双描述符）都逐字节比对。
+
+硬件上容易踩的点：
+
+- **先 `TX_READY` 再 `TX_START`**：DMA 把数据推进 FIFO 后 `TX_READY` 才置位；本驱动
+  的 `tx_begin` 已经按这个顺序做。`TX_START` 是上升沿触发，帧开始后清 0 停不下来，
+  超时只能复位 TX core；
+- **core clock 的开关顺序**：配置时关、`*_START` 之后开，`tx_begin` / `rx_begin` 因此
+  需要 `&HP_SYS_CLKRST`。外部时钟还要打开 `LP_AON_CLKRST` 里的 pad gate；
+- **RX 每次复位 core 后要重新 `REG_UPDATE`**：它不随 APB 配置寄存器保留，驱动在每次
+  `rx_begin` 里重新触发并等它自清；TX 没有这个寄存器；
+- **`PARL_IO_TX_CS_CFG`（0x4C）已补进 PAC**：厂商 SVD 缺这个寄存器，仓库用
+  [`parlio.svd`](../parlio.svd) 片段补上，生成后是 `regs().tx_cs_cfg` 的
+  `tx_cs_start_delay()` / `tx_cs_stop_delay()`（单位 TX Core 周期）。当前 `ParlIo` 还没把
+  它接到 `TxConfig`，所以驱动保持复位值 0；示例依赖的正是这个默认时序，首次上板要确认
+  CS 相对数据的相位；
+- **PARL_IO 只挂 GDMA-AXI**：用 `AxiDma` 的通道并 `connect(AxiPeripheral::Parlio)`；
+  AHB 通道在类型上也能传进来，但选到的是另一个外设；
+- **`BusWidth::Sixteen`**：PAC 的字段注释只列到 8 位，实际硬件支持 4 = 16 位；
+  16 位时帧长必须是偶数字节，否则 `Error::BusWidthMismatch`。
+
+驱动与示例已通过 `cargo check` / `clippy`，但尚未在板上实测；首次上板时先看 `parlio`
+示例打印的失配数，再用逻辑分析仪核对时钟与 TXD 的相位。
 
 ## SD 卡
 

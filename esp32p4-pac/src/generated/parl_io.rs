@@ -3655,6 +3655,188 @@ impl TxClkCfg {
     }
 }
 
+/// TX_CS_CFG Register
+///
+/// Parallel TX chip select configuration register
+///
+/// Address offset: 0x004c
+/// Reset value: 0x00000000
+///
+/// ## Fields
+///
+/// - **TX_CS_START_DELAY** `[31:16]` (RW)
+///
+///   Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+///
+/// - **TX_CS_STOP_DELAY** `[15:0]` (RW)
+///
+///   Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+#[repr(transparent)]
+pub struct TxCsCfg {
+    value: crate::common::VolatileCell<u32>,
+}
+
+impl core::ops::Deref for TxCsCfg {
+    type Target = crate::common::VolatileCell<u32>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl TxCsCfg {
+    // ======== Field Constants ========
+
+    /// **TX_CS_START_DELAY**
+    ///
+    /// Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+    ///
+    /// Bits `[31:16]`, mask `0xffff0000`
+    pub const TX_CS_START_DELAY_OFFSET: u32 = 16;
+    pub const TX_CS_START_DELAY_MASK: u32 = 0xffff0000;
+
+    /// **TX_CS_STOP_DELAY**
+    ///
+    /// Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+    ///
+    /// Bits `[15:0]`, mask `0x0000ffff`
+    pub const TX_CS_STOP_DELAY_OFFSET: u32 = 0;
+    pub const TX_CS_STOP_DELAY_MASK: u32 = 0x0000ffff;
+
+    // ======== Field Accessors ========
+
+    /// **TX_CS_START_DELAY** `[31:16]` (RW)
+    ///
+    /// Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+    #[inline(always)]
+    pub fn tx_cs_start_delay(&self) -> u32 {
+        (self.value.read_bits() & Self::TX_CS_START_DELAY_MASK) >> Self::TX_CS_START_DELAY_OFFSET
+    }
+
+    /// Write **TX_CS_START_DELAY** `[31:16]` (RW)
+    ///
+    /// Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+    #[inline(always)]
+    pub fn write_tx_cs_start_delay(&self, value: u32) {
+        self.value.modify_bits(|r| {
+            (r & !Self::TX_CS_START_DELAY_MASK)
+                | ((value << Self::TX_CS_START_DELAY_OFFSET) & Self::TX_CS_START_DELAY_MASK)
+        });
+    }
+
+    /// **TX_CS_STOP_DELAY** `[15:0]` (RW)
+    ///
+    /// Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+    #[inline(always)]
+    pub fn tx_cs_stop_delay(&self) -> u32 {
+        (self.value.read_bits() & Self::TX_CS_STOP_DELAY_MASK) >> Self::TX_CS_STOP_DELAY_OFFSET
+    }
+
+    /// Write **TX_CS_STOP_DELAY** `[15:0]` (RW)
+    ///
+    /// Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+    #[inline(always)]
+    pub fn write_tx_cs_stop_delay(&self, value: u32) {
+        self.value.modify_bits(|r| {
+            (r & !Self::TX_CS_STOP_DELAY_MASK)
+                | ((value << Self::TX_CS_STOP_DELAY_OFFSET) & Self::TX_CS_STOP_DELAY_MASK)
+        });
+    }
+}
+
+/// TX_CS_CFG value type for batch read/modify/write operations
+///
+/// Use `txcscfg.read_val()` to read the register into this struct,
+/// modify fields with builder methods, then write back with `txcscfg.write_val(val)`.
+#[derive(Clone, Copy)]
+pub struct TxCsCfgVal {
+    bits: u32,
+}
+
+impl TxCsCfgVal {
+    /// Create from raw bits
+    #[inline(always)]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self { bits }
+    }
+
+    /// Get the raw bits
+    #[inline(always)]
+    pub const fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    /// Create with reset value
+    #[inline(always)]
+    pub const fn reset_val() -> Self {
+        Self { bits: 0x00000000 }
+    }
+
+    /// Read **TX_CS_START_DELAY** `[31:16]`
+    ///
+    /// Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+    #[inline(always)]
+    pub const fn tx_cs_start_delay(&self) -> u32 {
+        (self.bits & TxCsCfg::TX_CS_START_DELAY_MASK) >> TxCsCfg::TX_CS_START_DELAY_OFFSET
+    }
+
+    /// Read **TX_CS_STOP_DELAY** `[15:0]`
+    ///
+    /// Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+    #[inline(always)]
+    pub const fn tx_cs_stop_delay(&self) -> u32 {
+        (self.bits & TxCsCfg::TX_CS_STOP_DELAY_MASK) >> TxCsCfg::TX_CS_STOP_DELAY_OFFSET
+    }
+
+    /// Set **TX_CS_START_DELAY** `[31:16]`
+    ///
+    /// Configures the delay between the falling edge of TX_CS_O and the start of TX data, in TX core clock cycles.
+    #[inline(always)]
+    pub const fn with_tx_cs_start_delay(self, value: u32) -> Self {
+        Self {
+            bits: (self.bits & !TxCsCfg::TX_CS_START_DELAY_MASK)
+                | ((value << TxCsCfg::TX_CS_START_DELAY_OFFSET) & TxCsCfg::TX_CS_START_DELAY_MASK),
+        }
+    }
+
+    /// Set **TX_CS_STOP_DELAY** `[15:0]`
+    ///
+    /// Configures the delay between the end of TX data and the rising edge of TX_CS_O, in TX core clock cycles.
+    #[inline(always)]
+    pub const fn with_tx_cs_stop_delay(self, value: u32) -> Self {
+        Self {
+            bits: (self.bits & !TxCsCfg::TX_CS_STOP_DELAY_MASK)
+                | ((value << TxCsCfg::TX_CS_STOP_DELAY_OFFSET) & TxCsCfg::TX_CS_STOP_DELAY_MASK),
+        }
+    }
+}
+
+impl Default for TxCsCfgVal {
+    fn default() -> Self {
+        Self::reset_val()
+    }
+}
+
+impl TxCsCfg {
+    /// Read the register into a value struct
+    #[inline(always)]
+    pub fn read_val(&self) -> TxCsCfgVal {
+        TxCsCfgVal::from_bits(self.value.read_bits())
+    }
+
+    /// Write a value struct to the register
+    #[inline(always)]
+    pub fn write_val(&self, val: TxCsCfgVal) {
+        self.value.write_bits(val.bits())
+    }
+
+    /// Modify the register using a value struct
+    #[inline(always)]
+    pub fn modify_val<F: FnOnce(TxCsCfgVal) -> TxCsCfgVal>(&self, f: F) {
+        self.write_val(f(self.read_val()))
+    }
+}
+
 /// CLK Register
 ///
 /// Parallel IO clk configuration register
@@ -3976,7 +4158,10 @@ pub struct RegisterBlock {
     /// 0x0048
     /// Parallel IO TX clk configuration register
     pub tx_clk_cfg: TxClkCfg,
-    _reserved0: [u8; 212],
+    /// 0x004c
+    /// Parallel TX chip select configuration register
+    pub tx_cs_cfg: TxCsCfg,
+    _reserved0: [u8; 208],
     /// 0x0120
     /// Parallel IO clk configuration register
     pub clk: Clk,

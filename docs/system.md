@@ -215,9 +215,11 @@ cargo xtask gen-pac --check    # 仅校验生成代码是否与 SVD 一致
 厂商 SVD 缺失或残缺的外设由 fragment 补全，按名字**替换**厂商的定义：
 [`emac.svd`](../emac.svd)（整块缺失，脚本见 `xtask/gen_emac.py`）、
 [`timg.svd`](../timg.svd)（两组各缺 timer 1，脚本见 `xtask/gen_timg.py`，重新生成用
-`python3 xtask/gen_timg.py`），以及 [`psram_mspi.svd`](../psram_mspi.svd)
+`python3 xtask/gen_timg.py`）、[`psram_mspi.svd`](../psram_mspi.svd)
 （`PSRAM_MSPI0`/`PSRAM_MSPI1` 两个 PSRAM 控制器在 `0x5008_E000`/`0x5008_F000`
-整块缺失，用 `derivedFrom` 继承同为 MSPI IP 的 `SPI0`/`SPI1` 寄存器定义）。
+整块缺失，用 `derivedFrom` 继承同为 MSPI IP 的 `SPI0`/`SPI1` 寄存器定义），以及
+[`parlio.svd`](../parlio.svd)（厂商 SVD 缺 `PARL_IO_TX_CS_CFG`，片段重复整块
+`PARL_IO` 并补上 `0x4C` 的片选延迟寄存器）。
 
 ## 工具链
 
@@ -282,7 +284,9 @@ espflash save-image --chip esp32p4 \
 - I2C0/I2C1 主机：100/400 kHz 及任意 SCL、7 位地址、写/读/写读、总线恢复、
   NACK/仲裁/超时错误与按源中断
 - SPI2/SPI3 主机与从机（四种时钟模式、64 字节 CPU 缓冲、GDMA-AXI 驱动的主机 DMA 与半双工
-  单向传输）、SD 卡主机（识别、容量、DMA 块读写）、
+  单向传输）、PARL_IO 通用并行总线（1/2/4/8/16 位、GDMA-AXI 收发、软件/电平/脉冲接收模式；
+  驱动与示例已通过编译与静态检查，尚未上板验证）、
+  SD 卡主机（识别、容量、DMA 块读写）、
   ADC1/2 单次转换、HP 数字控制器扫描与 ADC1 连续采样（GDMA 描述符环、IIR 滤波、阈值监控）、
   温度传感器（读数与档位、监测阈值、ETM 采样任务与越界事件）
 - GDMA-AHB 与 GDMA-AXI 双控制器（描述符链/环、按源中断、优先级与突发宽度、owner 检查、

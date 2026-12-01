@@ -7,7 +7,8 @@
 
 ## 1. 现状
 
-已实现且上板验证的模块，按「基础 → 通信 → 外设 → 系统」排列：
+已实现且经过验证的模块，按「基础 → 通信 → 外设 → 系统」排列（`parlio` 目前只通过
+编译与静态检查，上板结果待补）：
 
 | 模块 | 文件 | 状态 |
 |------|------|------|
@@ -33,6 +34,7 @@
 | `adc` | [adc.rs](../esp32p4-hal/src/adc.rs) | ADC1/2 one-shot + 样式表扫描 + ADC1/2 连续采样（GDMA 环）+ IIR + 阈值监控 + ETM 启停（`START0`/`STOP0` 与阈值事件；`START0` 留下的启动条件要块复位才清） |
 | `tsens` | [tsens.rs](../esp32p4-hal/src/tsens.rs) | LP_TSENS 温度传感器：读数与五档位、硬件采样率与阈值监测、ETM（`StartSample` 取一次样、`OverLimit` 事件） |
 | `i2s` | [i2s.rs](../esp32p4-hal/src/i2s.rs) | 标准双槽/TDM + PDM 发送（PDM 接收未落地，见 2.1） |
+| `parlio` | [parlio.rs](../esp32p4-hal/src/parlio.rs) | 通用并行 IO：1/2/4/8/16 位、XTAL/RC_FAST/PLL_F160M/pad 时钟与小数分频、GDMA-AXI 收发、软件/电平/脉冲接收模式、RX 超时；`TX_CS_CFG` 已由 [`parlio.svd`](../parlio.svd) 补进 PAC，驱动暂未暴露延迟配置。**待上板验证** |
 | `apll` | [apll.rs](../esp32p4-hal/src/apll.rs) | 音频 PLL：系数搜索、regi2c、三步标定 |
 | `ledc` / `rmt` / `pcnt` / `mcpwm` | [ledc.rs](../esp32p4-hal/src/ledc.rs) · [rmt.rs](../esp32p4-hal/src/rmt.rs) · [pcnt.rs](../esp32p4-hal/src/pcnt.rs) · [mcpwm.rs](../esp32p4-hal/src/mcpwm.rs) | PWM 家族全功能，RMT 通道 3/7 支持 GDMA，MCPWM 无剩余 |
 | `etm` | [etm.rs](../esp32p4-hal/src/etm.rs) | SOC_ETM 50 通道事件/任务连接 |
@@ -82,7 +84,6 @@
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
 | I3C | `I3C_MST` / `I3C_SLV` | — |
-| PARL_IO | `PARL_IO` | 通用并行 IO，挂 GDMA-AXI |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
 | 运行时 Flash 读写 | `SPI0` / `SPI1` | 现在烧录完全依赖 `espflash` |
@@ -114,7 +115,7 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 - ~~**LP 核 bring-up**~~ → 已完成（`esp32p4-lp`）；后续 LP 外设与独立运行仍依赖 LP 引脚模型与 PMU 深睡。
 - **LP 引脚模型** → 所有 LP 外设（LP UART/I2C/I2S/ADC/TIMER/TOUCH）与 VAD。
 - ~~**AXI_DMA** → SPI 的 DMA、PARL_IO、AES/SHA 的 DMA 路径。~~ 已完成（`AxiDma`），
-  SPI 的 DMA 已用上，PARL_IO / AES / SHA 需要各自的驱动。
+  SPI 与 PARL_IO 的 DMA 已用上，AES / SHA 需要各自的驱动。
 - **UHCI** → UART0/1 高速收发。
 - **PMU + PAU** → 低功耗与 LP 核的独立运行模式；协处理器模式只需 PMU 唤醒路径。
 - **加密套件 + TRNG** → TLS 与安全启动。
@@ -134,7 +135,7 @@ TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有�
 | 8 | LP 引脚模型 | LP 外设可复用现有驱动 |
 | 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |
 | 10 | 加密套件 + TRNG | TLS / 安全启动前提 |
-| 11 | ~~AXI_DMA~~ → ~~SPI DMA~~ / PARL_IO / AES / SHA | SPI DMA 已完成；其余各自示例 |
+| 11 | ~~AXI_DMA~~ → ~~SPI DMA~~ / ~~PARL_IO~~ / AES / SHA | SPI DMA、PARL_IO 已完成；AES / SHA 各自示例 |
 | 12 | 调试与监测（TRACE / PVT / ASSIST_DEBUG / AXI_ICM / BITSCRAMBLER） | 按需补齐 |
 
 阶段 0–6 完成后，HAL 具备「接串口就能调试、接按键就能交互」的最小闭环；7 先补 LP 核

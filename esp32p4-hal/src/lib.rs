@@ -201,6 +201,7 @@ pub mod mmu;
 pub mod multicore;
 #[cfg(feature = "net")]
 pub mod net;
+pub mod parlio;
 pub mod pcnt;
 pub mod psram;
 pub mod regi2c;

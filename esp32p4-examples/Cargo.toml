@@ -66,6 +66,11 @@ name = "i2s"
 path = "src/i2s.rs"
 
 [[bin]]
+name = "parlio"
+path = "src/parlio.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "twai"
 path = "src/twai.rs"
 
