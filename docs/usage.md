@@ -19,6 +19,7 @@ USB、网络、DMA、PWM 和定时器。
 | `multicore_timers` | 两核各自的中断源：`msip` 自触发与跨核戳（CLINT 的另一核窗口），以及每核一个 `SYSTIMER` 比较器（core0 1 kHz 走线 22、core1 500 Hz 走线 23），核对计数与 2:1 比例 |
 | `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
+| `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -2487,6 +2488,8 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 | `i2c` | LP I2C 主机：命令列表（START/WRITE/STOP/END）、100 kHz 时序、`write`/`read`/`probe` |
 | `timer` | LP TIMER：48 位计数器与比较器 0 中断 |
 | `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
+| `adc` | LP ADC：`LpAdc` 的 one-shot（`start`/`is_done`/`read_result`、`read_raw`）与阈值监视器（绝对/变化量、按速率自动采样、唤醒中断） |
+| `regi2c` | 模拟 I2C 主机的 LP 侧最小实现：只够读写 SAR ADC 的 trim 寄存器 |
 | `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
 
 寄存器定义一律来自 `esp32p4-pac`。LP mailbox 没有出现在厂商寄存器表里，已补进
@@ -2556,6 +2559,56 @@ LP I2C 最初在地址字节后停住，根因在命令列表而不是电气：`
 没有意义，地址必须由紧随其后的 `WRITE` 发出；`READ`/`STOP` 的操作码是 3/2（从 HP
 驱动复制时抄反成了 2/3），并且 STOP 后还要一条 `END`，否则状态机会继续执行陈旧的
 命令槽。改正后 100 kHz 下用内部上拉就能与 HP 从机对通。
+
+### LP ADC
+
+[`adc`](../esp32p4-lp/src/lp/adc.rs) 在 LP 核里驱动两个低功耗 SAR 控制器，两条路径：
+
+- one-shot：`start(unit, channel, attenuation)` + `is_done` / `read_result`，
+  或一步到位的 `read_raw`；
+- 阈值监视器：`start_monitor(unit, channel, attenuation, Monitor::absolute(low, high)
+  .rate_hz(n))`（或 `Monitor::delta(decrease, increase)`）后，控制器按自己的定时器
+  采样并把结果和窗口比较，越界时置 `LPADC_COCPU_SARADCn_WAKE`；`monitor_trigger`
+  读出方向（高/低，变化量模式下是增/减）并清标志，`stop_monitor` 解除。只有
+  `WAKEUP_SEL` 选中的那一个单元能把唤醒信号送出去，所以两个单元不能同时当唤醒源。
+
+```rust
+let adc = LpAdc::new();
+let code = adc.read_raw(Unit::Adc1, 0, Attenuation::_12dB);
+
+interrupt::register(interrupt::ADC, on_threshold);
+interrupt::enable(interrupt::ADC);
+interrupt::enable_global();
+adc.start_monitor(Unit::Adc1, 0, Attenuation::_12dB, Monitor::absolute(500, 2_500));
+```
+
+四个上板才暴露的点：
+
+- **必须写 eFuse 的初始码**：每次转换前把该单元/衰减的 `INITIAL_CODE` 与 `DREF`
+  经模拟 I2C 写进 SAR（LP 侧新增的 `regi2c` 模块）。缺这一步时 0 V 焊盘读回
+  原始码约 **1970**（12 dB），补上后是 **2**——这不是小数点级的误差，而是 comparator
+  起始码不对造成的整段偏移。校准块版本 < 1 的芯片退回复位值，LP 侧没有自校准。
+- **`READERn_CTRL.SARn_INT_EN` 是中断的总闸**：置 1 之后 `LPADC_INT_ST` 才会反映
+  唤醒标志、LP 核才收得到中断；漏掉它时监视器照常采样、轮询能读到标志，但中断
+  永远不来。
+- **`LPADC_INT_ENA` 是写 1 清零**：使能要走 `INT_ENA_W1TS`，关闭走 `INT_ENA_W1TC`。
+  对 `INT_ENA` 做读-改-写会把刚要打开的那一位清掉（实测 `int_ena` 读回 0）。
+- **`DONE` 在新一次启动后要过几个周期才落下**：start 脉冲之后立刻轮询会拿到上一次
+  转换的数据（表现为相邻两个通道读到同一个值）。`read_raw` 先等 `DONE` 变 0 再等它
+  变 1。
+
+时钟沿用 LP 域：`LPADC_CLK = LP_DYN_FAST_CLK / 5`（40 MHz 晶振下 8 MHz），
+`LPADC_SARCLK` 再经 reader 的 `/3`，低于 5 MHz 的精度上限。监视器的采样率按
+`LPADC_CLK` 分频，2 kSa/s 对应分频 4000。
+
+`lp_adc` 示例在 v3.2 上通过：HP 侧把 GPIO16/18/50 驱动为低、GPIO17/49 驱动为高，
+LP 侧 12 dB 下读回 `2–3 / 3425 / 8–20` 与 `3418 / 1–3`；随后在 GPIO16 上以 1 kHz
+来回翻转，窗口 500–2500、2 kSa/s，收到 **100 次唤醒（上 51、下 49）**，
+`stop_monitor` 之后计数停在 100 不再增长，`LPADC_CLK` 读回 8 MHz。
+
+注意焊盘归属：ADC 通道是 HP 焊盘，LP 镜像不能配置它们；示例由 HP 侧先把
+`LP_PERI.CLK_EN` 的 `CK_EN_LP_ADC`/`CK_EN_LP_EFUSE` 打开（LP 侧写这些门控不生效，
+和 LP UART/I2C 的结论一致），再把焊盘配成普通 GPIO 输出给电平。
 
 ### 编译 LP 固件
 

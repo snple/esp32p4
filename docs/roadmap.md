@@ -49,7 +49,6 @@
 | 模块 | 缺什么 | 前置 |
 |------|--------|------|
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；MMC 8 位、卡检测/写保护引脚这两项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成；UHS-I 见[第 6 节](#6-非目标)） |
-| `adc` | LP ADC（LP 域自己的 one-shot 与阈值唤醒；HP 侧 ADC1/ADC2 的 one-shot、扫描、连续、滤波、阈值都已实现） | LP 核与 LP 外设时钟 |
 | `tsens` | LP 核唤醒路径（`LP_TSENS_INTR` 送给 LP 核；`StopSample` 在这颗芯片上没有可观测效果，只能靠 `enable_sampling` 停） | — |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
@@ -65,7 +64,8 @@
 | ~~LP 核（ULP RISC-V）~~ | `LP_SYS` / `LP_PERI` / `LP_INTR` | 已完成并在 v3.2 上验证（[`esp32p4-lp`](../esp32p4-lp/)）：加载、启动/停止、共享内存、信箱、LP GPIO |
 | ~~LP 引脚模型~~ | `LP_IO_MUX` / `LP_GPIO` | 已完成：`LpPin` 模式/上下拉/迟滞/保持与 14 路矩阵输入、16 路输出选择，v3.2 上回读与边沿中断通过 |
 | ~~LP UART / LP I2C / LP TIMER / LP WDT~~ | `LP_UART` / `LP_I2C0` / `LP_TIMER` / `LP_WDT` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/)）：WDT、TIMER、UART（内部环回/矩阵/直连）通过，寄存器定义取自 PAC；I2C 驱动已写但未通，见 2.1 |
-| LP 语音与模拟前端 | `LP_I2S0` / `LP_ADC` / `LP_TOUCH` | 尚无驱动；LP ADC 见 2.1，VAD 与 LP I2S 一起做 |
+| ~~LP ADC~~ | `LP_ADC` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/adc.rs)）：one-shot 与阈值监视唤醒（绝对/变化量），eFuse 初始码经 LP 侧 `regi2c` 写入；v3.2 上双向唤醒中断与解除监视通过，见 `lp_adc` 示例 |
+| LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | 睡眠寄存器备份 | `PAU` | — |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |

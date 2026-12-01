@@ -92,7 +92,13 @@ fn build_lp_images(out_dir: &Path) -> PathBuf {
     let built = target_dir.join(target).join("release");
     let staged = out_dir.join("lp-images");
     fs::create_dir_all(&staged).unwrap();
-    for name in ["lp_hello", "lp_pingpong", "lp_blink", "lp_peripherals"] {
+    for name in [
+        "lp_hello",
+        "lp_pingpong",
+        "lp_blink",
+        "lp_peripherals",
+        "lp_adc",
+    ] {
         fs::copy(built.join(name), staged.join(format!("{name}.elf"))).unwrap();
     }
     staged

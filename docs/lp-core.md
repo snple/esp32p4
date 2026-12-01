@@ -466,7 +466,7 @@ P3 之后。
 | **P3** | LP 睡眠请求、HP 唤醒、唤醒源、异常上报、`lp_sleep_wake` | P1/P2、PMU | 睡眠-唤醒计数正确 |
 | **P4** | LP 引脚模型 + LP GPIO + `lp_blink` | P1 | 已完成：引脚模型（模式、上下拉、迟滞/保持、矩阵路由）与 GPIO 边沿中断在 v3.2 通过 |
 | **P5** | LP UART / LP I2C / LP TIMER / LP WDT | P4 | 完成：WDT、TIMER 周期中断、UART 与 I2C 全部通过（I2C 与 HP 从机对通，见 usage.md 的验证状态） |
-| **P6** | LP ADC / TSENS / TOUCH / I2S / VAD + LP ETM | P4/P5 | 各自示例 |
+| **P6** | LP ADC / TSENS / TOUCH / I2S / VAD + LP ETM | P4/P5 | LP ADC 已完成（`lp_adc` 示例，one-shot + 阈值监视唤醒，见 [usage.md §LP ADC](usage.md#lp-adc)）；其余各自示例 |
 | **P7** | LP JTAG 调试、性能计数、PAU/深睡 | P3 | 可选 |
 
 **MVP 是 P0–P2**：LP 能加载、启动、用信箱双向通信。P4–P6 才是完整 LP 外设支持。

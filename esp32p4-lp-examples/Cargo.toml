@@ -32,6 +32,10 @@ path = "src/lp_blink.rs"
 name = "lp_peripherals"
 path = "src/lp_peripherals.rs"
 
+[[bin]]
+name = "lp_adc"
+path = "src/lp_adc.rs"
+
 [dependencies]
 esp32p4-lp = { path = "../esp32p4-lp" }
 
