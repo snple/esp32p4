@@ -54,6 +54,7 @@ cargo run --bin blink
 - `lp_peripherals` — LP 引脚模型、GPIO 中断、UART/I2C/TIMER/WDT 自检（结果见 usage.md）
 - `lp_adc` — LP ADC 的 one-shot 与阈值监视唤醒（HP 侧驱动焊盘给电平）
 - `lp_tsens` — LP 温度传感器的读数与自动监测唤醒
+- `light_sleep` — HP 核浅睡：RTC 定时器验证 + 一次睡眠请求（进入尚未打通）
 
 完整列表和逐项说明见 [`docs/usage.md`](docs/usage.md#示例)。
 

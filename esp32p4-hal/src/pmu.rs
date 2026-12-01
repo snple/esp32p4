@@ -1,0 +1,962 @@
+//! Low-power management (`PMU`): sleep modes, power domains and wake-up
+//! sources.
+//!
+//! The chip has a power management unit that drives three hardware states —
+//! `HP_ACTIVE`, `HP_SLEEP` and `LP_SLEEP` — and a state machine that switches
+//! between them on a sleep request. Software describes what each state should
+//! do (which power domains are on, which clocks are gated, how long the
+//! regulators may take) and then raises the request; the state machine takes
+//! the chip through the switch and back out again when a wake-up source fires.
+//!
+//! # Light sleep
+//!
+//! **Read [#Status](#status) first: the entry below does not wake the chip on
+//! the board this was written for.**
+//!
+//! [`Pmu::light_sleep`] switches to `HP_SLEEP` with no power domain turned off:
+//! the CPU, the memories and the peripherals keep their state, only their
+//! clocks stop. The call returns when a wake-up source fires, so the caller
+//! continues exactly where it left off — which is what makes this the useful
+//! idle mode for a device that lives on a battery.
+//!
+//! `HP_SLEEP` is entered with `DIG_CPU_STALL` set and the system clock gated, so
+//! the whole core stops: the second HP core stops too, and no interrupt runs
+//! until the PMU is back in `HP_ACTIVE`. The entry sequence therefore runs from
+//! RAM ([`ramfunc`]) — from the store that raises the request to the one that
+//! clears the pad sleep select, no instruction may be fetched from flash.
+//!
+//! # Wake-up sources
+//!
+//! [`Wakeup`] is a bitmask that mirrors the hardware: the same bits select a
+//! source in `PMU_SLP_WAKEUP_CNTL2` and report it in `PMU_SLP_WAKEUP_STATUS0`,
+//! so what a sleep returns can be compared with what was armed. This driver
+//! sets up the two sources that need nothing but the PMU:
+//!
+//! - [`Wakeup::TIMER0`] — `RTC_TIMER` comparator 0. [`Pmu::wakeup_timer`] arms
+//!   it from a duration and [`Pmu::wakeup_timer_ticks`] from raw ticks.
+//! - [`Wakeup::EXT_IO`] — LP pins 0–7. [`Pmu::wakeup_pins`] arms them; the pads
+//!   themselves are `esp32p4-lp`'s `LpPin`, which has to put them into input
+//!   mode first.
+//!
+//! The other sources (HP UART, LP UART, HP GPIO, USB, SDIO, touch, LP core)
+//! need their own peripheral armed as well. They are listed so a cause can be
+//! decoded, and so a caller can add the missing piece itself; a sleep that
+//! enables only those never wakes up.
+//!
+//! # Example
+//!
+//! ```ignore
+//! let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, clocks.lp_slow_hz());
+//!
+//! loop {
+//!     pmu.wakeup_timer(1_000_000);            // one second, in microseconds
+//!     let cause = pmu.light_sleep(Wakeup::TIMER0, LightSleep::default());
+//!     assert!(cause.contains(Wakeup::TIMER0));
+//! }
+//! ```
+//!
+//! The example below the driver — `light_sleep` — is what the status section is
+//! measured with.
+//!
+//! # Scope
+//!
+//! Light sleep keeps every power domain on, so nothing has to be saved or
+//! restored. Powering `PD_TOP` down (`Light-sleep1`/`Light-sleep2` in the
+//! reference manual) needs the retention DMA to move registers into LP SRAM and
+//! is not implemented here. Deep sleep ([`Pmu::deep_sleep`]) cuts the HP domain
+//! and lets the wake restart the chip, so it needs no retention either; the
+//! `PAU` engine that would let a wake resume instead of restart is its own item
+//! on the roadmap.
+//!
+//! # Status
+//!
+//! **The sleep entry does not work on the v3.2 board yet.** Everything up to it
+//! does, and was measured there: [`Pmu::wakeup_timer`] arms comparator 0 and it
+//! fires on time (a 50 ms alarm matched after 59.8 ms when polled), the RTC
+//! timer counts at the LP slow clock (11 370 ticks per 100 ms, about 113.7 kHz
+//! on the RC oscillator), and the wake-up mask reads back. Raising the request
+//! stops the core within microseconds — so the state machine does take it — but
+//! no wake-up source brings the chip back: neither the timer nor an LP pin whose
+//! armed level is already high when the request goes out. The RTC watchdog is
+//! still running while the chip is in that state, and resets it after its
+//! timeout, so the low-power domain survives and only the HP domain or the state
+//! machine itself is stuck.
+//!
+//! Attempts that made no difference: keeping the crystal powered (with the
+//! `SLP_MEM_DBIAS[3]` bit that keeps the flash's LDO channel on), powering it
+//! down and moving `LP_FAST_CLK` to the RC oscillator, forcing both LP clock
+//! gates open, feeding the HP domains from the on-chip regulator instead of the
+//! DC-DC converter, holding or not holding the pads, leaving the CPU clock and
+//! the functional clocks running, and turning the minimum-sleep protection off.
+//! Deep sleep hangs in exactly the same place.
+//!
+//! The next step is an observer that is not the HP core: an LP image that reads
+//! `PMU_MAIN_STATE` and `PMU_SLP_WAKEUP_STATUS0` into LP SRAM while the HP
+//! domain sleeps, which would tell whether the state machine ever leaves
+//! `HP_ACTIVE` and whether the wake-up input reaches it.
+
+use esp32p4_pac::{
+    LP_AON_CLKRST, LP_TIMER, PMU,
+    lp_aon_clkrst::{LpAonclkrstLpClkEn, LpAonclkrstLpClkPoEn},
+    lp_timer::{MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
+    pmu,
+};
+
+use crate::ramfunc;
+
+/// Bits of `PMU_SLP_WAKEUP_CNTL2` / `PMU_SLP_WAKEUP_STATUS0` (TRM table 16.3-1).
+///
+/// One value plays both roles: what a caller arms before sleeping is the same
+/// word the hardware reports after waking.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Wakeup(u32);
+
+impl Wakeup {
+    /// Nothing at all.
+    pub const NONE: Self = Self(0);
+    /// HP SDIO.
+    pub const SDIO: Self = Self(1 << 0);
+    /// The LP core poked `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`.
+    pub const LP_CORE_WAKEUP: Self = Self(1 << 1);
+    /// The HP GPIO peripheral; needs its own wake-up configuration.
+    pub const HP_GPIO: Self = Self(1 << 2);
+    /// USB.
+    pub const USB: Self = Self(1 << 3);
+    /// HP UART 4.
+    pub const HP_UART4: Self = Self(1 << 4);
+    /// HP UART 3.
+    pub const HP_UART3: Self = Self(1 << 5);
+    /// HP UART 2.
+    pub const HP_UART2: Self = Self(1 << 6);
+    /// HP UART 1.
+    pub const HP_UART1: Self = Self(1 << 7);
+    /// HP UART 0.
+    pub const HP_UART0: Self = Self(1 << 8);
+    /// The LP GPIO peripheral; needs its own wake-up configuration.
+    pub const LP_GPIO: Self = Self(1 << 9);
+    /// LP UART.
+    pub const LP_UART: Self = Self(1 << 10);
+    /// The LP touch sensor.
+    pub const TOUCH: Self = Self(1 << 11);
+    /// The external wake-up inputs; see [`Pmu::wakeup_pins`].
+    pub const EXT_IO: Self = Self(1 << 12);
+    /// `RTC_TIMER` comparator 0; see [`Pmu::wakeup_timer`].
+    pub const TIMER0: Self = Self(1 << 13);
+    /// Brown-out detection.
+    pub const BROWNOUT: Self = Self(1 << 14);
+    /// The battery voltage dropped below its threshold.
+    pub const VBAT_UNDERVOLTAGE: Self = Self(1 << 15);
+    /// The LP core raised an exception.
+    pub const LP_CORE_EXCEPTION: Self = Self(1 << 16);
+    /// An ETM event; `PMU_TASK_SLEEP_REQ` is the opposite direction.
+    pub const ETM: Self = Self(1 << 17);
+    /// `RTC_TIMER` comparator 1.
+    pub const TIMER1: Self = Self(1 << 18);
+    /// LP I2S.
+    pub const LP_I2S: Self = Self(1 << 19);
+    /// The Ethernet MAC's pattern-match wake-up.
+    pub const EMAC_PMT: Self = Self(1 << 20);
+    /// The Ethernet MAC's low-power-idle signal.
+    pub const EMAC_LPI: Self = Self(1 << 21);
+    /// The other HP core woke this one up.
+    pub const HP_CORE: Self = Self(1 << 22);
+
+    /// An empty mask.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The raw bitmap, as the PMU expects it.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Whether every source in `other` is set.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether no source is set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl core::ops::BitOr for Wakeup {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for Wakeup {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::fmt::Debug for Wakeup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Wakeup({:#010x})", self.0)
+    }
+}
+
+/// Which supply feeds the powered HP domains in `HP_SLEEP`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum HpSupply {
+    /// The board's DC-DC converter, through the PMU's feedback loop. This is
+    /// what the reference manual recommends and what the Espressif boards use.
+    #[default]
+    Dcdc,
+    /// The chip's own HP regulator. Pick this on a board with no DC-DC
+    /// converter: with [`HpSupply::Dcdc`] the regulator is turned off during
+    /// the sleep and the HP domain is fed from a pin nothing drives.
+    Ldo,
+}
+
+/// How to enter light sleep.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct LightSleep {
+    /// What powers the HP domains while their clocks are stopped.
+    pub supply: HpSupply,
+    /// Turn the HP CNNT domain (USB and SDIO) off as well.
+    ///
+    /// Its registers and memory are lost, so nothing may touch USB or SDIO
+    /// after the wake without initialising them again.
+    pub power_down_cnnt: bool,
+    /// Keep the main crystal running while the chip sleeps.
+    ///
+    /// The reference manual's light-sleep preset powers it down and runs the
+    /// low-power domain from the RC oscillator; keeping it up costs power but
+    /// removes the crystal's start-up time from the wake-up latency. The driver
+    /// moves `LP_FAST_CLK` to the RC oscillator for the duration when the
+    /// crystal is not kept.
+    pub keep_xtal: bool,
+    /// Pause the RTC watchdog while the chip sleeps.
+    ///
+    /// The default matches the reference manual's preset and what a working
+    /// sleep wants: a watchdog that keeps counting while the CPU cannot feed it
+    /// would reset the chip. Clearing it is the way to find out *why* a sleep
+    /// never comes back — the watchdog then resets the chip instead of leaving
+    /// it stopped.
+    pub pause_watchdog: bool,
+}
+
+impl LightSleep {
+    /// Keeps every power domain on and takes the HP domain from the DC-DC
+    /// converter.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            supply: HpSupply::Dcdc,
+            power_down_cnnt: false,
+            keep_xtal: false,
+            pause_watchdog: true,
+        }
+    }
+
+    /// Feeds the HP domain from the on-chip regulator instead.
+    #[inline]
+    pub const fn hp_ldo(mut self) -> Self {
+        self.supply = HpSupply::Ldo;
+        self
+    }
+
+    /// Turns the HP CNNT domain off for the duration of the sleep.
+    #[inline]
+    pub const fn without_cnnt(mut self) -> Self {
+        self.power_down_cnnt = true;
+        self
+    }
+
+    /// Keeps the crystal running through the sleep.
+    #[inline]
+    pub const fn keep_xtal(mut self) -> Self {
+        self.keep_xtal = true;
+        self
+    }
+
+    /// Leaves the RTC watchdog counting while the chip sleeps, so a sleep that
+    /// never wakes ends in a reset instead of a stopped chip.
+    #[inline]
+    pub const fn keep_watchdog_running(mut self) -> Self {
+        self.pause_watchdog = false;
+        self
+    }
+}
+
+/// How to enter deep sleep.
+///
+/// Deep sleep cuts the HP domain: the CPU, its memories and every peripheral in
+/// `PD_TOP`, `PD_CNNT` and the LP peripherals lose power. Only the always-on
+/// domain — the PMU, the RTC timer, LP SRAM and the LP pads — stays up, which
+/// is why the wake-up cause survives the reset the wake produces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct DeepSleep {
+    /// Keep the LP peripherals (LP UART, LP I2C, touch, LP ADC) powered.
+    ///
+    /// They keep their registers, so a wake can carry on where the sleep left
+    /// them, at the cost of the power they draw.
+    pub keep_lp_peripherals: bool,
+}
+
+impl DeepSleep {
+    /// Powers down every domain deep sleep can power down.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            keep_lp_peripherals: false,
+        }
+    }
+
+    /// Keeps the LP peripherals powered through the sleep.
+    #[inline]
+    pub const fn with_lp_peripherals(mut self) -> Self {
+        self.keep_lp_peripherals = true;
+        self
+    }
+}
+
+/// The power management unit and the RTC timer it wakes up from.
+pub struct Pmu {
+    pmu: PMU,
+    timer: LP_TIMER,
+    slow_hz: u32,
+    /// `LP_FAST_CLK` mux value to put back after a sleep that moved it.
+    saved_fast: core::cell::Cell<u32>,
+}
+
+impl Pmu {
+    /// Takes the PMU and the `RTC_TIMER` block.
+    ///
+    /// `slow_hz` is the frequency of `LP_SLOW_CLK`, i.e.
+    /// [`ClockTree::lp_slow_hz`](crate::clock::ClockTree::lp_slow_hz): the
+    /// timer counts on it, so a duration is converted with it.
+    pub fn new(pmu: PMU, timer: LP_TIMER, slow_hz: u32) -> Self {
+        assert!(slow_hz > 0, "LP_SLOW_CLK must be running");
+
+        // The RTC timer and the LP pads sit behind the LP bus clock, which
+        // nothing switches on for them.
+        let aon = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_clk_po_en;
+        aon.modify_bits(|v| {
+            v | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_LP_BUS_OEN
+                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_AON_SLOW_OEN
+                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_AON_FAST_OEN
+                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_SLOW_OEN
+                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_FAST_OEN
+        });
+
+        timer
+            .date
+            .modify_bits(|v| v | esp32p4_pac::lp_timer::Date::CLK_EN);
+
+        Self {
+            pmu,
+            timer,
+            slow_hz,
+            saved_fast: core::cell::Cell::new(0),
+        }
+    }
+
+    /// Obtains a handle without ownership checks.
+    ///
+    /// # Safety
+    ///
+    /// [`new`](Self::new) must have run, and no other handle may be used at the
+    /// same time.
+    #[inline]
+    pub unsafe fn steal() -> crate::Steal<Self> {
+        crate::Steal(Self {
+            pmu: unsafe { PMU::steal() },
+            timer: unsafe { LP_TIMER::steal() },
+            slow_hz: 136_000,
+            saved_fast: core::cell::Cell::new(0),
+        })
+    }
+
+    /// The underlying PMU register block.
+    #[inline]
+    pub fn regs(&self) -> &pmu::RegisterBlock {
+        &self.pmu
+    }
+
+    /// `LP_SLOW_CLK` in Hz, as durations are converted.
+    #[inline]
+    pub fn slow_hz(&self) -> u32 {
+        self.slow_hz
+    }
+
+    /// The `RTC_TIMER` count.
+    ///
+    /// `BUF0` is a snapshot that only moves on the `UPDATE` command, so every
+    /// read latches it first.
+    pub fn timer_ticks(&self) -> u64 {
+        self.timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        for _ in 0..8 {
+            core::hint::spin_loop();
+        }
+        let low = self.timer.main_buf0_low.read_bits() & MainBuf0Low::MAIN_TIMER_BUF0_LOW_MASK;
+        let high = self.timer.main_buf0_high.read_bits() & MainBuf0High::MAIN_TIMER_BUF0_HIGH_MASK;
+        (u64::from(high) << 32) | u64::from(low)
+    }
+
+    /// Arms [`Wakeup::TIMER0`] `micros` microseconds from now.
+    ///
+    /// Nothing else has to be enabled: the PMU watches comparator 0 directly,
+    /// so the timer's own interrupt stays off.
+    pub fn wakeup_timer(&self, micros: u64) {
+        let ticks = micros.saturating_mul(u64::from(self.slow_hz)) / 1_000_000;
+        self.wakeup_timer_ticks(ticks);
+    }
+
+    /// Arms [`Wakeup::TIMER0`] `ticks` `LP_SLOW_CLK` cycles from now.
+    pub fn wakeup_timer_ticks(&self, ticks: u64) {
+        let target = self.timer_ticks().wrapping_add(ticks);
+        let timer = &self.timer;
+        // Disarm first: writing the low word of a live comparator can make it
+        // match a target it never had.
+        timer
+            .tar0_high
+            .modify_bits(|v| v & !Tar0High::MAIN_TIMER_TAR_EN0);
+        timer
+            .tar0_low
+            .write_bits(target as u32 & Tar0Low::MAIN_TIMER_TAR_LOW0_MASK);
+        timer
+            .tar0_high
+            .write_bits((target >> 32) as u32 & Tar0High::MAIN_TIMER_TAR_HIGH0_MASK);
+        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        timer
+            .tar0_high
+            .modify_bits(|v| v | Tar0High::MAIN_TIMER_TAR_EN0);
+        // Comparator 0 latches its flag when it matches; a stale one would be
+        // read as a wake-up that never happened.
+        timer.int_clr.write_bits(u32::MAX);
+    }
+
+    /// Whether comparator 0 has matched since the last [`wakeup_timer`](Self::wakeup_timer).
+    ///
+    /// Diagnostic only: the PMU watches the comparator itself, so a sleep does
+    /// not need this flag.
+    #[inline]
+    pub fn timer_fired(&self) -> bool {
+        self.timer.int_raw.read_bits() & esp32p4_pac::lp_timer::IntRaw::SOC_WAKEUP_INT_RAW != 0
+    }
+
+    /// Disarms [`Wakeup::TIMER0`].
+    pub fn cancel_timer(&self) {
+        self.timer
+            .tar0_high
+            .modify_bits(|v| v & !Tar0High::MAIN_TIMER_TAR_EN0);
+        self.timer.int_clr.write_bits(u32::MAX);
+    }
+
+    /// Arms [`Wakeup::EXT_IO`] for LP pins 0–7.
+    ///
+    /// `pins` is the bitmap of pins that may wake the chip and `high` is the
+    /// bitmap of those that wake on a high level; a pin in `pins` but not in
+    /// `high` wakes on a low level. A zero `pins` disables the source.
+    ///
+    /// The pads have to be inputs already: `esp32p4-lp`'s `LpPin` puts them into
+    /// that state and enables the input path. A pin driven by the LP GPIO
+    /// matrix keeps its level, which is what makes it a wake-up source at all.
+    pub fn wakeup_pins(&self, pins: u8, high: u8) {
+        let pmu = &self.pmu;
+        pmu.ext_wakeup_sel.write_bits(u32::from(pins));
+        pmu.ext_wakeup_lv.write_bits(u32::from(pins & high));
+        // A record left by an earlier wake would read as if a pin of this one
+        // had fired.
+        pmu.ext_wakeup_cntl
+            .modify_bits(|v| v | pmu::ExtWakeupCntl::EXT_WAKEUP_STATUS_CLR);
+        pmu.ext_wakeup_cntl
+            .modify_bits(|v| v & !pmu::ExtWakeupCntl::EXT_WAKEUP_STATUS_CLR);
+    }
+
+    /// The LP pins that woke the chip, as a bitmap. Only meaningful when
+    /// [`Wakeup::EXT_IO`] is among the causes.
+    #[inline]
+    pub fn pins_woken(&self) -> u8 {
+        self.pmu.ext_wakeup_st.read_bits() as u8
+    }
+
+    /// The sources that woke the chip.
+    ///
+    /// Also meaningful after a deep-sleep wake: the PMU lives in the always-on
+    /// domain, so its status survives the reset.
+    #[inline]
+    pub fn wake_cause(&self) -> Wakeup {
+        Wakeup(self.pmu.slp_wakeup_status0.read_bits() & pmu::SlpWakeupStatus0::WAKEUP_CAUSE_MASK)
+    }
+
+    /// The sources that refused a sleep request, if any did.
+    #[inline]
+    pub fn reject_cause(&self) -> Wakeup {
+        Wakeup(self.pmu.slp_wakeup_status1.read_bits() & pmu::SlpWakeupStatus1::REJECT_CAUSE_MASK)
+    }
+
+    /// The PMU's own state machine word, for diagnostics.
+    #[inline]
+    pub fn main_state(&self) -> u32 {
+        self.pmu.main_state.read_bits()
+    }
+
+    /// Enters light sleep with `sources` armed and returns why it woke.
+    ///
+    /// `sources` is what may wake the chip, but the sources themselves are
+    /// armed by their own calls — [`wakeup_timer`](Self::wakeup_timer) and
+    /// [`wakeup_pins`](Self::wakeup_pins) — so a caller that enables
+    /// [`Wakeup::TIMER0`] without arming the comparator sleeps until something
+    /// else happens.
+    ///
+    /// Interrupts are disabled for the duration: an enabled interrupt would be
+    /// taken the moment the core starts again, before the pad sleep select is
+    /// back to "active".
+    pub fn light_sleep(&self, sources: Wakeup, config: LightSleep) -> Wakeup {
+        self.setup_sleep(sources, config);
+        let cause = crate::interrupt::free(|_| enter_sleep(&self.pmu));
+        self.teardown_sleep(config);
+        cause
+    }
+
+    fn setup_sleep(&self, sources: Wakeup, config: LightSleep) {
+        if !config.keep_xtal {
+            self.saved_fast.set(self.lp_fast_select());
+            self.set_lp_fast_select(LP_FAST_RC_FAST);
+        }
+        self.prepare_light_sleep(config);
+        self.arm(sources);
+        self.hold_lp_clock(true);
+    }
+
+    fn teardown_sleep(&self, config: LightSleep) {
+        self.hold_lp_clock(false);
+        if !config.keep_xtal {
+            self.set_lp_fast_select(self.saved_fast.get());
+        }
+        self.finish();
+    }
+
+    /// Enters deep sleep; the chip restarts when a wake-up source fires.
+    ///
+    /// Never returns. The wake-up cause is still readable afterwards with
+    /// [`wake_cause`](Self::wake_cause): the PMU lives in the always-on domain,
+    /// so neither the reset nor the power cut clears it.
+    ///
+    /// `sources` selects what may wake the chip; the sources themselves are
+    /// armed by [`wakeup_timer`](Self::wakeup_timer) and
+    /// [`wakeup_pins`](Self::wakeup_pins) before the call.
+    ///
+    /// The HP domain goes away, and with it the flash cache, so the entry runs
+    /// from RAM and never touches flash again. The flash chip keeps its supply
+    /// through the PMU's `VO1` channel, which is left on, exactly as for light
+    /// sleep.
+    pub fn deep_sleep(&self, sources: Wakeup, config: DeepSleep) -> ! {
+        self.prepare_deep_sleep(config);
+        self.arm(sources);
+        self.hold_lp_clock(true);
+        crate::interrupt::free(|_| request_sleep(&self.pmu));
+        // The state machine cuts the HP domain from here on: a wake resets the
+        // chip instead of returning here.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Programs the `HP_SLEEP` and `LP_SLEEP` states for a sleep that cuts the
+    /// HP domain.
+    fn prepare_deep_sleep(&self, config: DeepSleep) {
+        let pmu = &self.pmu;
+
+        // Everything in the HP domain goes: the peripherals, the USB/SDIO domain
+        // and the memories. The DC-DC switch stays closed so the LP domain keeps
+        // its supply.
+        pmu.hp_sleep_dig_power.write_bits(
+            pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
+                | pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
+                | pmu::HpSleepDigPower::HP_SLEEP_PD_HP_MEM_PD_EN,
+        );
+        pmu.hp_sleep_icg_hp_func.write_bits(0);
+        pmu.hp_sleep_icg_hp_apb.write_bits(0);
+        pmu.hp_sleep_hp_ck_power.write_bits(
+            pmu::HpSleepHpCkPower::HP_SLEEP_I2C_ISO_EN
+                | pmu::HpSleepHpCkPower::HP_SLEEP_I2C_RETENTION,
+        );
+        // The pads hold their levels while the domain is gone.
+        pmu.hp_sleep_hp_sys_cntl.write_bits(
+            pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_CPU_STALL
+                | pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_PAUSE_WDT
+                | pmu::HpSleepHpSysCntl::HP_SLEEP_HP_PAD_HOLD_ALL
+                | pmu::HpSleepHpSysCntl::HP_SLEEP_LP_PAD_HOLD_ALL
+                | pmu::HpSleepHpSysCntl::HP_SLEEP_UART_WAKEUP_EN,
+        );
+        pmu.hp_sleep_sysclk.write_bits(
+            pmu::HpSleepSysclk::HP_SLEEP_SYS_CLK_SLP_SEL | pmu::HpSleepSysclk::HP_SLEEP_ICG_SLP_SEL,
+        );
+        pmu.hp_sleep_xtal.write_bits(0);
+        pmu.hp_sleep_hp_regulator0.write_bits(
+            (DEEP_SLEEP_DBIAS << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_DBIAS_OFFSET)
+                | (FLASH_LDO_ON
+                    << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_SLP_MEM_DBIAS_OFFSET),
+        );
+        pmu.hp_sleep_hp_regulator1.write_bits(0);
+        pmu.hp_sleep_bias.write_bits(
+            pmu::HpSleepBias::SLEEP
+                | pmu::HpSleepBias::HP_SLEEP_PD_CUR
+                | (DEEP_SLEEP_ATTEN << pmu::HpSleepBias::HP_SLEEP_DBG_ATTEN_OFFSET),
+        );
+
+        // The LP peripherals go too, unless the caller wants them.
+        pmu.hp_sleep_lp_dig_power
+            .write_bits(if config.keep_lp_peripherals {
+                0
+            } else {
+                pmu::HpSleepLpDigPower::HP_SLEEP_PD_LP_PERI_PD_EN
+            });
+        pmu.hp_sleep_lp_ck_power.write_bits(
+            pmu::HpSleepLpCkPower::HP_SLEEP_XPD_FOSC_CLK
+                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_RC32K,
+        );
+        // The LP regulator has to stay on: it feeds the PMU itself.
+        pmu.hp_sleep_lp_regulator0.write_bits(
+            pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_XPD
+                | (LP_ACTIVE_DBIAS << pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
+        );
+        pmu.hp_sleep_lp_regulator1.write_bits(0);
+
+        // `LP_SLEEP` is the state the machine settles in once the HP domain is
+        // gone: the LP regulator and the slow oscillators stay, the fast one
+        // goes.
+        pmu.lp_sleep_lp_dig_power
+            .write_bits(if config.keep_lp_peripherals {
+                0
+            } else {
+                pmu::LpSleepLpDigPower::LP_SLEEP_PD_LP_PERI_PD_EN
+            });
+        pmu.lp_sleep_lp_ck_power
+            .write_bits(pmu::LpSleepLpCkPower::LP_SLEEP_XPD_RC32K);
+        pmu.lp_sleep_xtal.write_bits(0);
+        pmu.lp_sleep_lp_regulator0.write_bits(
+            pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_XPD
+                | (DEEP_SLEEP_LP_DBIAS
+                    << pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
+        );
+        pmu.lp_sleep_lp_regulator1.write_bits(0);
+        pmu.lp_sleep_bias.write_bits(
+            pmu::LpSleepBias::SLEEP
+                | pmu::LpSleepBias::LP_SLEEP_PD_CUR
+                | (DEEP_SLEEP_ATTEN << pmu::LpSleepBias::LP_SLEEP_DBG_ATTEN_OFFSET),
+        );
+
+        // The analogue block needs longer to settle when everything comes back
+        // from a cold start.
+        pmu.slp_wakeup_cntl3.modify_bits(|v| {
+            (v & !(pmu::SlpWakeupCntl3::LP_MIN_SLP_VAL_MASK
+                | pmu::SlpWakeupCntl3::HP_MIN_SLP_VAL_MASK
+                | pmu::SlpWakeupCntl3::SLEEP_PRT_SEL_MASK))
+                | (MIN_SLEEP_CYCLES << pmu::SlpWakeupCntl3::HP_MIN_SLP_VAL_OFFSET)
+                | (MIN_SLEEP_CYCLES << pmu::SlpWakeupCntl3::LP_MIN_SLP_VAL_OFFSET)
+                | (SLEEP_PROTECT_BOTH << pmu::SlpWakeupCntl3::SLEEP_PRT_SEL_OFFSET)
+        });
+        pmu.slp_wakeup_cntl5.modify_bits(|v| {
+            (v & !pmu::SlpWakeupCntl5::LP_ANA_WAIT_TARGET_MASK)
+                | (DEEP_SLEEP_ANALOG_WAIT << pmu::SlpWakeupCntl5::LP_ANA_WAIT_TARGET_OFFSET)
+        });
+        pmu.slp_wakeup_cntl7
+            .write_bits(ANALOG_WAIT_CYCLES << pmu::SlpWakeupCntl7::ANA_WAIT_TARGET_OFFSET);
+        pmu.power_wait_timer0.write_bits(
+            (POWER_WAIT_CYCLES << pmu::PowerWaitTimer0::DG_HP_WAIT_TIMER_OFFSET)
+                | (POWER_UP_CYCLES << pmu::PowerWaitTimer0::DG_HP_POWERUP_TIMER_OFFSET),
+        );
+        pmu.power_wait_timer1.write_bits(
+            (POWER_WAIT_CYCLES << pmu::PowerWaitTimer1::DG_LP_WAIT_TIMER_OFFSET)
+                | (POWER_UP_CYCLES << pmu::PowerWaitTimer1::DG_LP_POWERUP_TIMER_OFFSET),
+        );
+        pmu.power_ck_wait_cntl.write_bits(
+            (PLL_STABLE_CYCLES << pmu::PowerCkWaitCntl::PMU_WAIT_PLL_STABLE_OFFSET)
+                | (XTAL_STABLE_CYCLES << pmu::PowerCkWaitCntl::PMU_WAIT_XTL_STABLE_OFFSET),
+        );
+    }
+
+    /// Adds the LP clock gates a sleep needs and turns them off again
+    /// afterwards.
+    ///
+    /// `LP_FAST_CLK` comes from the XTAL after the bootloader has picked it, and
+    /// the gate that lets a source into the LP domain is closed unless software
+    /// forces it: the state machine does not open it for itself.
+    fn hold_lp_clock(&self, hold: bool) {
+        let en = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_clk_en;
+        if hold {
+            en.modify_bits(|v| {
+                v | LpAonclkrstLpClkEn::LP_AONCLKRST_XTAL_CLK_FORCE_ON
+                    | LpAonclkrstLpClkEn::LP_AONCLKRST_FOSC_CLK_FORCE_ON
+            });
+        } else {
+            en.modify_bits(|v| {
+                v & !(LpAonclkrstLpClkEn::LP_AONCLKRST_XTAL_CLK_FORCE_ON
+                    | LpAonclkrstLpClkEn::LP_AONCLKRST_FOSC_CLK_FORCE_ON)
+            });
+        }
+    }
+
+    /// The `LP_FAST_CLK` source, as the mux holds it.
+    fn lp_fast_select(&self) -> u32 {
+        unsafe { &*LP_AON_CLKRST::PTR }
+            .lp_aonclkrst_lp_clk_conf
+            .lp_aonclkrst_fast_clk_sel()
+    }
+
+    /// Points `LP_FAST_CLK` at a source.
+    fn set_lp_fast_select(&self, select: u32) {
+        unsafe { &*LP_AON_CLKRST::PTR }
+            .lp_aonclkrst_lp_clk_conf
+            .write_lp_aonclkrst_fast_clk_sel(select);
+    }
+
+    /// Programs the `HP_SLEEP` state and the LP system's own state for it.
+    ///
+    /// The values follow the reference manual's light-sleep presets with every
+    /// power domain kept on: the system clock is gated, the CPU is stalled, the
+    /// watchdogs are paused, and the XTAL stays up so the HP domain starts
+    /// again without waiting for it to settle.
+    fn prepare_light_sleep(&self, config: LightSleep) {
+        let pmu = &self.pmu;
+
+        // HP power: nothing is switched off unless asked, and the DC-DC switch
+        // stays closed.
+        pmu.hp_sleep_dig_power
+            .write_bits(if config.power_down_cnnt {
+                pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
+            } else {
+                0
+            });
+        // Every functional clock stops; the root clock is gated through
+        // `sysclk` below. The diagnostic mode keeps all of them instead.
+        pmu.hp_sleep_icg_hp_func.write_bits(0);
+        pmu.hp_sleep_icg_hp_apb.write_bits(0);
+        // The analogue I2C master keeps its state so a peripheral that needs it
+        // after the wake does not have to be told again.
+        pmu.hp_sleep_hp_ck_power.write_bits(
+            pmu::HpSleepHpCkPower::HP_SLEEP_I2C_ISO_EN
+                | pmu::HpSleepHpCkPower::HP_SLEEP_I2C_RETENTION,
+        );
+        let pause_wdt = if config.pause_watchdog {
+            pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_PAUSE_WDT
+        } else {
+            0
+        };
+        pmu.hp_sleep_hp_sys_cntl.write_bits(
+            pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_CPU_STALL
+                | pause_wdt
+                | pmu::HpSleepHpSysCntl::HP_SLEEP_UART_WAKEUP_EN,
+        );
+        // The core clock goes away and comes back from the XTAL, which is
+        // already running.
+        pmu.hp_sleep_sysclk.write_bits(
+            pmu::HpSleepSysclk::HP_SLEEP_SYS_CLK_SLP_SEL | pmu::HpSleepSysclk::HP_SLEEP_ICG_SLP_SEL,
+        );
+        pmu.hp_sleep_xtal.write_bits(if config.keep_xtal {
+            pmu::HpSleepXtal::HP_SLEEP_XPD_XTAL
+        } else {
+            0
+        });
+
+        // The HP regulator: either the DC-DC feedback loop or the on-chip
+        // regulator, with the bias current of the active state either way.
+        let (xpd, dcm_mode, dcm_vset) = match config.supply {
+            HpSupply::Dcdc => (0, 1, DCDC_SLEEP_VSET),
+            HpSupply::Ldo => (1, 0, 0),
+        };
+        // With the crystal gone the HP regulator runs at the minimum bias the
+        // reference manual allows for the sleep; with it up, the active bias.
+        let (dbias, pd_cur, bias_sleep): (u32, u32, u32) = if config.keep_xtal {
+            (HP_ACTIVE_DBIAS, 0, 0)
+        } else {
+            (HP_SLEEP_DBIAS, 1, 1)
+        };
+        pmu.hp_sleep_hp_regulator0.write_bits(
+            (dbias << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_DBIAS_OFFSET)
+                | (FLASH_LDO_ON
+                    << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_SLP_MEM_DBIAS_OFFSET)
+                | (xpd << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_XPD_OFFSET),
+        );
+        pmu.hp_sleep_hp_regulator1.write_bits(0);
+        // The bias generator has to stay on: `pd_cur` and `bias_sleep` are what
+        // the deep-sleep preset uses to shut it down, and with it go the XTAL
+        // and every analogue block the wake-up path needs.
+        pmu.hp_sleep_bias.write_bits(
+            (dcm_mode << pmu::HpSleepBias::HP_SLEEP_DCM_MODE_OFFSET)
+                | (dcm_vset << pmu::HpSleepBias::HP_SLEEP_DCM_VSET_OFFSET)
+                | (pd_cur << pmu::HpSleepBias::HP_SLEEP_PD_CUR_OFFSET)
+                | (bias_sleep << pmu::HpSleepBias::SLEEP_OFFSET),
+        );
+
+        // The LP system keeps running: its regulator and its RC oscillators
+        // stay up, only the LP PLL goes away.
+        pmu.hp_sleep_lp_dig_power.write_bits(0);
+        pmu.hp_sleep_lp_ck_power.write_bits(
+            pmu::HpSleepLpCkPower::HP_SLEEP_XPD_FOSC_CLK
+                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K
+                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_RC32K,
+        );
+        pmu.hp_sleep_lp_regulator0.write_bits(
+            pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_XPD
+                | (LP_ACTIVE_DBIAS << pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
+        );
+        pmu.hp_sleep_lp_regulator1.write_bits(0);
+
+        // `LP_SLEEP` is not entered by this call; the registers are left in the
+        // same "everything on" shape an earlier sleep may have put them in.
+        pmu.lp_sleep_lp_dig_power.write_bits(0);
+        pmu.lp_sleep_lp_ck_power.write_bits(
+            pmu::LpSleepLpCkPower::LP_SLEEP_XPD_FOSC_CLK
+                | pmu::LpSleepLpCkPower::LP_SLEEP_XPD_XTAL32K
+                | pmu::LpSleepLpCkPower::LP_SLEEP_XPD_RC32K,
+        );
+        pmu.lp_sleep_xtal
+            .write_bits(pmu::LpSleepXtal::LP_SLEEP_XPD_XTAL);
+        pmu.lp_sleep_lp_regulator0.write_bits(
+            pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_XPD
+                | (LP_SLEEP_DBIAS << pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
+        );
+        pmu.lp_sleep_lp_regulator1.write_bits(0);
+        // `bias_sleep` has to be set with `pd_cur`; the field is spelled
+        // `SLEEP` in the register table.
+        pmu.lp_sleep_bias
+            .write_bits(pmu::LpSleepBias::SLEEP | pmu::LpSleepBias::LP_SLEEP_PD_CUR);
+
+        // Timing: the minimum sleep length, the regulator and clock settling
+        // windows, and the digital power-up counters.
+        pmu.slp_wakeup_cntl3.modify_bits(|v| {
+            (v & !(pmu::SlpWakeupCntl3::LP_MIN_SLP_VAL_MASK
+                | pmu::SlpWakeupCntl3::HP_MIN_SLP_VAL_MASK
+                | pmu::SlpWakeupCntl3::SLEEP_PRT_SEL_MASK))
+                | (MIN_SLEEP_CYCLES << pmu::SlpWakeupCntl3::HP_MIN_SLP_VAL_OFFSET)
+                | (MIN_SLEEP_CYCLES << pmu::SlpWakeupCntl3::LP_MIN_SLP_VAL_OFFSET)
+                | (SLEEP_PROTECT_BOTH << pmu::SlpWakeupCntl3::SLEEP_PRT_SEL_OFFSET)
+        });
+        pmu.slp_wakeup_cntl5.modify_bits(|v| {
+            (v & !pmu::SlpWakeupCntl5::LP_ANA_WAIT_TARGET_MASK)
+                | (ANALOG_WAIT_CYCLES << pmu::SlpWakeupCntl5::LP_ANA_WAIT_TARGET_OFFSET)
+        });
+        pmu.slp_wakeup_cntl7
+            .write_bits(ANALOG_WAIT_CYCLES << pmu::SlpWakeupCntl7::ANA_WAIT_TARGET_OFFSET);
+        pmu.power_wait_timer0.write_bits(
+            (POWER_WAIT_CYCLES << pmu::PowerWaitTimer0::DG_HP_WAIT_TIMER_OFFSET)
+                | (POWER_UP_CYCLES << pmu::PowerWaitTimer0::DG_HP_POWERUP_TIMER_OFFSET),
+        );
+        pmu.power_wait_timer1.write_bits(
+            (POWER_WAIT_CYCLES << pmu::PowerWaitTimer1::DG_LP_WAIT_TIMER_OFFSET)
+                | (POWER_UP_CYCLES << pmu::PowerWaitTimer1::DG_LP_POWERUP_TIMER_OFFSET),
+        );
+        pmu.power_ck_wait_cntl.write_bits(
+            (PLL_STABLE_CYCLES << pmu::PowerCkWaitCntl::PMU_WAIT_PLL_STABLE_OFFSET)
+                | (XTAL_STABLE_CYCLES << pmu::PowerCkWaitCntl::PMU_WAIT_XTL_STABLE_OFFSET),
+        );
+    }
+
+    /// Programs the wake-up mask and clears what an earlier sleep left behind.
+    fn arm(&self, sources: Wakeup) {
+        let pmu = &self.pmu;
+        // Sleep rejection stays off: it is a second mechanism with its own
+        // per-peripheral configuration, and none of that is armed here.
+        pmu.slp_wakeup_cntl1.write_bits(0);
+        pmu.slp_wakeup_cntl2
+            .write_bits(sources.bits() & pmu::SlpWakeupCntl2::WAKEUP_ENA_MASK);
+        pmu.hp_int_clr.write_bits(u32::MAX);
+        pmu.slp_wakeup_cntl4
+            .modify_bits(|v| v | pmu::SlpWakeupCntl4::SLP_REJECT_CAUSE_CLR);
+    }
+
+    /// Undoes what the sleep entry changed.
+    fn finish(&self) {
+        let pmu = &self.pmu;
+        pmu.slp_wakeup_cntl2.write_bits(0);
+        pmu.hp_int_clr.write_bits(u32::MAX);
+        pmu.slp_wakeup_cntl4
+            .modify_bits(|v| v & !pmu::SlpWakeupCntl4::SLP_REJECT_CAUSE_CLR);
+    }
+}
+
+// Values from the reference manual's light-sleep preset (TRM chapter 16) and
+// the vendor HAL's defaults for the same state.
+const MIN_SLEEP_CYCLES: u32 = 10;
+const ANALOG_WAIT_CYCLES: u32 = 23;
+const POWER_WAIT_CYCLES: u32 = 32;
+const POWER_UP_CYCLES: u32 = 32;
+const XTAL_STABLE_CYCLES: u32 = 3155;
+const PLL_STABLE_CYCLES: u32 = 2;
+const SLEEP_PROTECT_BOTH: u32 = 2;
+/// `LP_FAST_CLK` mux value for `RC_FAST_CLK`.
+const LP_FAST_RC_FAST: u32 = 0;
+const HP_ACTIVE_DBIAS: u32 = 24;
+/// Bias with the crystal off, from the reference manual's preset.
+const HP_SLEEP_DBIAS: u32 = 1;
+/// DC-DC output voltage code during sleep, for the converter the reference
+/// design uses (a TLV62569).
+const DCDC_SLEEP_VSET: u32 = 14;
+/// `SLP_MEM_DBIAS[3]` keeps the flash's own LDO channel (`VO1`) on while the HP
+/// domain sleeps. Without it the flash loses power, and so does the code the
+/// core is going to run after the wake — the state machine switches `VO1` on its
+/// own, unlike the other output regulators.
+const FLASH_LDO_ON: u32 = 1 << 3;
+const LP_ACTIVE_DBIAS: u32 = 29;
+const LP_SLEEP_DBIAS: u32 = 12;
+/// Bias, attenuation and settling values the reference manual gives for deep
+/// sleep.
+const DEEP_SLEEP_DBIAS: u32 = 0;
+const DEEP_SLEEP_LP_DBIAS: u32 = 23;
+const DEEP_SLEEP_ATTEN: u32 = 12;
+const DEEP_SLEEP_ANALOG_WAIT: u32 = 57;
+
+/// Raises the sleep request and blocks until the PMU is back in `HP_ACTIVE`.
+///
+/// Runs from RAM: from the first store below until the PMU has switched back,
+/// the core has no clock, so an instruction fetched from flash would never
+/// arrive.
+#[ramfunc]
+fn enter_sleep(pmu: &pmu::RegisterBlock) -> Wakeup {
+    request_sleep(pmu);
+
+    // The core stops here and starts again when the PMU reports either a
+    // wake-up or a rejected request.
+    loop {
+        let raw = pmu.int_raw.read_bits();
+        if raw & (pmu::IntRaw::SOC_WAKEUP_INT_RAW | pmu::IntRaw::SOC_SLEEP_REJECT_INT_RAW) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+
+    release_sleep(pmu)
+}
+
+/// Switches the pads to their sleep configuration and asks the PMU to start.
+#[ramfunc]
+fn request_sleep(pmu: &pmu::RegisterBlock) {
+    // The pads go to their sleep configuration before the state machine starts.
+    // The PMU does the same thing one step later; doing it first keeps them from
+    // glitching in between.
+    pmu.imm_pad_hold_all
+        .modify_bits(|v| v | pmu::ImmPadHoldAll::TIE_HIGH_PAD_SLP_SEL);
+    pmu.slp_wakeup_cntl0
+        .modify_bits(|v| v | pmu::SlpWakeupCntl0::SLEEP_REQ);
+}
+
+/// Puts the pads back to their active configuration and reports why the sleep
+/// ended.
+#[ramfunc]
+fn release_sleep(pmu: &pmu::RegisterBlock) -> Wakeup {
+    pmu.imm_pad_hold_all
+        .modify_bits(|v| v | pmu::ImmPadHoldAll::TIE_LOW_PAD_SLP_SEL);
+    Wakeup(pmu.slp_wakeup_status0.read_bits() & pmu::SlpWakeupStatus0::WAKEUP_CAUSE_MASK)
+}

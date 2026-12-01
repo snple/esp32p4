@@ -21,6 +21,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
+| `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后发一次睡眠请求并用 LP SRAM 记录走到了哪一步（睡眠进入尚未通，见 [低功耗管理](#低功耗管理pmu)） |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -2291,6 +2292,62 @@ phase 0、data delay 1 / dqs 0（18 组连续可用）。上板压力结果：20
 
 两端都在 PSRAM 的 [`AxiDma::copy`](../esp32p4-hal/src/dma/axi.rs) 同样可用，上面那 50 轮
 就是用这条路径跑的；一端在内部 RAM 的传输不受影响。
+
+## 低功耗管理（PMU）
+
+P4 的电源管理单元在 `HP_ACTIVE`、`HP_SLEEP`、`LP_SLEEP` 三个状态之间切换：软件先把每个
+状态要做的事写好（哪些电源域断电、哪些时钟门控、调压器与模拟等待多长时间），再由状态
+机自己完成切换和回来的过程。`esp32p4-hal` 的 [`pmu`](../esp32p4-hal/src/pmu.rs) 模块
+把这块包了起来。
+
+```rust
+use esp32p4_hal::pmu::{LightSleep, Pmu, Wakeup};
+
+let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, clocks.lp_slow_hz());
+
+pmu.wakeup_timer(1_000_000);                  // RTC 定时器 1 s 后比较器 0 命中
+let cause = pmu.light_sleep(Wakeup::TIMER0, LightSleep::new());
+assert!(cause.contains(Wakeup::TIMER0));
+```
+
+几个已经确认过的硬件事实：
+
+- **`LP_FAST_CLK` 默认来自 XTAL**（bootloader 的选择），`LP_SLOW_CLK` 默认是
+  RC_SLOW（实测约 113.7 kHz）。RTC 定时器按 `LP_SLOW_CLK` 计数：100 ms 实测
+  11370 个 tick，50 ms 的闹钟在 59.8 ms（轮询延迟内）命中。
+- **RTC 定时器当唤醒源不需要开中断**：PMU 直接看比较器输出，`PMU_WAKEUP_ENA` 的
+  bit13 对应 TAR0、bit18 对应 TAR1（`Wakeup::TIMER0` / `TIMER1`）。
+- **EXT1（`Wakeup::EXT_IO`）只认 LP GPIO0–7**，`EXT_WAKEUP_SEL`/`EXT_WAKEUP_LV` 是
+  引脚位图与电平位图；焊盘本身要先配成 LP GPIO 输入（LP 侧用 `LpPin`，HP 侧直接写
+  `LP_IO_MUX` 的 `MUX_SEL`/`FUN_IE`）。
+- **flash 的供电通道 VO1 由状态机管**：`HP_SLEEP`/`LP_SLEEP` 下要不要给 VO1 供电由
+  `HP_SLEEP_HP_REGULATOR0` 的 `SLP_MEM_DBIAS[3]` 决定（VO2/3/4 只受软件控制）。这一位
+  漏了会让 flash 在睡眠中断电，而唤醒后要执行的指令就在 flash 里。
+- **看门狗可以用来兜底**：`LP_WDT` 在 LP 域里照常计数，配成 stage0 = 系统复位、并且
+  不让 PMU 在睡眠中暂停它（`LightSleep::keep_watchdog_running`），一次叫不回来的睡眠
+  就会以复位收场，而不是把芯片停在那里（复位原因
+  `ResetReason::SysSuperWdg`）。注意它需要先脉冲 `RST_EN_LP_WDT` 释放复位，再把
+  `0x50d8_3aa1` 写进 `WPROTECT`，否则配置被静默丢弃。
+- **LP SRAM 是睡眠后的唯一通道**：USB Serial/JTAG 控制台在系统时钟停掉后不会自己回来，
+  要看“上一轮跑到哪一步”只有两个办法：LP SRAM 里留标记（HP 直接读写，需先打开
+  `CK_EN_LP_RAM` 并释放其复位），或者靠复位后重新打印。
+
+### 当前状态
+
+**睡眠进入还没打通。** 写 `PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ` 之后 CPU 在几个周期内就停
+（用 LP SRAM 标记可以确认代码停在这一行之后），说明状态机确实接手了；但没有任何唤醒源
+能把它叫回来——RTC 定时器不行，把一个电平已经满足的 LP 引脚设成 EXT1 唤醒也不行。
+这段时间里 LP 域是活的（看门狗照常复位），所以卡住的只可能是 HP 域或状态机本身。深睡
+（`Pmu::deep_sleep`）停在同一处。
+
+已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST、
+强制打开两路 LP 时钟门控、HP 域改由片内 LDO 而非外部 DCDC 供电、管脚保持活动 / 切到
+睡眠配置、CPU 与功能时钟不门控、关掉最小睡眠保护。
+
+下一步是换一个不在 HP 核上的观察者：用 LP 固件在 HP 睡眠期间不断读
+`PMU_MAIN_STATE` 和 `PMU_SLP_WAKEUP_STATUS0` 写进 LP SRAM，就能区分“状态机根本没离开
+HP_ACTIVE”和“离开了但唤醒信号没到”。`light_sleep` 示例现在做的正是这些测量（定时器、
+比较器、一次睡眠请求、复位后的标记回读）。
 
 ## 定时器
 

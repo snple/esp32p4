@@ -319,6 +319,11 @@ path = "src/tsens.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "light_sleep"
+path = "src/light_sleep.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "lp_core"
 path = "src/lp_core.rs"
 required-features = ["defmt"]

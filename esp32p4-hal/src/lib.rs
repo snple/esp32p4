@@ -203,6 +203,7 @@ pub mod multicore;
 pub mod net;
 pub mod parlio;
 pub mod pcnt;
+pub mod pmu;
 pub mod psram;
 pub mod regi2c;
 pub mod reset;
