@@ -64,9 +64,8 @@
 //! restored. Powering `PD_TOP` down (`Light-sleep1`/`Light-sleep2` in the
 //! reference manual) needs the retention DMA to move registers into LP SRAM and
 //! is not implemented here. Deep sleep ([`Pmu::deep_sleep`]) cuts the HP domain
-//! and lets the wake restart the chip, so it needs no retention either; the
-//! `PAU` engine that would let a wake resume instead of restart is its own item
-//! on the roadmap.
+//! and is meant to let a wake restart the chip, so it needs no retention
+//! either — it does not come back yet, see the status section.
 //!
 //! # Status
 //!
@@ -101,13 +100,33 @@
 //! leaving the CPU and functional clocks ungated, and turning the minimum-sleep
 //! protection off.
 //!
-//! Two practical notes: the USB Serial/JTAG console re-enumerates across a
+//! Two practical notes: the USB Serial/JTAG serial console re-enumerates across a
 //! sleep, so a host has to reopen the port, and its writes are dropped while no
 //! host is attached, so a log printed straight after a reset is lost unless the
-//! program waits first. Deep sleep ([`Pmu::deep_sleep`]) shares the entry code
-//! but has not been verified on the board; a wake there restarts the chip
-//! rather than resuming it, which is what needs the `PAU` engine on the
-//! roadmap.
+//! program waits first.
+//!
+//! Deep sleep ([`Pmu::deep_sleep`]) is a different story: it does **not** come
+//! back on the v3.2 board yet. What has been established on hardware:
+//!
+//! - The chip has to be moved off the board's DC-DC converter before the HP
+//!   domain is switched off. With the converter still regulating a domain that
+//!   is gone, the core stops dead the instant the sleep entry starts — writing
+//!   the converter's `off_req` on its own, without the on-chip regulator taking
+//!   the load first, kills the chip immediately. [`Pmu::deep_sleep`] now raises
+//!   the HP regulator, waits for it to settle and only then cuts the converter,
+//!   the same hand-over ESP-IDF does. That part is verified: the core keeps
+//!   running through it.
+//! - Past that point the entry completes and the chip goes dark: no wake, and
+//!   the RTC watchdog — armed for five seconds and left unpaused — does not fire
+//!   either, which says the always-on domain is not getting a clock or not
+//!   getting power. Neither the state machine's target state nor the wake path
+//!   can be observed from the HP core once the domain is gone, so the next step
+//!   needs an observer that survives the sleep.
+//!
+//! What was tried and did not change the outcome: keeping the fast RC
+//! oscillator up in `LP_SLEEP`, dropping the PMU's wait for the LP CPU to reach
+//! its halt state, and the full set of `PD_TOP`/`PD_CNNT`/`PD_CPU`/`PD_HP_MEM`
+//! combinations the reference manual presets describe.
 
 use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER, PMU,
@@ -324,6 +343,13 @@ pub struct DeepSleep {
     /// They keep their registers, so a wake can carry on where the sleep left
     /// them, at the cost of the power they draw.
     pub keep_lp_peripherals: bool,
+    /// Leave the RTC watchdog counting through the sleep.
+    ///
+    /// Deep sleep is the one mode the core never comes back from, so this is the
+    /// only way a sleep that never wakes ends in a reset instead of a stopped
+    /// chip. It only helps if the watchdog is armed before the call, and the
+    /// watchdog's own "pause in sleep" bit has to be clear as well.
+    pub keep_watchdog_running: bool,
 }
 
 impl DeepSleep {
@@ -332,6 +358,7 @@ impl DeepSleep {
     pub const fn new() -> Self {
         Self {
             keep_lp_peripherals: false,
+            keep_watchdog_running: false,
         }
     }
 
@@ -339,6 +366,13 @@ impl DeepSleep {
     #[inline]
     pub const fn with_lp_peripherals(mut self) -> Self {
         self.keep_lp_peripherals = true;
+        self
+    }
+
+    /// Leaves the RTC watchdog counting through the sleep.
+    #[inline]
+    pub const fn keep_watchdog_running(mut self) -> Self {
+        self.keep_watchdog_running = true;
         self
     }
 }
@@ -660,7 +694,9 @@ impl<'d> Pmu<'d> {
     /// through the PMU's `VO1` channel, which is left on, exactly as for light
     /// sleep.
     pub fn deep_sleep(&self, sources: Wakeup, config: DeepSleep) -> ! {
+        self.switch_to_hp_ldo();
         self.prepare_deep_sleep(config);
+        self.shutdown_dcdc();
         self.arm(sources);
         self.cpu_to_xtal();
         crate::interrupt::free(|_| request_sleep(&self.pmu));
@@ -671,18 +707,75 @@ impl<'d> Pmu<'d> {
         }
     }
 
+    /// Moves the HP domain onto the chip's own regulator.
+    ///
+    /// The board's DC-DC converter is what feeds the domain; the chip only
+    /// closes a feedback loop around it. That loop regulates the very domain
+    /// the sleep is about to switch off, so it has to be let go of first. The
+    /// internal HP regulator takes the load at a raised bias, and the
+    /// converter's own target is lowered so that the two do not overshoot each
+    /// other during the hand-over. ESP-IDF's `pmu_sleep_increase_ldo_volt` does
+    /// the same, and then waits 185 µs before cutting the converter.
+    fn switch_to_hp_ldo(&self) {
+        let pmu = &self.pmu;
+        pmu.hp_active_hp_regulator0.modify_bits(|v| {
+            (v & !pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_MASK)
+                | (HP_LDO_TAKEOVER_DBIAS
+                    << pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_OFFSET)
+                | pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_XPD
+        });
+        pmu.hp_active_bias.modify_bits(|v| {
+            (v & !pmu::HpActiveBias::HP_ACTIVE_DCM_VSET_MASK)
+                | (DCDC_TAKEOVER_VSET << pmu::HpActiveBias::HP_ACTIVE_DCM_VSET_OFFSET)
+        });
+        crate::delay::delay_us(LDO_TAKEOVER_US);
+    }
+
+    /// Disables the DC-DC converter, which is safe once the HP regulator
+    /// carries the domain.
+    ///
+    /// With the converter still enabled and the domain it regulates switched
+    /// off, its feedback loop is open: the output is no longer regulated, and
+    /// the core has been seen to stop dead the moment the converter is cut
+    /// without the regulator in place. The bias then comes back down to the
+    /// active value, which the wake reads again from `HP_ACTIVE`.
+    fn shutdown_dcdc(&self) {
+        let pmu = &self.pmu;
+        // `PMU_DCM_CTRL` is the converter's hand-shake register. The reference
+        // manual's register chapter does not cover it and the PAC has no field
+        // for it; the offset and the bits come from the vendor header
+        // (`pmu_reg.h`): `PMU_DCM_CTRL_REG` at `0x204`, `PMU_DCDC_OFF_REQ` at
+        // bit 1, `PMU_DCDC_DONE_FORCE` at bit 7.
+        unsafe {
+            let dcm_ctrl = (pmu as *const _ as *mut u8).add(PMU_DCM_CTRL_OFFSET) as *mut u32;
+            dcm_ctrl.write_volatile(DCDC_OFF_REQ | DCDC_DONE_FORCE);
+        }
+        pmu.hp_active_hp_regulator0.modify_bits(|v| {
+            (v & !pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_MASK)
+                | (HP_ACTIVE_DBIAS
+                    << pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_OFFSET)
+        });
+    }
+
     /// Programs the `HP_SLEEP` and `LP_SLEEP` states for a sleep that cuts the
     /// HP domain.
     fn prepare_deep_sleep(&self, config: DeepSleep) {
         let pmu = &self.pmu;
 
-        // Everything in the HP domain goes: the peripherals, the USB/SDIO domain
-        // and the memories. The DC-DC switch stays closed so the LP domain keeps
-        // its supply.
+        // Everything in the HP domain goes: the CPU, the peripherals, the
+        // USB/SDIO domain and the memories. The DC-DC switch is cut by the state
+        // machine as it enters the sleep, which is the one place a deep sleep
+        // can still take the converter out of the loop feeding it.
+        //
+        // `PD_HP_CPU` is bit 29 of the register; the register table in the PAC
+        // predates the CPU power domain that the v3 dies have, so it is spelled
+        // out here rather than taken from the field constants.
         pmu.hp_sleep_dig_power.write_bits(
             pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
                 | pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
-                | pmu::HpSleepDigPower::HP_SLEEP_PD_HP_MEM_PD_EN,
+                | pmu::HpSleepDigPower::HP_SLEEP_PD_HP_MEM_PD_EN
+                | pmu::HpSleepDigPower::HP_SLEEP_DCDC_SWITCH_PD_EN
+                | HP_SLEEP_PD_CPU_PD_EN,
         );
         pmu.hp_sleep_icg_hp_func.write_bits(0);
         pmu.hp_sleep_icg_hp_apb.write_bits(0);
@@ -690,13 +783,18 @@ impl<'d> Pmu<'d> {
             pmu::HpSleepHpCkPower::HP_SLEEP_I2C_ISO_EN
                 | pmu::HpSleepHpCkPower::HP_SLEEP_I2C_RETENTION,
         );
-        // The pads hold their levels while the domain is gone.
+        // The LP pads are held because their domain goes; the HP ones are not,
+        // so the flash and the rest of the board see their own reset state when
+        // the chip comes back. The RTC watchdog is left running — it is the only
+        // thing that can end a sleep that never wakes.
         pmu.hp_sleep_hp_sys_cntl.write_bits(
             pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_CPU_STALL
-                | pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_PAUSE_WDT
-                | pmu::HpSleepHpSysCntl::HP_SLEEP_HP_PAD_HOLD_ALL
                 | pmu::HpSleepHpSysCntl::HP_SLEEP_LP_PAD_HOLD_ALL
-                | pmu::HpSleepHpSysCntl::HP_SLEEP_UART_WAKEUP_EN,
+                | if config.keep_watchdog_running {
+                    0
+                } else {
+                    pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_PAUSE_WDT
+                },
         );
         pmu.hp_sleep_sysclk.write_bits(
             pmu::HpSleepSysclk::HP_SLEEP_SYS_CLK_SLP_SEL | pmu::HpSleepSysclk::HP_SLEEP_ICG_SLP_SEL,
@@ -708,11 +806,8 @@ impl<'d> Pmu<'d> {
                     << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_SLP_MEM_DBIAS_OFFSET),
         );
         pmu.hp_sleep_hp_regulator1.write_bits(0);
-        pmu.hp_sleep_bias.write_bits(
-            pmu::HpSleepBias::SLEEP
-                | pmu::HpSleepBias::HP_SLEEP_PD_CUR
-                | (DEEP_SLEEP_ATTEN << pmu::HpSleepBias::HP_SLEEP_DBG_ATTEN_OFFSET),
-        );
+        pmu.hp_sleep_bias
+            .write_bits(pmu::HpSleepBias::SLEEP | pmu::HpSleepBias::HP_SLEEP_PD_CUR);
 
         // The LP peripherals go too, unless the caller wants them.
         pmu.hp_sleep_lp_dig_power
@@ -722,27 +817,32 @@ impl<'d> Pmu<'d> {
                 pmu::HpSleepLpDigPower::HP_SLEEP_PD_LP_PERI_PD_EN
             });
         pmu.hp_sleep_lp_ck_power.write_bits(
-            pmu::HpSleepLpCkPower::HP_SLEEP_XPD_FOSC_CLK
+            pmu::HpSleepLpCkPower::HP_SLEEP_XPD_LPPLL
+                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_FOSC_CLK
+                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K
                 | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_RC32K,
         );
         // The LP regulator has to stay on: it feeds the PMU itself.
         pmu.hp_sleep_lp_regulator0.write_bits(
             pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_XPD
-                | (LP_ACTIVE_DBIAS << pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
+                | (DEEP_SLEEP_LP_ACTIVE_DBIAS
+                    << pmu::HpSleepLpRegulator0::HP_SLEEP_LP_REGULATOR_DBIAS_OFFSET),
         );
-        pmu.hp_sleep_lp_regulator1.write_bits(0);
+        pmu.hp_sleep_lp_regulator1.write_bits(
+            DEEP_SLEEP_LP_DRV_B << pmu::HpSleepLpRegulator1::HP_SLEEP_LP_REGULATOR_DRV_B_OFFSET,
+        );
 
         // `LP_SLEEP` is the state the machine settles in once the HP domain is
-        // gone: the LP regulator and the slow oscillators stay, the fast one
-        // goes.
+        // gone. Every oscillator goes with it: the only clock left is
+        // `LP_SLOW_CLK`'s own, which lives in the always-on domain and has no
+        // power switch here — the RTC timer that the caller armed runs from it.
         pmu.lp_sleep_lp_dig_power
             .write_bits(if config.keep_lp_peripherals {
                 0
             } else {
                 pmu::LpSleepLpDigPower::LP_SLEEP_PD_LP_PERI_PD_EN
             });
-        pmu.lp_sleep_lp_ck_power
-            .write_bits(pmu::LpSleepLpCkPower::LP_SLEEP_XPD_RC32K);
+        pmu.lp_sleep_lp_ck_power.write_bits(0);
         pmu.lp_sleep_xtal.write_bits(0);
         pmu.lp_sleep_lp_regulator0.write_bits(
             pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_XPD
@@ -990,14 +1090,31 @@ const DCDC_SLEEP_VSET: u32 = 14;
 /// core is going to run after the wake — the state machine switches `VO1` on its
 /// own, unlike the other output regulators.
 const FLASH_LDO_ON: u32 = 1 << 3;
+/// `HP_SLEEP_PD_CPU_PD_EN`: the CPU's own power domain, which the v3 dies have.
+const HP_SLEEP_PD_CPU_PD_EN: u32 = 1 << 29;
 const LP_ACTIVE_DBIAS: u32 = 29;
 const LP_SLEEP_DBIAS: u32 = 12;
 /// Bias, attenuation and settling values the reference manual gives for deep
-/// sleep.
+/// sleep, from its preset and the vendor HAL's defaults for the same state.
 const DEEP_SLEEP_DBIAS: u32 = 0;
+const DEEP_SLEEP_LP_ACTIVE_DBIAS: u32 = 26;
+const DEEP_SLEEP_LP_DRV_B: u32 = 0x7;
 const DEEP_SLEEP_LP_DBIAS: u32 = 23;
 const DEEP_SLEEP_ATTEN: u32 = 12;
 const DEEP_SLEEP_ANALOG_WAIT: u32 = 57;
+/// Bias the HP regulator runs at while it takes the domain over from the
+/// converter, and the converter code it is handed over from.
+const HP_LDO_TAKEOVER_DBIAS: u32 = 30;
+const DCDC_TAKEOVER_VSET: u32 = 24;
+/// How long the regulator is given to settle before the converter is cut, from
+/// ESP-IDF (`LDO_POWER_TAKEOVER_PREPARATION_TIME_US`).
+const LDO_TAKEOVER_US: u32 = 185;
+/// `PMU_DCM_CTRL` sits at `0x204` in the PMU's register block. The reference
+/// manual's register chapter does not cover it, so the PAC has no field for it.
+const PMU_DCM_CTRL_OFFSET: usize = 0x204;
+/// `PMU_DCDC_OFF_REQ` and `PMU_DCDC_DONE_FORCE`, from the vendor header.
+const DCDC_OFF_REQ: u32 = 1 << 1;
+const DCDC_DONE_FORCE: u32 = 1 << 7;
 
 /// Raises the sleep request and blocks until the PMU is back in `HP_ACTIVE`.
 ///

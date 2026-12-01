@@ -22,6 +22,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
+| `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后进深睡。**目前唤不醒**，见「低功耗管理（PMU）」的上板结论 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -2356,9 +2357,24 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 保护。
 
 两个实用注意点：USB Serial/JTAG 控制台在睡眠后会重新枚举（主机要重新打开串口），
-而且主机没打开时 `write` 会丢数据（所以复位后立刻打印的日志会丢，要先等一会儿）；
-`Pmu::deep_sleep` 共用这套入睡代码，但尚未上板验证——它的唤醒是复位芯片而不是原地恢复，
-那部分要等 PAU。
+而且主机没打开时 `write` 会丢数据（所以复位后立刻打印的日志会丢，要先等一会儿）。
+
+**深睡还没打通**（ESP32-P4 v3.2）。上板得到的两条结论：
+
+- **睡眠前必须先把芯片从板上的 DC-DC 换到片内 HP 稳压器上**。DC-DC 靠芯片的反馈环
+  稳压，而深睡要关掉它正在稳的那个域；只写 `PMU_DCM_CTRL.off_req` 而不先让稳压器接管，
+  芯片会当场断电（实测如此）。正确顺序是 IDF 的
+  `pmu_sleep_increase_ldo_volt → 等 185 µs → pmu_sleep_shutdown_dcdc`：把 HP 稳压器
+  的 `dbias` 提到 30 接管、把 DC-DC 目标电压先降下来、等它稳定，再关 DC-DC（
+  `PMU_DCM_CTRL` 在 TRM 的寄存器章节里没有，偏移 `0x204`、`OFF_REQ` 位 1、
+  `DONE_FORCE` 位 7，取自厂商头文件）。这一段已经上板验证：交接之后核还能继续跑。
+- **交接之后芯片就不回来了**：进入睡眠后既没有被唤醒，也没有被 RTC 看门狗复位（看门狗
+  已武装 5 s 且不随睡眠暂停）——说明常电域既没拿到时钟也没拿到电。已排除：`LP_SLEEP`
+  保留 RC_FAST、去掉 PMU 等待 LP CPU 进入 halt 的两个条件、以及
+  `PD_TOP`/`PD_CNNT`/`PD_CPU`/`PD_HP_MEM` 的各种组合。域断电之后 HP 核看不到状态机，
+  下一步需要能在睡眠中存活的观察者。
+
+`Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。
 
 ## 定时器
 
