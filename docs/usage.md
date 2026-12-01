@@ -2303,7 +2303,7 @@ P4 的电源管理单元在 `HP_ACTIVE`、`HP_SLEEP`、`LP_SLEEP` 三个状态�
 ```rust
 use esp32p4_hal::pmu::{LightSleep, Pmu, Wakeup};
 
-let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, clocks.lp_slow_hz());
+let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, &clocks);
 
 pmu.wakeup_timer(1_000_000);                  // RTC 定时器 1 s 后比较器 0 命中
 let cause = pmu.light_sleep(Wakeup::TIMER0, LightSleep::new());
@@ -2334,20 +2334,30 @@ assert!(cause.contains(Wakeup::TIMER0));
 
 ### 当前状态
 
-**睡眠进入还没打通。** 写 `PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ` 之后 CPU 在几个周期内就停
-（用 LP SRAM 标记可以确认代码停在这一行之后），说明状态机确实接手了；但没有任何唤醒源
-能把它叫回来——RTC 定时器不行，把一个电平已经满足的 LP 引脚设成 EXT1 唤醒也不行。
-这段时间里 LP 域是活的（看门狗照常复位），所以卡住的只可能是 HP 域或状态机本身。深睡
-（`Pmu::deep_sleep`）停在同一处。
+**唤醒后 HP 核不恢复执行**，这是目前唯一没打通的一步。前面每一步都用板子上的测量确认过：
 
-已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST、
-强制打开两路 LP 时钟门控、HP 域改由片内 LDO 而非外部 DCDC 供电、管脚保持活动 / 切到
-睡眠配置、CPU 与功能时钟不门控、关掉最小睡眠保护。
+- RTC 定时器按 LP 慢钟计数，`wakeup_timer` 装的比较器 0 准时命中；
+- 写 `SLEEP_REQ` 之后状态机确实进入睡眠：用一个跑在 LP 核上的镜像（在 HP 睡眠期间不
+  断采样）看到 `PMU_MAIN_STATE` 走 `HP_ACTIVE → HP_SWITCH → HP_SLEEP`；
+- 定时器唤醒**确实到了 PMU**：同一个镜像看到 `PMU_SLP_WAKEUP_STATUS0` 变成 `TAR0`、
+  `PMU_INT_RAW` 的 bit31 置位，状态机也回到 `HP_ACTIVE`（`LAST_ST` = `HP_SLEEP`）；
+- 在"LP 核同时在跑"的那次配置里，HP 核还恢复到了本驱动自己的唤醒后代码（用 LP SRAM
+  标记验证）；而不跑 LP 核时它一步都不走，管脚留在睡眠配置里，所以 USB 控制台会彻底
+  消失。
 
-下一步是换一个不在 HP 核上的观察者：用 LP 固件在 HP 睡眠期间不断读
-`PMU_MAIN_STATE` 和 `PMU_SLP_WAKEUP_STATUS0` 写进 LP SRAM，就能区分“状态机根本没离开
-HP_ACTIVE”和“离开了但唤醒信号没到”。`light_sleep` 示例现在做的正是这些测量（定时器、
-比较器、一次睡眠请求、复位后的标记回读）。
+已实现的、来自 ESP-IDF `esp_sleep_start`/`pmu_sleep_finish` 的必要步骤：入睡前把 CPU
+时钟源切到 XTAL 并把 cpu/mem/sys/apb 分频都设成 1；唤醒后先恢复 `regi2c`（模拟总线）
+主控，再把 CPLL/SPLL 重新上电校准，最后才把 `ROOT_CLK` 切回去。这些改动没有改变结果，
+但缺了它们即使醒了也会死在恢复时钟那一步。
+
+已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST
+（含强制打开它的 LP 时钟门控）、睡眠期间保持 PLL 供电、HP 域改
+由片内 LDO 而非外部 DCDC 供电、管脚保持活动 / 切到睡眠配置、CPU 与功能时钟不门控、关掉
+最小睡眠保护。
+
+下一步的两条路：一是把"LP 核已启动"那套配置（它会打开 LP 时钟门控并把 `LP_FAST_CLK` 指
+向 RC_FAST）与干净入睡做严格对照和二分；二是在同一块板子上跑通 ESP-IDF 的浅睡，做寄存器
+级对比。`light_sleep` 示例保留了前面这些测量（定时器、比较器、一次睡眠），可以用来复现。
 
 ## 定时器
 

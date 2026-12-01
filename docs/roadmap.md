@@ -51,7 +51,7 @@
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；MMC 8 位、卡检测/写保护引脚这两项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成；UHS-I 见[第 6 节](#6-非目标)） |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `pmu` | 睡眠真正进入（`PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ` 一写下去 CPU 就停，但任何唤醒源都叫不回来；深睡同样）。模块已落地：`HP_SLEEP`/`LP_SLEEP` 状态寄存器、唤醒源位图、RTC 定时器与 LP 引脚唤醒、唤醒/拒绝原因解码、DMA-free 的 `request_sleep`（`#[ramfunc]`）。已上板确认：RTC 定时器按 LP 慢钟计数（约 113.7 kHz）、比较器 0 准时命中、唤醒掩码回读正确、睡眠期间 LP 域仍活着（RTC 看门狗能复位芯片）。已排除：XTAL 开关、`LP_FAST_CLK` 切 RC_FAST、强制 LP 时钟门控、片内 LDO 与外部 DCDC、管脚保持、CPU 与功能时钟不关、最小睡眠保护。下一步要用 LP 核做观察者（读 `PMU_MAIN_STATE`/`PMU_SLP_WAKEUP_STATUS0` 进 LP SRAM），见 [`usage.md`](usage.md#低功耗管理pmu) 与 `light_sleep` 示例 | 需要 LP 核侧观察者；或与本芯片上能跑通的 ESP-IDF 构建做寄存器对比 |
+| `pmu` | 睡眠唤不醒（唤醒后 **HP 核不恢复执行**）。模块已落地：`HP_SLEEP`/`LP_SLEEP` 状态寄存器、唤醒源位图、RTC 定时器与 LP 引脚唤醒、唤醒/拒绝原因解码、入睡前把 CPU 切到 XTAL、唤醒后恢复 `regi2c` 主控与 CPLL/SPLL、`#[ramfunc]` 的 `request_sleep`。已上板确认：RTC 定时器按 LP 慢钟计数（约 113.6 kHz）、比较器 0 准时命中、唤醒掩码回读正确；**用 LP 核镜像在睡眠期间采样确认：状态机走完 `HP_ACTIVE → HP_SWITCH → HP_SLEEP`，定时器唤醒确实到达 PMU（`SLP_WAKEUP_STATUS0`=TAR0、`INT_RAW` bit31 置位），并回到 `HP_ACTIVE`**；LP 核在跑的配置下 HP 核还恢复到了本驱动的唤醒后代码，未跑 LP 核时则不会，板子 USB 控制台随之消失。已排除：XTAL 开关、`LP_FAST_CLK` 切 RC_FAST（含强制门控）、`keep_plls`、片内 LDO 与外部 DCDC、管脚保持、CPU 与功能时钟不关、最小睡眠保护。下一步：把"LP 核已启动"那套配置与干净入睡做对照/二分，或与本芯片能跑通的 ESP-IDF 构建做寄存器级对比 | 需要 LP 核观察者 + 二分；或 ESP-IDF 构建对比 |
 | `usb` | 主机侧等时传输：驱动与示例已写（`IsoPipe`、`HCCHAR.EPTYPE_ISO`、按帧对齐），**待上板验证** | 需要一台带等时端点的设备（UAC 声卡/麦克风、UVC 摄像头）。设备侧等时已可用并验证过：UAC 2.0 声卡实测不丢包，但服务间隔不能小于 1 ms——核每 2 个微帧才收 1 包，125/250 µs 实测掉到一半/七成 |
 
 ### 2.2 完全没有驱动

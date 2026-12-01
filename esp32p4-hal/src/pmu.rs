@@ -70,38 +70,54 @@
 //!
 //! # Status
 //!
-//! **The sleep entry does not work on the v3.2 board yet.** Everything up to it
-//! does, and was measured there: [`Pmu::wakeup_timer`] arms comparator 0 and it
-//! fires on time (a 50 ms alarm matched after 59.8 ms when polled), the RTC
-//! timer counts at the LP slow clock (11 370 ticks per 100 ms, about 113.7 kHz
-//! on the RC oscillator), and the wake-up mask reads back. Raising the request
-//! stops the core within microseconds — so the state machine does take it — but
-//! no wake-up source brings the chip back: neither the timer nor an LP pin whose
-//! armed level is already high when the request goes out. The RTC watchdog is
-//! still running while the chip is in that state, and resets it after its
-//! timeout, so the low-power domain survives and only the HP domain or the state
-//! machine itself is stuck.
+//! **A sleep still does not come back on the v3.2 board.** What is left is the
+//! last step — the HP core does not resume — and everything before it has been
+//! measured:
 //!
-//! Attempts that made no difference: keeping the crystal powered (with the
-//! `SLP_MEM_DBIAS[3]` bit that keeps the flash's LDO channel on), powering it
-//! down and moving `LP_FAST_CLK` to the RC oscillator, forcing both LP clock
-//! gates open, feeding the HP domains from the on-chip regulator instead of the
-//! DC-DC converter, holding or not holding the pads, leaving the CPU clock and
-//! the functional clocks running, and turning the minimum-sleep protection off.
-//! Deep sleep hangs in exactly the same place.
+//! - the RTC timer counts at the LP slow clock (11 360 ticks per 100 ms, about
+//!   113.6 kHz on the RC oscillator) and [`Pmu::wakeup_timer`] arms comparator
+//!   0, which fires on time (a 50 ms alarm matched after 59.8 ms when polled);
+//! - raising the request does put the state machine to sleep. An LP image that
+//!   samples `PMU_MAIN_STATE` while the HP domain sleeps saw it go
+//!   `HP_ACTIVE -> HP_SWITCH -> HP_SLEEP`;
+//! - the timer wake-up does reach the PMU. That image also saw
+//!   `PMU_SLP_WAKEUP_STATUS0` become `TAR0`, `PMU_INT_RAW` bit 31 set, and the
+//!   state machine back in `HP_ACTIVE` with `LAST_ST` = `HP_SLEEP`;
+//! - with the LP image loaded, the HP core resumed far enough to reach this
+//!   driver's own post-wake code (a marker written from [`Pmu::light_sleep`]).
+//!   Without it, the core never gets that far and the pads stay in their sleep
+//!   configuration, which is why the USB console disappears for good.
 //!
-//! The next step is an observer that is not the HP core: an LP image that reads
-//! `PMU_MAIN_STATE` and `PMU_SLP_WAKEUP_STATUS0` into LP SRAM while the HP
-//! domain sleeps, which would tell whether the state machine ever leaves
-//! `HP_ACTIVE` and whether the wake-up input reaches it.
+//! So the state machine, the wake-up source and the low-power domain all work;
+//! what remains is why the core does not start again. The steps ESP-IDF takes
+//! around the request are implemented here and did not change the outcome:
+//! switching the CPU to the crystal (and every divider to 1) before the request,
+//! re-initialising the analog bus master after the wake, and powering the
+//! crystal and system PLLs back up before `ROOT_CLK` is switched onto them.
+//!
+//! Eliminated one at a time, each with no effect on the outcome: keeping the
+//! crystal powered (with the `SLP_MEM_DBIAS[3]` bit that keeps the flash's LDO
+//! channel on), powering it down and moving `LP_FAST_CLK` to the RC oscillator
+//! with or without forcing its LP clock gate open, keeping the PLLs powered,
+//! feeding the HP domains from the on-chip regulator instead of the DC-DC
+//! converter, holding or not holding the pads,
+//! leaving the CPU and functional clocks running, and turning the
+//! minimum-sleep protection off.
+//!
+//! The one configuration that got further ran an LP image. That difference is
+//! the thread to pull: the image's bring-up opens the LP clock gates and points
+//! `LP_FAST_CLK` at the RC oscillator, which no other attempt combined with a
+//! *clean* sleep entry. A next attempt should reproduce exactly that pair and
+//! then bisect from there.
 
 use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER, PMU,
-    lp_aon_clkrst::{LpAonclkrstLpClkEn, LpAonclkrstLpClkPoEn},
+    lp_aon_clkrst::LpAonclkrstLpClkPoEn,
     lp_timer::{MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
     pmu,
 };
 
+use crate::clock::{ClockTree, Pll, RootSource, SocDividers};
 use crate::ramfunc;
 
 /// Bits of `PMU_SLP_WAKEUP_CNTL2` / `PMU_SLP_WAKEUP_STATUS0` (TRM table 16.3-1).
@@ -329,22 +345,23 @@ impl DeepSleep {
 }
 
 /// The power management unit and the RTC timer it wakes up from.
-pub struct Pmu {
+pub struct Pmu<'d> {
     pmu: PMU,
     timer: LP_TIMER,
-    slow_hz: u32,
+    clocks: &'d ClockTree,
     /// `LP_FAST_CLK` mux value to put back after a sleep that moved it.
     saved_fast: core::cell::Cell<u32>,
 }
 
-impl Pmu {
+impl<'d> Pmu<'d> {
     /// Takes the PMU and the `RTC_TIMER` block.
     ///
-    /// `slow_hz` is the frequency of `LP_SLOW_CLK`, i.e.
-    /// [`ClockTree::lp_slow_hz`](crate::clock::ClockTree::lp_slow_hz): the
-    /// timer counts on it, so a duration is converted with it.
-    pub fn new(pmu: PMU, timer: LP_TIMER, slow_hz: u32) -> Self {
-        assert!(slow_hz > 0, "LP_SLOW_CLK must be running");
+    /// The clock tree is part of the driver because a sleep moves it: the state
+    /// machine switches the HP root clock to the crystal and turns the PLLs off,
+    /// so the CPU has to be running from the crystal before the request goes
+    /// out, exactly as ESP-IDF's `rtc_clk_cpu_freq_set_xtal_for_sleep` does.
+    pub fn new(pmu: PMU, timer: LP_TIMER, clocks: &'d ClockTree) -> Self {
+        assert!(clocks.lp_slow_hz() > 0, "LP_SLOW_CLK must be running");
 
         // The RTC timer and the LP pads sit behind the LP bus clock, which
         // nothing switches on for them.
@@ -364,7 +381,7 @@ impl Pmu {
         Self {
             pmu,
             timer,
-            slow_hz,
+            clocks,
             saved_fast: core::cell::Cell::new(0),
         }
     }
@@ -376,11 +393,11 @@ impl Pmu {
     /// [`new`](Self::new) must have run, and no other handle may be used at the
     /// same time.
     #[inline]
-    pub unsafe fn steal() -> crate::Steal<Self> {
+    pub unsafe fn steal(clocks: &'d ClockTree) -> crate::Steal<Self> {
         crate::Steal(Self {
             pmu: unsafe { PMU::steal() },
             timer: unsafe { LP_TIMER::steal() },
-            slow_hz: 136_000,
+            clocks,
             saved_fast: core::cell::Cell::new(0),
         })
     }
@@ -394,7 +411,7 @@ impl Pmu {
     /// `LP_SLOW_CLK` in Hz, as durations are converted.
     #[inline]
     pub fn slow_hz(&self) -> u32 {
-        self.slow_hz
+        self.clocks.lp_slow_hz()
     }
 
     /// The `RTC_TIMER` count.
@@ -416,7 +433,7 @@ impl Pmu {
     /// Nothing else has to be enabled: the PMU watches comparator 0 directly,
     /// so the timer's own interrupt stays off.
     pub fn wakeup_timer(&self, micros: u64) {
-        let ticks = micros.saturating_mul(u64::from(self.slow_hz)) / 1_000_000;
+        let ticks = micros.saturating_mul(u64::from(self.slow_hz())) / 1_000_000;
         self.wakeup_timer_ticks(ticks);
     }
 
@@ -522,10 +539,63 @@ impl Pmu {
     /// taken the moment the core starts again, before the pad sleep select is
     /// back to "active".
     pub fn light_sleep(&self, sources: Wakeup, config: LightSleep) -> Wakeup {
+        let root = self.clocks.root_source();
+        let dividers = self.clocks.dividers();
         self.setup_sleep(sources, config);
+        self.cpu_to_xtal();
         let cause = crate::interrupt::free(|_| enter_sleep(&self.pmu));
+        self.cpu_restore(root, dividers);
         self.teardown_sleep(config);
         cause
+    }
+
+    /// Runs the CPU from the crystal at 40 MHz, which is the only clock the
+    /// state machine can gate and restore on its own.
+    fn cpu_to_xtal(&self) {
+        // SAFETY: the caller is about to stop the CPU, and this is the sequence
+        // ESP-IDF uses (`rtc_clk_cpu_freq_to_xtal`): the source first, because
+        // the update bit does not cover the CPU mux, then the divider chain.
+        unsafe {
+            self.clocks.set_root_source(RootSource::Xtal);
+            self.clocks.set_dividers(SocDividers {
+                cpu: 1,
+                mem: 1,
+                sys: 1,
+                apb: 1,
+            });
+        }
+    }
+
+    /// Puts the root clock and the dividers back the way they were.
+    ///
+    /// A sleep that did not keep the PLLs leaves them powered down with their
+    /// analog dividers gone. The CPU's own PLL comes back first, because
+    /// switching `ROOT_CLK` onto a powered-down one is what stops the CPU for
+    /// good; the system PLL follows, since everything that takes a 48 MHz clock
+    /// from it — the USB PHY and this console among them — is dead without it.
+    /// The memory and audio PLLs are the caller's: they have no single owner to
+    /// restore.
+    fn cpu_restore(&self, root: RootSource, dividers: SocDividers) {
+        // The HP domain takes the analog bus master with it, and every analog
+        // register write goes through it. Bring it back before touching a PLL.
+        crate::regi2c::init();
+        let sources = self.clocks.sources();
+        // SAFETY: `ROOT_CLK` runs from the crystal here, so nothing uses either
+        // PLL while it is being reprogrammed.
+        unsafe {
+            self.clocks
+                .set_pll_frequency(Pll::Spll, sources.spll_hz / 1_000_000);
+            if root == RootSource::Cpll {
+                self.clocks
+                    .set_pll_frequency(Pll::Cpll, sources.cpll_hz / 1_000_000);
+            }
+        }
+        // SAFETY: the dividers are raised before the faster source is selected,
+        // which is the order `set_dividers` itself uses.
+        unsafe {
+            self.clocks.set_dividers(dividers);
+            self.clocks.set_root_source(root);
+        }
     }
 
     fn setup_sleep(&self, sources: Wakeup, config: LightSleep) {
@@ -535,11 +605,9 @@ impl Pmu {
         }
         self.prepare_light_sleep(config);
         self.arm(sources);
-        self.hold_lp_clock(true);
     }
 
     fn teardown_sleep(&self, config: LightSleep) {
-        self.hold_lp_clock(false);
         if !config.keep_xtal {
             self.set_lp_fast_select(self.saved_fast.get());
         }
@@ -563,7 +631,7 @@ impl Pmu {
     pub fn deep_sleep(&self, sources: Wakeup, config: DeepSleep) -> ! {
         self.prepare_deep_sleep(config);
         self.arm(sources);
-        self.hold_lp_clock(true);
+        self.cpu_to_xtal();
         crate::interrupt::free(|_| request_sleep(&self.pmu));
         // The state machine cuts the HP domain from here on: a wake resets the
         // chip instead of returning here.
@@ -687,27 +755,6 @@ impl Pmu {
         );
     }
 
-    /// Adds the LP clock gates a sleep needs and turns them off again
-    /// afterwards.
-    ///
-    /// `LP_FAST_CLK` comes from the XTAL after the bootloader has picked it, and
-    /// the gate that lets a source into the LP domain is closed unless software
-    /// forces it: the state machine does not open it for itself.
-    fn hold_lp_clock(&self, hold: bool) {
-        let en = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_clk_en;
-        if hold {
-            en.modify_bits(|v| {
-                v | LpAonclkrstLpClkEn::LP_AONCLKRST_XTAL_CLK_FORCE_ON
-                    | LpAonclkrstLpClkEn::LP_AONCLKRST_FOSC_CLK_FORCE_ON
-            });
-        } else {
-            en.modify_bits(|v| {
-                v & !(LpAonclkrstLpClkEn::LP_AONCLKRST_XTAL_CLK_FORCE_ON
-                    | LpAonclkrstLpClkEn::LP_AONCLKRST_FOSC_CLK_FORCE_ON)
-            });
-        }
-    }
-
     /// The `LP_FAST_CLK` source, as the mux holds it.
     fn lp_fast_select(&self) -> u32 {
         unsafe { &*LP_AON_CLKRST::PTR }
@@ -726,8 +773,7 @@ impl Pmu {
     ///
     /// The values follow the reference manual's light-sleep presets with every
     /// power domain kept on: the system clock is gated, the CPU is stalled, the
-    /// watchdogs are paused, and the XTAL stays up so the HP domain starts
-    /// again without waiting for it to settle.
+    /// watchdogs are paused, and the crystal follows [`LightSleep::keep_xtal`].
     fn prepare_light_sleep(&self, config: LightSleep) {
         let pmu = &self.pmu;
 
