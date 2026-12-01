@@ -42,7 +42,7 @@ use esp32p4_pac::{EFUSE, efuse};
 use crate::clock::{CPLL_360M_HZ, CPLL_400M_HZ};
 
 // BLOCK1 word 2 (`EFUSE_RD_MAC_SYS2_REG`). The TRM marks the word reserved and
-// the SVD therefore only exposes it as one value; the layout below is the one
+// the register map therefore only exposes it as one value; the layout below is the one
 // ESP-IDF's eFuse table uses for every ESP32-P4 revision.
 const WAFER_VERSION_MINOR_SHIFT: u32 = 0;
 const WAFER_VERSION_MINOR_MASK: u32 = 0x0000_000f;

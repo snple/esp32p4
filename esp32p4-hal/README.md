@@ -48,7 +48,7 @@ ESP32-P4 没有 Cortex-M 的 `SYSRESETREQ`，复位由 always-on 的 **LP 域**�
 
 **为什么复位 HP 核却在 LP 域？** 核不能复位自己：复位请求必须由“目标被复位期间仍在运行”
 的逻辑锁存，且 HP 时钟/总线要活到复位释放，所以 P4 的所有复位触发位都在 always-on 域。
-`LP_SYSTEM`（PAC/SVD 里叫 `LP_SYS`，`0x5011_0000`）持有 HP **内核**复位位，
+`LP_SYSTEM`（PAC/寄存器表里叫 `LP_SYS`，`0x5011_0000`）持有 HP **内核**复位位，
 `LP_CLKRST`（PAC 里叫 `LP_AON_CLKRST`，`0x5011_1000`）持有**单核**复位位与复位原因，
 而 `HP_SYS`（`0x500E_5000`）根本没有复位触发位。
 另外 `LP_SYSTEM_SYS_CTRL` 必须读-改-写（同寄存器还有 `DIG_FIB`/`ANA_FIB`/`IO_MUX_RESET_DISABLE`

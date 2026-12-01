@@ -13,7 +13,7 @@ CPU 是 RISC-V RV32IMAFC（stable 目标使用 `riscv32imafc-unknown-none-elf`�
 ```
 esp32p4/                 # 工作区根
 ├── esp32p4-hal/         # HAL：本指南的主角（手写，面向用户）
-├── esp32p4-pac/         # 由 SVD 生成的 PAC（勿手改 src/generated）
+├── esp32p4-pac/         # 由 `esp32p4.yaml` 生成的 PAC（勿手改 src/generated）
 ├── esp32p4-rt/          # 运行时：_start、trap、link.x、CSR/asm
 ├── esp32p4-macro/       # 过程宏：#[main]
 ├── esp32p4-examples/    # 独立二进制示例（blink）
@@ -23,7 +23,7 @@ esp32p4/                 # 工作区根
 
 分层原则：
 
-- **PAC 只做寄存器**：`esp32p4-pac` 由 SVD 生成，提供 `RegisterBlock`、
+- **PAC 只做寄存器**：`esp32p4-pac` 由 `esp32p4.yaml` 生成，提供 `RegisterBlock`、
   字段常量、访问器和 `peripheral!` 宏注入的 ZST 外设类型。HAL 不复制这些，
   只做语义封装。
 - **rt 只做启动**：栈、`.bss` 清零、`mtvec`、FPU 位、然后调 `main`。
@@ -102,9 +102,9 @@ impl Foo {
   例外是 HAL 内部为 ZST 句柄访问全局寄存器块（`unsafe { &*FOO::PTR }`），
   且必须在 `Pins::init` / `init` 之后。
 
-### SVD 数组与命名
+### 寄存器数组与命名
 
-ESP SVD 用 `<dim>` + `%s` / `[%s]` 表示寄存器数组。生成器会：
+`esp32p4.yaml` 用 `dim: [count, stride]` + `%s` / `[%s]` 表示寄存器数组。生成器会：
 
 - 展开为 `GPIO0`、`GPIO1`、`IV_MEM0`…；
 - 替换描述里的 `%s`；
@@ -112,10 +112,10 @@ ESP SVD 用 `<dim>` + `%s` / `[%s]` 表示寄存器数组。生成器会：
   冲突时追加数字后缀；
 - 字段名/类型名以数字开头或撞 Rust 关键字时加 `_` / `r#` 处理。
 
-### derivedFrom
+### derived
 
 `UART1..4`、`I2C1`、`I2S1/2`、`MCPWM1`、`TIMG1`、`TWAI1/2` 等外设
-在 SVD 里没有寄存器，生成器会复制基础外设的寄存器定义，生成独立的
+在寄存器表里没有寄存器，生成器会复制基础外设的寄存器定义，生成独立的
 `RegisterBlock`。
 
 ---
@@ -163,7 +163,7 @@ HAL **不内置** `I2cBus` / `SpiBus` / `UartBus` 等抽象 trait：需要抽象
 ## 7. 配置结构体与构建器
 
 - **成组的配置抽成结构体**，带 `Default`（对应硬件复位值，并注明）。
-- 复位默认值以 SVD 的 `resetValue` 为准，注释里写明十六进制原值。
+- 复位默认值以寄存器表的 `reset` 为准，注释里写明十六进制原值。
 - 需要多步配置的用**构建器**，提供 `const fn` 链式方法。
 
 ---
@@ -273,7 +273,7 @@ cargo clippy -p esp32p4-hal -p esp32p4-rt -p esp32p4-macro -p esp32p4-examples \
 cargo fmt --all -- --check
 ```
 
-生成代码漂移检查（改过 SVD / 生成器后）：
+生成代码漂移检查（改过 `esp32p4.yaml` / 生成器后）：
 
 ```bash
 cargo xtask gen-pac --check

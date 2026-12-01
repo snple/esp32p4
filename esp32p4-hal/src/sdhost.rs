@@ -112,7 +112,7 @@ const OCR_POLL_ATTEMPTS: u32 = 2_000;
 
 /// `SDHOST_RINTSTS` / `SDHOST_INTMASK` bits.
 ///
-/// The SVD models them as one 16-bit field, so the meaning of each bit lives
+/// The register map models them as one 16-bit field, so the meaning of each bit lives
 /// here.
 mod event {
     /// The card answered with an error bit set in its R1 response.

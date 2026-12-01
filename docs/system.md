@@ -202,24 +202,21 @@ unsafe { mc.launch_core1(core1, &STACK) };   // 返回到 core 1 已在跑
 
 ## 重新生成 PAC
 
-`esp32p4.svd` 更新后：
+`esp32p4.yaml` 更新后：
 
 ```bash
 cargo xtask gen-pac            # 重新生成 esp32p4-pac/src/generated
-cargo xtask gen-pac --check    # 仅校验生成代码是否与 SVD 一致
+cargo xtask gen-pac --check    # 仅校验生成代码是否与寄存器表一致
 ```
 
-生成器会展开 ESP SVD 的 `<dim>` 寄存器数组（`GPIO%s`、`IV_MEM[%s]` 等），
+生成器会展开 `dim: [count, stride]` 寄存器数组（`GPIO%s`、`IV_MEM[%s]` 等），
 并处理数组元素与普通寄存器重名的情况。生成代码已自动 `rustfmt`。
 
-厂商 SVD 缺失或残缺的外设由 fragment 补全，按名字**替换**厂商的定义：
-[`emac.svd`](../emac.svd)（整块缺失，脚本见 `xtask/gen_emac.py`）、
-[`timg.svd`](../timg.svd)（两组各缺 timer 1，脚本见 `xtask/gen_timg.py`，重新生成用
-`python3 xtask/gen_timg.py`）、[`psram_mspi.svd`](../psram_mspi.svd)
-（`PSRAM_MSPI0`/`PSRAM_MSPI1` 两个 PSRAM 控制器在 `0x5008_E000`/`0x5008_F000`
-整块缺失，用 `derivedFrom` 继承同为 MSPI IP 的 `SPI0`/`SPI1` 寄存器定义），以及
-[`parlio.svd`](../parlio.svd)（厂商 SVD 缺 `PARL_IO_TX_CS_CFG`，片段重复整块
-`PARL_IO` 并补上 `0x4C` 的片选延迟寄存器）。
+`esp32p4.yaml` 是唯一的源。它由厂商 SVD 加手工补块一次性转换而来
+（`cargo xtask svd-to-yaml`）：EMAC、两组定时器的 timer 1、两个 PSRAM MSPI
+控制器、LP 信箱，以及 PARL_IO 的 `TX_CS_CFG`。厂商 SVD 不随仓库发布；
+以后要以新版厂商 SVD 为起点时，把新文件传给 `svd-to-yaml`，再人工核对上述
+补块是否仍然存在。
 
 ## 工具链
 
@@ -250,7 +247,7 @@ espflash save-image --chip esp32p4 \
 
 已实现：
 
-- 从 SVD 生成完整 PAC（89 个外设、约 5600 个展开寄存器）
+- 从 `esp32p4.yaml` 生成完整 PAC（93 个外设、约 6200 个展开寄存器）
 - RISC-V 启动、trap 入口、CSR/汇编封装、ESP-IDF 兼容镜像布局
 - 双核：启动第二个 HP 核（静态栈 + 各自的 CLIC）、跨核软中断（`signal` / `wait_for_signal`）、
   软件 `Mutex`；中断矩阵、handler 表与线占用表都按 hart 分开

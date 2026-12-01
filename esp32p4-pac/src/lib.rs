@@ -3,7 +3,7 @@
 //! This crate provides low-level access to the hardware registers of the
 //! ESP32-P4 RISC-V microcontroller.
 //!
-//! Auto-generated from `esp32p4.svd` - DO NOT EDIT MANUALLY
+//! Auto-generated from `esp32p4.yaml` - DO NOT EDIT MANUALLY
 
 #![no_std]
 #![allow(non_camel_case_types)]

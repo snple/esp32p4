@@ -11,7 +11,7 @@
 //! The CLINT has no PAC entry: like the CLIC, its registers sit in a core-local
 //! window at a fixed address, and each core sees its own copy at the same
 //! address. One core can also reach the *other* core's copy at
-//! `0x2001_0000 + offset` (the SVD calls that `CLINT_OTHER_CORE`).
+//! `0x2001_0000 + offset` (the register map calls that `CLINT_OTHER_CORE`).
 //!
 //! Per-core and shared are mixed in one block:
 //!
@@ -319,7 +319,7 @@ impl MachineTimer {
     pub fn set_counter(&self, ticks: u64) {
         // `mtimeload` is implemented in core 0's CLINT only, like `MTIME_EN`. Core
         // 0 reaches it at the base address; core 1 reaches the same registers
-        // through the window the SVD calls `CLINT_OTHER_CORE`.
+        // through the window the register map calls `CLINT_OTHER_CORE`.
         let base = if CoreId::current().as_index() == 0 {
             CLINT_BASE
         } else {

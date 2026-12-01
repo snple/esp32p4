@@ -34,7 +34,7 @@
 | `adc` | [adc.rs](../esp32p4-hal/src/adc.rs) | ADC1/2 one-shot + 样式表扫描 + ADC1/2 连续采样（GDMA 环）+ IIR + 阈值监控 + ETM 启停（`START0`/`STOP0` 与阈值事件；`START0` 留下的启动条件要块复位才清） |
 | `tsens` | [tsens.rs](../esp32p4-hal/src/tsens.rs) | LP_TSENS 温度传感器：读数与五档位、硬件采样率与阈值监测、ETM（`StartSample` 取一次样、`OverLimit` 事件） |
 | `i2s` | [i2s.rs](../esp32p4-hal/src/i2s.rs) | 标准双槽/TDM + PDM 发送（PDM 接收未落地，见 2.1） |
-| `parlio` | [parlio.rs](../esp32p4-hal/src/parlio.rs) | 通用并行 IO：1/2/4/8/16 位、XTAL/RC_FAST/PLL_F160M/pad 时钟与小数分频、GDMA-AXI 收发、软件/电平/脉冲接收模式、RX 超时；`TX_CS_CFG` 已由 [`parlio.svd`](../parlio.svd) 补进 PAC，驱动暂未暴露延迟配置。**待上板验证** |
+| `parlio` | [parlio.rs](../esp32p4-hal/src/parlio.rs) | 通用并行 IO：1/2/4/8/16 位、XTAL/RC_FAST/PLL_F160M/pad 时钟与小数分频、GDMA-AXI 收发、软件/电平/脉冲接收模式、RX 超时；`TX_CS_CFG` 已补进寄存器表，驱动暂未暴露延迟配置。**待上板验证** |
 | `apll` | [apll.rs](../esp32p4-hal/src/apll.rs) | 音频 PLL：系数搜索、regi2c、三步标定 |
 | `ledc` / `rmt` / `pcnt` / `mcpwm` | [ledc.rs](../esp32p4-hal/src/ledc.rs) · [rmt.rs](../esp32p4-hal/src/rmt.rs) · [pcnt.rs](../esp32p4-hal/src/pcnt.rs) · [mcpwm.rs](../esp32p4-hal/src/mcpwm.rs) | PWM 家族全功能，RMT 通道 3/7 支持 GDMA，MCPWM 无剩余 |
 | `etm` | [etm.rs](../esp32p4-hal/src/etm.rs) | SOC_ETM 50 通道事件/任务连接 |
@@ -98,17 +98,17 @@
 | TRACE | `TRACE0` / `TRACE1` | RISC-V 追踪编码器 |
 | PVT | `PVT` | 工艺/电压/温度监测 |
 
-### 2.3 SVD/PAC 缺块，暂无法驱动
+### 2.3 寄存器表/PAC 缺块，暂无法驱动
 
-TRM 有专门章节，但 `esp32p4.svd` 没有对应 peripheral，PAC 里没有寄存器块：
+TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有寄存器块：
 
 - **AXI 性能监测器**（TRM 第 23 章）：9 个监测端口、2 个监测单元。
 - **权限控制 PMS/APM**（TRM 第 21 章）：机器/用户模式访问控制。
 
-补法：等 SVD 补块，或按 `emac.svd` 先例手写寄存器定义合并进 PAC。LP 信箱控制器
-（TRM 第 24 章）就是这样补上的：[`lp_mailbox.svd`](../lp_mailbox.svd) 由 `xtask`
-合并进 PAC，现在可用，见 [lp-core.md §5.2](lp-core.md#52-缺口)。TRNG 与 VAD 不属于
-此类（寄存器分别在 `LP_SYS` 与 `LP_I2S0` 内，等 LP 引脚与 LP I2S 驱动落地即可）。
+补法：直接往 `esp32p4.yaml` 加外设，再跑 `cargo xtask gen-pac`。LP 信箱控制器
+（TRM 第 24 章）就是这样补上的，现在可用，见 [lp-core.md §5.2](lp-core.md#52-缺口)。
+TRNG 与 VAD 不属于此类（寄存器分别在 `LP_SYS` 与 `LP_I2S0` 内，等 LP 引脚与
+LP I2S 驱动落地即可）。
 
 ## 3. 关键依赖
 

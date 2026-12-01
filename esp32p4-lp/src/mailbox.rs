@@ -9,7 +9,7 @@
 //! | HP -> LP | `MSG_CMD` | LP | LP |
 //! | LP -> HP | `MSG_REPLY` | HP | HP |
 //!
-//! The block is not in the vendor SVD, so `lp_mailbox.svd` adds it and
+//! The block is not in the vendor register map; it lives in `esp32p4.yaml` and
 //! `cargo xtask gen-pac` folds it into the PAC. The sixteen message registers
 //! come out as `mb_message0..15`, which cannot be indexed, so they are reached
 //! through a computed offset with the stride pinned by `offset_of!`.

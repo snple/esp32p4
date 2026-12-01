@@ -59,10 +59,9 @@
 //!
 //! # Registers
 //!
-//! Everything goes through `esp32p4-pac`. The vendor SVD stops at timer 0 of
-//! each group and leaves timer 1 in a reserved hole, so `timg.svd` completes the
-//! two blocks (see `xtask/gen_timg.py`) and `cargo xtask gen-pac` merges them
-//! over the vendor's peripherals. Each part works through a handle to its own
+//! Everything goes through `esp32p4-pac`. The vendor register map stops at
+//! timer 0 of each group and leaves timer 1 in a reserved hole; `esp32p4.yaml`
+//! completes both blocks, and `cargo xtask gen-pac` generates them. Each part works through a handle to its own
 //! group, so group 1 goes through `TIMG1`'s registers instead of a cast to group
 //! 0's.
 

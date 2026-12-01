@@ -78,8 +78,8 @@
 //!   through [`RxInterrupt::SucEof`] and a hardware timeout through
 //!   [`RxInterrupt::ErrEof`]. PARL_IO's own RX interrupt only covers FIFO
 //!   overflow.
-//! - `PARL_IO_TX_CS_CFG` (0x4C) is missing from the vendor SVD; the
-//!   `parlio.svd` fragment adds it (v3.0+), so the PAC exposes
+//! - `PARL_IO_TX_CS_CFG` (0x4C) is missing from the vendor register map;
+//!   `esp32p4.yaml` adds it (v3.0+), so the PAC exposes
 //!   `regs().tx_cs_cfg` with `TX_CS_START_DELAY` / `TX_CS_STOP_DELAY`. The
 //!   driver currently leaves both at their reset value of zero, which frames
 //!   `OutputSignal::PARLIO_TX_CS_PAD_OUT` around the data.

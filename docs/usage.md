@@ -306,7 +306,7 @@ bulk 包，因此同一个 `CdcAcm` 在全速和高速控制器上都能直接�
 
 要点：
 
-- **寄存器不来自 SVD**：DWC 的寄存器手册由 IP 厂商 NDA 限制，SVD 里没有
+- **DWC 寄存器不在 `esp32p4.yaml` 里**：寄存器手册由 IP 厂商 NDA 限制，
   `USB_OTG11`/`USB_OTG20`，因此 `src/dwc.rs` 按 ESP-IDF 的
   `soc/usb_dwc_struct.h` 手写了设备模式子集（偏移 + 位域常量），其余寄存器一律
   仍走 PAC。
@@ -471,10 +471,8 @@ loop {
 ## 以太网 MAC
 
 P4 内置 DesignWare 10/100 MAC + DMA，通过 RMII 连接外部 PHY
-（LAN8720 / DP83848 / IP101 之类）。SVD 里没有这个外设，所以寄存器定义来自 TRM
-第 53 章：`xtask/gen_emac.py` 从 LaTeX 源生成根目录下的 `emac.svd` 片段，
-`cargo xtask gen-pac` 再把它和 `esp32p4.svd` 合并。片段已提交，正常构建不需要
-TRM 源或 Python。
+（LAN8720 / DP83848 / IP101 之类）。寄存器表里没有这个外设，所以寄存器定义来自 TRM
+第 53 章，已直接写进 `esp32p4.yaml` 的 `EMAC` 外设。正常构建不需要 TRM 源或 Python。
 
 ```rust
 static mut BUFFERS: EmacBuffers<8, 4> = EmacBuffers::new();
@@ -721,7 +719,7 @@ interrupt::free(|cs| COUNTER.borrow(cs).set(0));
 ```
 
 - **类型安全的源与线**：`CpuInterrupt` 是 0..=31 的 CPU 线（`new` 越界即编译期/运行期
-  panic），`Source` 覆盖矩阵全部 128 个源。厂商 SVD 只命名了其中 95 个（例如 EMAC 的
+  panic），`Source` 覆盖矩阵全部 128 个源。寄存器表只命名了其中 95 个（例如 EMAC 的
   `SBD_INTR` 就缺失），所以路由接口接收 `impl Into<Source>`：具名的 `Interrupt`
   自动转换，缺失的用 `Source::SBD` 或 `Source::new(id)`。
 - **所有权**：`claim` 用原子位图记录已占用的线，第二个驱动再抢同一条线会 panic；
@@ -1116,7 +1114,7 @@ armed.wait(50_000)?;          // 有超时，触发不来就报错
 
 ### GPIO 的 ETM 绑定
 
-GPIO 侧的事件与任务绑定在 `GPIO_EXT` 块里（`0x500e_0f00`，不在 SVD/PAC 中，驱动按
+GPIO 侧的事件与任务绑定在 `GPIO_EXT` 块里（`0x500e_0f00`，不在寄存器表/PAC 中，驱动按
 技术手册手写布局）：
 
 | 寄存器 | 偏移 | 字段 |
@@ -1489,8 +1487,8 @@ GPIO16 的 `TX_CS` 与 `RXD[15]` 分别路由到同一个焊盘，芯片自己�
   需要 `&HP_SYS_CLKRST`。外部时钟还要打开 `LP_AON_CLKRST` 里的 pad gate；
 - **RX 每次复位 core 后要重新 `REG_UPDATE`**：它不随 APB 配置寄存器保留，驱动在每次
   `rx_begin` 里重新触发并等它自清；TX 没有这个寄存器；
-- **`PARL_IO_TX_CS_CFG`（0x4C）已补进 PAC**：厂商 SVD 缺这个寄存器，仓库用
-  [`parlio.svd`](../parlio.svd) 片段补上，生成后是 `regs().tx_cs_cfg` 的
+- **`PARL_IO_TX_CS_CFG`（0x4C）已补进 PAC**：厂商寄存器表缺这个寄存器，已补进
+  `esp32p4.yaml`，生成后是 `regs().tx_cs_cfg` 的
   `tx_cs_start_delay()` / `tx_cs_stop_delay()`（单位 TX Core 周期）。当前 `ParlIo` 还没把
   它接到 `TxConfig`，所以驱动保持复位值 0；示例依赖的正是这个默认时序，首次上板要确认
   CS 相对数据的相位；
@@ -1692,7 +1690,7 @@ tx.send(&pulses, 10_000)?;
 驱动按 ESP-IDF 的做法直接读写脉冲 RAM（NONFIFO，`SYS_CONF.APB_FIFO_MASK=1`），不走 APB
 FIFO。上板踩到的坑（都已写进注释）：
 
-- **SVD 里 RMT 在 `0x500D_4000`，TRM 说那是保留地址**，实际在 `0x500A_2000`；同时脉冲
+- **寄存器表里 RMT 在 `0x500D_4000`，TRM 说那是保留地址**，实际在 `0x500A_2000`；同时脉冲
   RAM 完全没有寄存器，补了 `TX_CHn_MEM`/`RX_CHn_MEM` 之后才能访问；
 - **`SYS_CONF` 前面还有一级时钟 mux**：它复位在 80 MHz 节点上，只改 PCR 的
   `RMT_CLK_SRC_SEL` 会让 tick 频率和配置完全对不上，两处都要写；
@@ -2431,11 +2429,10 @@ let one_shot = &systimer.alarm2;
 one_shot.set_target(Instant::now() + Duration::from_secs(5));
 ```
 
-厂商 SVD 只描述每个 TIMG 的 timer 0，timer 1 落在保留区里。这里没有手写寄存器层：
-[`xtask/gen_timg.py`](../xtask/gen_timg.py) 按 TRM 布局（两路相隔 0x24，与 ESP-IDF 的
-`timg_hwtimer_reg_t hw_timer[2]` 一致）补出完整的两组，生成 [`timg.svd`](../timg.svd)，
-`cargo xtask gen-pac` 再用它**替换**厂商的 TIMG0/TIMG1。于是 `T1CONFIG`…`T1LOAD`
-和 `WDTx` 一样都是 PAC 的寄存器类型与访问器，HAL 里没有裸指针读写。
+厂商寄存器表只描述每个 TIMG 的 timer 0，timer 1 落在保留区里。`esp32p4.yaml` 已按
+TRM 布局（两路相隔 0x24，与 ESP-IDF 的 `timg_hwtimer_reg_t hw_timer[2]` 一致）补出
+完整的两组，`cargo xtask gen-pac` 生成的 `T1CONFIG`…`T1LOAD` 和 `WDTx` 一样都是
+PAC 的寄存器类型与访问器，HAL 里没有裸指针读写。
 
 ## LP 核（LP CPU）
 
@@ -2492,10 +2489,9 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 | `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
 | `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
 
-寄存器定义一律来自 `esp32p4-pac`。LP mailbox 没有出现在厂商 SVD 里，按
-`emac.svd` 的做法补成片段 [`lp_mailbox.svd`](../lp_mailbox.svd)（由
-[`xtask/gen_lp_mailbox.py`](../xtask/gen_lp_mailbox.py) 生成），`cargo xtask gen-pac`
-合并后再生成 `LP_MB`；因此 `regs.rs` 已经删除，两侧共用一个 `Mailbox`。按引脚号索引的
+寄存器定义一律来自 `esp32p4-pac`。LP mailbox 没有出现在厂商寄存器表里，已补进
+`esp32p4.yaml`，`cargo xtask gen-pac` 生成 `LP_MB`；因此 `regs.rs` 已经删除，两侧
+共用一个 `Mailbox`。按引脚号索引的
 `PINn`/`FUNCn`/`PADn` PAC 只能逐个字段写出来（`PAD12` 甚至被生成成 `pad120`），
 所以这部分用基址加偏移访问，偏移由 `offset_of!` 对着 PAC 布局做编译期断言
 （mailbox 的 16 个消息寄存器同样如此）。

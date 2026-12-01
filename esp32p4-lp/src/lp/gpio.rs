@@ -38,7 +38,7 @@ const FUNC_IN_BASE: usize = 0x74;
 const FUNC_OUT_BASE: usize = 0xf4;
 /// Offset of `LP_IOMUX_PAD0`.
 const PAD_BASE: usize = 0x08;
-/// Offset of `LP_GPIO_IN`. The SVD leaves this register unnamed, so the PAC has
+/// Offset of `LP_GPIO_IN`. The register map leaves this register unnamed, so the PAC has
 /// no field for it; `PIN0` at 0x34 right after it anchors the offset.
 const IN_REG: usize = 0x30;
 

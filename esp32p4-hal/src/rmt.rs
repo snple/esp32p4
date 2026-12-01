@@ -68,7 +68,7 @@
 //!   gap without ever recording an edge; `RxChannel::configure` turns it off.
 //! - The last pulse of a burst is usually lost: the receiver is still counting
 //!   it when the idle gap ends the reception.
-//! - The reset SVD puts RMT at `0x500D_4000`, which the TRM marks as reserved;
+//! - The vendor register map puts RMT at `0x500D_4000`, which the TRM marks reserved;
 //!   the block is at `0x500A_2000`.
 
 use esp32p4_pac::{HP_SYS_CLKRST, RMT, rmt};
@@ -84,8 +84,8 @@ pub const PULSES_PER_BLOCK: usize = RAM_WORDS_PER_CHANNEL * 2;
 /// Bit of a transmit channel's `CHnCONF0` that puts the channel's RAM behind
 /// the GDMA interface.
 ///
-/// Only transmit channel 3 has it (TRM 58.3.2.6), and the PAC's SVD predates
-/// the field, so it is written by hand.
+/// Only transmit channel 3 has it (TRM 58.3.2.6), and the PAC's register map
+/// predates the field, so it is written by hand.
 const TX_DMA_ACCESS_EN: u32 = 1 << 25;
 
 /// The same switch for a receive channel, in `CHmCONF0`; only the fourth

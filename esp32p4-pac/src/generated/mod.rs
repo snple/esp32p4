@@ -1,6 +1,6 @@
 //! ESP32-P4 Hardware Register Definitions
 //!
-//! Auto-generated from esp32p4.svd - DO NOT EDIT MANUALLY
+//! Auto-generated from esp32p4.yaml - DO NOT EDIT MANUALLY
 
 #![allow(dead_code)]
 #![allow(non_camel_case_types)]

@@ -39,7 +39,7 @@ const SLOTS: usize = 32;
 
 static HANDLERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
-/// Status bits of `LP_INTR.STATUS` (SVD order) paired with their interrupt id.
+/// Status bits of `LP_INTR.STATUS` (register map order) paired with their interrupt id.
 const SOURCES: [(u32, u8); 8] = [
     (Status::LP_UART_INTR_ST, UART),
     (Status::LP_I2C_INTR_ST, I2C),

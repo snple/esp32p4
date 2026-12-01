@@ -1,7 +1,7 @@
 //! PSRAM controller bring-up (PSRAM MSPI0 / MSPI1).
 //!
-//! The PSRAM die sits on two dedicated MSPI controllers that the vendor SVD
-//! leaves out: `PSRAM_MSPI0` at `0x5008_E000` (called `SPI_MEM_S`/`SPIMEM2`/
+//! The PSRAM die sits on two dedicated MSPI controllers that the vendor
+//! register map leaves out: `PSRAM_MSPI0` at `0x5008_E000` (called `SPI_MEM_S`/`SPIMEM2`/
 //! `MEMSPI2` elsewhere) is the one that owns the AXI cache interface and the
 //! MMU, and `PSRAM_MSPI1` at `0x5008_F000` (`SPIMEM3`/`MEMSPI3`) is the small
 //! controller used for direct mode-register transactions. They are **not** the

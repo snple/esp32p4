@@ -13,7 +13,7 @@ use core::sync::atomic::AtomicBool;
 use esp32p4_pac::usb_wrap::RegisterBlock as UsbWrap;
 use esp32p4_pac::{GPIO, HP_SYS, HP_SYS_CLKRST, IO_MUX, LP_AON_CLKRST, LP_SYS};
 
-/// The USB PHY block, which is not part of the SVD.
+/// The USB PHY block, which is not part of the register map.
 const USBPHY_BASE: usize = 0x5009_c000;
 /// `USBPHY.FC_06`: line-state helpers used by the UTMI+ PHY.
 const USBPHY_FC_06: usize = 0x18;

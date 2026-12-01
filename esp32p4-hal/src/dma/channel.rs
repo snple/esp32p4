@@ -593,7 +593,8 @@ pub trait ReceiveChannel {
 
 /// Generates the register-level body of one transmit channel.
 ///
-/// The Tx channel-0 `OUT_CONF0` register is a stand-alone register in the SVD
+/// The Tx channel-0 `OUT_CONF0` register is a stand-alone register in the
+/// register map
 /// while channels 1 and 2 come from an array, so their field names differ by a
 /// trailing index; the accessor names are passed in instead of pasted.
 macro_rules! impl_tx_channel {

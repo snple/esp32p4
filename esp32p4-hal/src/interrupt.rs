@@ -136,7 +136,7 @@ pub const SOURCE_COUNT: u32 = 128;
 
 /// One input of the interrupt matrix.
 ///
-/// The vendor SVD only names 95 of the 128 sources (the Ethernet MAC's, for
+/// The register map only names 95 of the 128 sources (the Ethernet MAC's, for
 /// example, is missing), so the routing API takes this type rather than the
 /// [`Interrupt`] enum: every named source converts into it with `From`, and the
 /// gaps are available as constants or through [`Source::new`].
@@ -163,7 +163,7 @@ impl Source {
 
     /// Ethernet MAC (`SBD_INTR`), matrix index 92.
     ///
-    /// The MAC declares no interrupt in the vendor SVD, so there is no
+    /// The MAC declares no interrupt in the register map, so there is no
     /// `Interrupt` variant for it.
     pub const SBD: Self = Self(92);
 }

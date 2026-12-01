@@ -193,7 +193,7 @@ static MACHINE_SOFTWARE: [AtomicUsize; CORES] = [const { AtomicUsize::new(0) }; 
 const CLINT_BASE: usize = 0x2000_0000;
 /// `msip` inside the CLINT.
 const CLINT_MSIP: usize = 0x0000;
-/// Offset of the *other* core's CLINT window (`CLINT_OTHER_CORE` in the SVD).
+/// Offset of the *other* core's CLINT window (`CLINT_OTHER_CORE` in `esp32p4.yaml`).
 const CLINT_OTHER_CORE_OFFSET: usize = 0x1_0000;
 
 /// Handler of the machine timer interrupt, per core.

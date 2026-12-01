@@ -62,7 +62,7 @@ LP 镜像的约定：
 - `mtvec` 采用向量模式：异常跳到 `mtvec`，中断 ID `n` 跳到 `mtvec + 4*n`。
 - `mtvec` 基址需 256 字节对齐；`0x5010_8000` 满足。
 - LP 中断 ID 见 TRM 表 5.4-1。v1.3 手册与最新手册在 16（TRNG）和 29（LP_RTC）
-  上略有差异，因此向量表固定做满 32 项，按 SVD/实际外设填写，不依赖“17 还是 18
+  上略有差异，因此向量表固定做满 32 项，按寄存器表/实际外设填写，不依赖“17 还是 18
   个入口”的口径。
 - 支持的异常：指令访问错误、非法指令、断点、加载访问错误、原子非对齐、存储访问
   错误（TRM 表 5.4-2）。
@@ -110,7 +110,7 @@ Active 模式下建议把 `LP_FAST_CLK` 切到 XTAL 40 MHz，时序最好算；D
 | 中断 | `MB_LP_INTR` 直达 LP CPU（ID 26）；`MB_HP_INTR` 经 HP 中断矩阵（索引 4） |
 | 写语义 | 写任一消息寄存器会同时置位 LP 和 HP 的 raw 位，与写者无关 |
 | 时钟 | `MB_REG_CLK_EN`（偏移 `0x60`）；复位位在 `LP_AON_CLKRST.RST_EN_LP_MAILBOX` |
-| PAC | `esp32p4.svd` 没有该 peripheral，需要手写寄存器块（见 5.2） |
+| PAC | 已补进 `esp32p4.yaml`（见 5.2） |
 
 HP 侧中断矩阵里与 LP 相关的源：
 
@@ -215,8 +215,7 @@ MVP 不做运行时 ELF 解析。`xtask` 把 ELF 的 `SHF_ALLOC` 段按地址拍
 - LP 侧运行时：`_start`、向量表、trap、链接脚本、LP 内存布局。
 - LP 固件构建链：`riscv32imac-unknown-none-elf` 目标、扁平镜像、HP 镜像内嵌 LP 镜像。
 - HP 侧 `LpCore`：加载、启动、停止、唤醒源、异常/复位原因。
-- `LP_MAILBOX` PAC 块：SVD 没有，需要手写；建议放在 PAC 的非 `generated/` 目录，
-  标注「SVD 补齐后移入 generated」，或按 `emac.svd` 先例合并进 SVD。
+- `LP_MAILBOX` PAC 块：已补进 `esp32p4.yaml`，PAC 提供 `lp_mb`。
 - 跨核 ABI：共享状态、命令/应答索引、心跳与 fault 记录。
 - LP 外设与引脚模型：LP GPIO/IO MUX 是 LP UART/I2C/ADC 等的前置。
 - PMU 深睡/PAU：独立模式才需要。

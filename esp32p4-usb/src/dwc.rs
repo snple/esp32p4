@@ -1,6 +1,6 @@
 //! DesignWare Core (DWC) USB 2.0 OTG registers.
 //!
-//! The DWC register map is not part of the chip's SVD (the IP vendor keeps the
+//! The DWC register map is not part of the chip's register map (the IP vendor keeps the
 //! detailed description under NDA), so it cannot be generated into
 //! [`esp32p4_pac`]. The layout below is written by hand from the register
 //! structures used by ESP-IDF (`soc/usb_dwc_struct.h`), limited to the registers
