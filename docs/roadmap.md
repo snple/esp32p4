@@ -51,7 +51,7 @@
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；MMC 8 位、卡检测/写保护引脚这两项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成；UHS-I 见[第 6 节](#6-非目标)） |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `pmu` | 唤醒后回不来（状态机能进出 `HP_SLEEP`，但 CPU 起不来）。模块已落地：`HP_SLEEP`/`LP_SLEEP` 状态寄存器、**`HP_ACTIVE` 返回态配置**、唤醒源位图、RTC 定时器与 LP 引脚唤醒、唤醒/拒绝原因解码、入睡前切 XTAL、唤醒后恢复 `regi2c` 与 CPLL/SPLL、`#[ramfunc]` 的 `request_sleep`。已上板确认：RTC 定时器按 LP 慢钟计数、比较器 0 准时命中；LP 核镜像在睡眠期间采样确认状态机走完 `HP_ACTIVE -> HP_SWITCH -> HP_SLEEP` 并回到 `HP_ACTIVE`，定时器唤醒确实到达 PMU（`SLP_WAKEUP_STATUS0`=TAR0、`INT_RAW` bit31）；**但不启动 LP 核时该状态位根本不置位，CPU 卡在等待循环**。已修：`HP_ACTIVE` 的 `ICG_SYS_CLOCK_EN`/`XPD_PLL` 原来是复位值（根时钟关闭、PLL 断电）。已排除：XTAL 开关、`LP_FAST_CLK` 切 RC_FAST 与强制门控、LP 中断矩阵时钟、保 PLL、LDO vs DCDC、管脚保持、时钟不门控、最小睡眠保护。下一步：二分 LP 核 bring-up（唯一走出等待循环的配置），或用 ESP-IDF 构建做寄存器对比 | 需要 LP 核观察者 + 二分；或 ESP-IDF 构建对比 |
+| `pmu` | 已打通（浅睡，ESP32-P4 v3.2 上验证）。`HP_SLEEP`/`LP_SLEEP` 状态配置、**`HP_ACTIVE` 返回态配置**、唤醒源位图（RTC 定时器 TAR0/TAR1、LP 引脚）、唤醒/拒绝原因解码、入睡前切 XTAL、唤醒后按 `regi2c -> SPLL/CPLL -> ROOT_CLK` 顺序恢复、`#[ramfunc]` 的 `request_sleep`。关键坑：`SLP_WAKEUP_CNTL1.SLP_REJECT_EN` 必须为 1（否则唤醒源不被采样）；`HP_ACTIVE` 返回态不能留复位值（否则根时钟关、PLL 断电）。`deep_sleep` 共用入睡代码，唤醒为复位而非恢复，尚未上板验证（需要 PAU/retention） | 深睡验证 + PAU retention |
 | `usb` | 主机侧等时传输：驱动与示例已写（`IsoPipe`、`HCCHAR.EPTYPE_ISO`、按帧对齐），**待上板验证** | 需要一台带等时端点的设备（UAC 声卡/麦克风、UVC 摄像头）。设备侧等时已可用并验证过：UAC 2.0 声卡实测不丢包，但服务间隔不能小于 1 ms——核每 2 个微帧才收 1 包，125/250 µs 实测掉到一半/七成 |
 
 ### 2.2 完全没有驱动
@@ -66,7 +66,8 @@
 | ~~LP ADC~~ | `LP_ADC` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/adc.rs)）：one-shot 与阈值监视唤醒（绝对/变化量），eFuse 初始码经 LP 侧 `regi2c` 写入；v3.2 上双向唤醒中断与解除监视通过，见 `lp_adc` 示例 |
 | LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
-| 睡眠寄存器备份 | `PAU` | — |
+| ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
+| 睡眠寄存器备份 | `PAU` | 深睡若要“原地恢复”而不是复位，需要它 |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
 | VAD（语音活动检测） | `LP_I2S0`（VAD 寄存器） | 属语音处理，不在图形图像排除范围内 |
 

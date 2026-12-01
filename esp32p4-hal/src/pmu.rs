@@ -70,49 +70,44 @@
 //!
 //! # Status
 //!
-//! **A sleep still does not come back on the v3.2 board.** The failure is the
-//! last step of the way out, and it is now measured rather than guessed:
+//! Light sleep works on the ESP32-P4 v3.2 board: a 100 ms timed sleep comes
+//! back with `RTC_TIMER` comparator 0 as the cause, repeatedly, and with the
+//! crystal and PLLs powered down as well as with them left up. Three things the
+//! state machine needs are easy to get wrong, and each of them on its own is
+//! enough to leave the core stopped:
 //!
-//! - the RTC timer counts at the LP slow clock (11 390 ticks per 100 ms, about
-//!   113.9 kHz on the RC oscillator) and [`Pmu::wakeup_timer`] arms comparator
-//!   0, which fires on time (a 50 ms alarm matched after 59.7 ms when polled);
-//! - the state machine does enter `HP_SLEEP`. An LP image sampling
-//!   `PMU_MAIN_STATE` while the HP domain sleeps saw `HP_ACTIVE ->
-//!   HP_SWITCH -> HP_SLEEP`, saw the timer wake-up land
-//!   (`PMU_SLP_WAKEUP_STATUS0` = `TAR0`, `PMU_INT_RAW` bit 31), and saw the
-//!   machine return to `HP_ACTIVE`;
-//! - without that image the wake-up bit never even sets: markers written from
-//!   the wake path never reach LP SRAM, so the core never leaves the wait loop.
-//!   The image's bring-up is the difference — it opens the LP clock gates,
-//!   points `LP_FAST_CLK` at a source it forces through, and opens the LP
-//!   interrupt matrix's clock gate. Repeating those three from the driver did
-//!   not reproduce the effect, so the remaining difference is inside the LP
-//!   core bring-up (`LP_CPU_PWR0`/`LP_CPU_PWR2`, `HP_TRIGGER_LP`) and has not
-//!   been bisected yet;
-//! - after a sleep that does not return, the pads stay in their sleep
-//!   configuration: `PAD_SLP_SEL` is not cleared, so the USB Serial/JTAG console
-//!   — and every later boot — is mute until the board is power-cycled.
+//! 1. **`PMU_SLP_WAKEUP_CNTL1.SLP_REJECT_EN` has to be set**, even though
+//!    nothing is allowed to refuse the sleep. With it clear the machine still
+//!    enters `HP_SLEEP` — the core stops, the low-power domain keeps running,
+//!    the watchdog still resets the chip — but no wake-up source is sampled at
+//!    all: `PMU_INT_RAW`'s wake-up bit never sets. ESP-IDF writes this bit
+//!    unconditionally in `pmu_ll_hp_set_reject_enable`.
+//! 2. **The state the machine returns to has to be programmed.**
+//!    `PMU_HP_ACTIVE` comes out of reset with `ICG_SYS_CLOCK_EN` clear (that is
+//!    `ROOT_CLK` disabled), the PLLs powered down, the bias generator off and
+//!    the DC-DC feedback path in LDO mode; the bootloader leaves them that way.
+//!    A wake applies that configuration again, so it has to describe the state
+//!    the chip actually runs in. [`Pmu::new`] writes it.
+//! 3. **The way out has an order.** The sleep powers the analog bus master and
+//!    the PLLs down, and the PLL dividers live behind that bus, so the master
+//!    comes back first, then the system and CPU PLLs are reprogrammed and
+//!    recalibrated, and only then is `ROOT_CLK` switched onto the CPU's PLL.
+//!    The CPU itself has to run from the crystal before the request goes out,
+//!    for the same reason in reverse.
 //!
-//! One real defect was found and fixed on the way. The `PMU_HP_ACTIVE`
-//! registers, which the state machine applies again when it comes back, are at
-//! their reset values after a boot: `ICG_SYS_CLOCK_EN` = 0, which disables
-//! `ROOT_CLK`, and `XPD_PLL` = 0, which leaves the PLLs powered down. Nothing
-//! else wrote them — not the bootloader, not this driver — so a wake would
-//! return into a state with no CPU clock. [`Pmu::new`] now programs them. The
-//! rest of the way out follows ESP-IDF: run from the crystal before the
-//! request, and after the wake re-initialise the analog bus master, bring the
-//! system and CPU PLLs back, and only then select the CPU's source again.
+//! What is *not* needed, all measured: keeping the crystal powered, moving
+//! `LP_FAST_CLK` to the RC oscillator, forcing the LP clock gates open, opening
+//! the LP interrupt matrix's gate, keeping the PLLs powered, holding the pads,
+//! leaving the CPU and functional clocks ungated, and turning the minimum-sleep
+//! protection off.
 //!
-//! Eliminated one at a time, each with no effect on the outcome: keeping the
-//! crystal powered, powering it down and moving `LP_FAST_CLK` to the RC
-//! oscillator, forcing both LP clock gates open, opening the LP interrupt
-//! matrix's gate, keeping the PLLs powered, feeding the HP domains from the
-//! on-chip regulator instead of the DC-DC converter, holding or not holding the
-//! pads, leaving the CPU and functional clocks running, and turning the
-//! minimum-sleep protection off.
-//!
-//! The next step is to bisect the LP core bring-up against a clean sleep: it is
-//! the only configuration that ever got past the wait loop.
+//! Two practical notes: the USB Serial/JTAG console re-enumerates across a
+//! sleep, so a host has to reopen the port, and its writes are dropped while no
+//! host is attached, so a log printed straight after a reset is lost unless the
+//! program waits first. Deep sleep ([`Pmu::deep_sleep`]) shares the entry code
+//! but has not been verified on the board; a wake there restarts the chip
+//! rather than resuming it, which is what needs the `PAU` engine on the
+//! roadmap.
 
 use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER, PMU,
@@ -403,6 +398,16 @@ impl<'d> Pmu<'d> {
         block
             .hp_active_xtal
             .write_bits(pmu::HpActiveXtal::HP_ACTIVE_XPD_XTAL);
+        // The analog operating point belongs to that state too: its reset value
+        // has the bias generator off and puts the DC-DC feedback path in LDO
+        // mode, so a wake would return to a different supply than the one the
+        // core was running from.
+        block.hp_active_bias.modify_bits(|v| {
+            (v & !(pmu::HpActiveBias::HP_ACTIVE_DCM_MODE_MASK
+                | pmu::HpActiveBias::HP_ACTIVE_XPD_BIAS))
+                | (1 << pmu::HpActiveBias::HP_ACTIVE_DCM_MODE_OFFSET)
+                | pmu::HpActiveBias::HP_ACTIVE_XPD_BIAS
+        });
 
         Self {
             pmu,
@@ -939,9 +944,13 @@ impl<'d> Pmu<'d> {
     /// Programs the wake-up mask and clears what an earlier sleep left behind.
     fn arm(&self, sources: Wakeup) {
         let pmu = &self.pmu;
-        // Sleep rejection stays off: it is a second mechanism with its own
-        // per-peripheral configuration, and none of that is armed here.
-        pmu.slp_wakeup_cntl1.write_bits(0);
+        // `PMU_SLP_REJECT_EN` is set even though nothing may refuse the sleep.
+        // ESP-IDF's `pmu_ll_hp_set_reject_enable` does the same unconditionally,
+        // and it is not optional: with this bit clear the state machine still
+        // enters `HP_SLEEP` but no wake-up source is ever sampled, so the core
+        // never comes back.
+        pmu.slp_wakeup_cntl1
+            .write_bits(pmu::SlpWakeupCntl1::SLP_REJECT_EN);
         pmu.slp_wakeup_cntl2
             .write_bits(sources.bits() & pmu::SlpWakeupCntl2::WAKEUP_ENA_MASK);
         pmu.hp_int_clr.write_bits(u32::MAX);

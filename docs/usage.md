@@ -21,7 +21,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
-| `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后发一次睡眠请求并用 LP SRAM 记录走到了哪一步（睡眠进入尚未通，见 [低功耗管理](#低功耗管理pmu)） |
+| `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -2332,36 +2332,33 @@ assert!(cause.contains(Wakeup::TIMER0));
   要看“上一轮跑到哪一步”只有两个办法：LP SRAM 里留标记（HP 直接读写，需先打开
   `CK_EN_LP_RAM` 并释放其复位），或者靠复位后重新打印。
 
-### 当前状态
+### 上板结论
 
-**唤醒后回不来**，而且范围已经量到"最后一步"：
+**浅睡已打通**（ESP32-P4 v3.2）：100 ms 定时唤醒稳定返回，唤醒原因是 `RTC_TIMER` 比较器 0；
+XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验证了唤醒后的时钟恢复）。
 
-- RTC 定时器按 LP 慢钟计数（100 ms 约 11390 tick），`wakeup_timer` 装的比较器 0
-  准时命中；
-- 状态机确实进入 `HP_SLEEP`：一个跑在 LP 核上、在 HP 睡眠期间采样的镜像看到
-  `HP_ACTIVE -> HP_SWITCH -> HP_SLEEP`，看到定时器唤醒到达 PMU
-  （`SLP_WAKEUP_STATUS0` = `TAR0`、`PMU_INT_RAW` bit31 置位），也看到状态机回到
-  `HP_ACTIVE`；
-- **不启动那个镜像时，连唤醒状态位都不会置起来**：从唤醒路径写进 LP SRAM 的标记
-  从来没出现过，说明核一直卡在等待循环里。那个镜像的 bring-up 就是差别所在——它
-  会打开 LP 时钟门控、把 `LP_FAST_CLK` 指向被强制打开的源、并且打开 LP 中断矩阵的
-  时钟门控。把这三件事照搬到驱动里并没有复现效果，剩下的差别在 LP 核 bring-up 内部
-  （`LP_CPU_PWR0`/`LP_CPU_PWR2`、`HP_TRIGGER_LP`），还没二分出来；
-- 睡眠失败后 pads 会**留在睡眠配置**（`PAD_SLP_SEL` 没被清），所以 USB Serial/JTAG
-  控制台和之后每次启动都是哑的，必须断电重上电。
+实测踩过的三个坑，每一个单独都足以让 CPU 停在睡眠里：
 
-顺带修掉一个真实缺陷：状态机返回时重新应用的 `PMU_HP_ACTIVE` 寄存器在启动后是**复位
-值**——`ICG_SYS_CLOCK_EN = 0`（等于关掉 `ROOT_CLK`）、`XPD_PLL = 0`（PLL 断电）。
-bootloader 和驱动都没写过它们，所以即使状态机回来，CPU 也拿不到时钟。现在 `Pmu::new`
-会把这组"返回态"配置写好。其余部分按 ESP-IDF 的顺序补齐：入睡前把 CPU 切到 XTAL；
-唤醒后先恢复 `regi2c` 模拟总线主控，再把 SPLL/CPLL 重新上电，最后才切 `ROOT_CLK`。
+1. **`PMU_SLP_WAKEUP_CNTL1.SLP_REJECT_EN` 必须置 1**，即使没有任何源被允许拒绝睡眠。
+   这一位为 0 时状态机照样进入 `HP_SLEEP`（CPU 停住、LP 域还活着、看门狗还能复位），
+   但**唤醒源根本不被采样**——`PMU_INT_RAW` 的 wakeup 位永远不置。IDF 的
+   `pmu_ll_hp_set_reject_enable()` 是无条件写 1 的。
+2. **"返回态"必须配置**：`PMU_HP_ACTIVE` 复位值是 `ICG_SYS_CLOCK_EN=0`（关 `ROOT_CLK`）、
+   `XPD_PLL=0`（PLL 断电）、`xpd_bias=0`、`dcm_mode=0`（DCDC 被切成 LDO 模式），
+   bootloader 也没写过。唤醒时状态机重新应用这套配置，所以它必须描述"当前真正运行的
+   状态"——`Pmu::new` 现在会写好。
+3. **出入睡眠有顺序**：睡眠会断掉模拟总线主控（regi2c）和 PLL，而 PLL 分频寄存器在
+   模拟总线上，所以唤醒后要**先恢复 regi2c，再重配并重新校准 SPLL/CPLL，最后才把
+   `ROOT_CLK` 切回 CPLL**；入睡前则相反，先把 CPU 切到 XTAL。
 
-已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST、
-强制打开两路 LP 时钟门控、打开 LP 中断矩阵时钟、睡眠期间保持 PLL 供电、HP 域改由片内
-LDO 而非外部 DCDC 供电、管脚保持活动 / 切到睡眠配置、CPU 与功能时钟不门控、关掉最小
-睡眠保护。
+不需要做的（都试过、结果一样）：保持 XTAL 供电、`LP_FAST_CLK` 切 RC_FAST、强制 LP 时钟
+门控、打开 LP 中断矩阵时钟、睡眠期间保 PLL、管脚保持、CPU/功能时钟不门控、关最小睡眠
+保护。
 
-下一步：拿 LP 核 bring-up 与干净入睡做二分——它是唯一曾经走出等待循环的配置。
+两个实用注意点：USB Serial/JTAG 控制台在睡眠后会重新枚举（主机要重新打开串口），
+而且主机没打开时 `write` 会丢数据（所以复位后立刻打印的日志会丢，要先等一会儿）；
+`Pmu::deep_sleep` 共用这套入睡代码，但尚未上板验证——它的唤醒是复位芯片而不是原地恢复，
+那部分要等 PAU。
 
 ## 定时器
 
