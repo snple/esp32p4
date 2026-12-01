@@ -2334,30 +2334,34 @@ assert!(cause.contains(Wakeup::TIMER0));
 
 ### 当前状态
 
-**唤醒后 HP 核不恢复执行**，这是目前唯一没打通的一步。前面每一步都用板子上的测量确认过：
+**唤醒后回不来**，而且范围已经量到"最后一步"：
 
-- RTC 定时器按 LP 慢钟计数，`wakeup_timer` 装的比较器 0 准时命中；
-- 写 `SLEEP_REQ` 之后状态机确实进入睡眠：用一个跑在 LP 核上的镜像（在 HP 睡眠期间不
-  断采样）看到 `PMU_MAIN_STATE` 走 `HP_ACTIVE → HP_SWITCH → HP_SLEEP`；
-- 定时器唤醒**确实到了 PMU**：同一个镜像看到 `PMU_SLP_WAKEUP_STATUS0` 变成 `TAR0`、
-  `PMU_INT_RAW` 的 bit31 置位，状态机也回到 `HP_ACTIVE`（`LAST_ST` = `HP_SLEEP`）；
-- 在"LP 核同时在跑"的那次配置里，HP 核还恢复到了本驱动自己的唤醒后代码（用 LP SRAM
-  标记验证）；而不跑 LP 核时它一步都不走，管脚留在睡眠配置里，所以 USB 控制台会彻底
-  消失。
+- RTC 定时器按 LP 慢钟计数（100 ms 约 11390 tick），`wakeup_timer` 装的比较器 0
+  准时命中；
+- 状态机确实进入 `HP_SLEEP`：一个跑在 LP 核上、在 HP 睡眠期间采样的镜像看到
+  `HP_ACTIVE -> HP_SWITCH -> HP_SLEEP`，看到定时器唤醒到达 PMU
+  （`SLP_WAKEUP_STATUS0` = `TAR0`、`PMU_INT_RAW` bit31 置位），也看到状态机回到
+  `HP_ACTIVE`；
+- **不启动那个镜像时，连唤醒状态位都不会置起来**：从唤醒路径写进 LP SRAM 的标记
+  从来没出现过，说明核一直卡在等待循环里。那个镜像的 bring-up 就是差别所在——它
+  会打开 LP 时钟门控、把 `LP_FAST_CLK` 指向被强制打开的源、并且打开 LP 中断矩阵的
+  时钟门控。把这三件事照搬到驱动里并没有复现效果，剩下的差别在 LP 核 bring-up 内部
+  （`LP_CPU_PWR0`/`LP_CPU_PWR2`、`HP_TRIGGER_LP`），还没二分出来；
+- 睡眠失败后 pads 会**留在睡眠配置**（`PAD_SLP_SEL` 没被清），所以 USB Serial/JTAG
+  控制台和之后每次启动都是哑的，必须断电重上电。
 
-已实现的、来自 ESP-IDF `esp_sleep_start`/`pmu_sleep_finish` 的必要步骤：入睡前把 CPU
-时钟源切到 XTAL 并把 cpu/mem/sys/apb 分频都设成 1；唤醒后先恢复 `regi2c`（模拟总线）
-主控，再把 CPLL/SPLL 重新上电校准，最后才把 `ROOT_CLK` 切回去。这些改动没有改变结果，
-但缺了它们即使醒了也会死在恢复时钟那一步。
+顺带修掉一个真实缺陷：状态机返回时重新应用的 `PMU_HP_ACTIVE` 寄存器在启动后是**复位
+值**——`ICG_SYS_CLOCK_EN = 0`（等于关掉 `ROOT_CLK`）、`XPD_PLL = 0`（PLL 断电）。
+bootloader 和驱动都没写过它们，所以即使状态机回来，CPU 也拿不到时钟。现在 `Pmu::new`
+会把这组"返回态"配置写好。其余部分按 ESP-IDF 的顺序补齐：入睡前把 CPU 切到 XTAL；
+唤醒后先恢复 `regi2c` 模拟总线主控，再把 SPLL/CPLL 重新上电，最后才切 `ROOT_CLK`。
 
-已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST
-（含强制打开它的 LP 时钟门控）、睡眠期间保持 PLL 供电、HP 域改
-由片内 LDO 而非外部 DCDC 供电、管脚保持活动 / 切到睡眠配置、CPU 与功能时钟不门控、关掉
-最小睡眠保护。
+已经逐一排除、结果都一样的配置：XTAL 保持供电 / 断掉并让 `LP_FAST_CLK` 切到 RC_FAST、
+强制打开两路 LP 时钟门控、打开 LP 中断矩阵时钟、睡眠期间保持 PLL 供电、HP 域改由片内
+LDO 而非外部 DCDC 供电、管脚保持活动 / 切到睡眠配置、CPU 与功能时钟不门控、关掉最小
+睡眠保护。
 
-下一步的两条路：一是把"LP 核已启动"那套配置（它会打开 LP 时钟门控并把 `LP_FAST_CLK` 指
-向 RC_FAST）与干净入睡做严格对照和二分；二是在同一块板子上跑通 ESP-IDF 的浅睡，做寄存器
-级对比。`light_sleep` 示例保留了前面这些测量（定时器、比较器、一次睡眠），可以用来复现。
+下一步：拿 LP 核 bring-up 与干净入睡做二分——它是唯一曾经走出等待循环的配置。
 
 ## 定时器
 

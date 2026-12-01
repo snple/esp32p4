@@ -70,45 +70,49 @@
 //!
 //! # Status
 //!
-//! **A sleep still does not come back on the v3.2 board.** What is left is the
-//! last step — the HP core does not resume — and everything before it has been
-//! measured:
+//! **A sleep still does not come back on the v3.2 board.** The failure is the
+//! last step of the way out, and it is now measured rather than guessed:
 //!
-//! - the RTC timer counts at the LP slow clock (11 360 ticks per 100 ms, about
-//!   113.6 kHz on the RC oscillator) and [`Pmu::wakeup_timer`] arms comparator
-//!   0, which fires on time (a 50 ms alarm matched after 59.8 ms when polled);
-//! - raising the request does put the state machine to sleep. An LP image that
-//!   samples `PMU_MAIN_STATE` while the HP domain sleeps saw it go
-//!   `HP_ACTIVE -> HP_SWITCH -> HP_SLEEP`;
-//! - the timer wake-up does reach the PMU. That image also saw
-//!   `PMU_SLP_WAKEUP_STATUS0` become `TAR0`, `PMU_INT_RAW` bit 31 set, and the
-//!   state machine back in `HP_ACTIVE` with `LAST_ST` = `HP_SLEEP`;
-//! - with the LP image loaded, the HP core resumed far enough to reach this
-//!   driver's own post-wake code (a marker written from [`Pmu::light_sleep`]).
-//!   Without it, the core never gets that far and the pads stay in their sleep
-//!   configuration, which is why the USB console disappears for good.
+//! - the RTC timer counts at the LP slow clock (11 390 ticks per 100 ms, about
+//!   113.9 kHz on the RC oscillator) and [`Pmu::wakeup_timer`] arms comparator
+//!   0, which fires on time (a 50 ms alarm matched after 59.7 ms when polled);
+//! - the state machine does enter `HP_SLEEP`. An LP image sampling
+//!   `PMU_MAIN_STATE` while the HP domain sleeps saw `HP_ACTIVE ->
+//!   HP_SWITCH -> HP_SLEEP`, saw the timer wake-up land
+//!   (`PMU_SLP_WAKEUP_STATUS0` = `TAR0`, `PMU_INT_RAW` bit 31), and saw the
+//!   machine return to `HP_ACTIVE`;
+//! - without that image the wake-up bit never even sets: markers written from
+//!   the wake path never reach LP SRAM, so the core never leaves the wait loop.
+//!   The image's bring-up is the difference — it opens the LP clock gates,
+//!   points `LP_FAST_CLK` at a source it forces through, and opens the LP
+//!   interrupt matrix's clock gate. Repeating those three from the driver did
+//!   not reproduce the effect, so the remaining difference is inside the LP
+//!   core bring-up (`LP_CPU_PWR0`/`LP_CPU_PWR2`, `HP_TRIGGER_LP`) and has not
+//!   been bisected yet;
+//! - after a sleep that does not return, the pads stay in their sleep
+//!   configuration: `PAD_SLP_SEL` is not cleared, so the USB Serial/JTAG console
+//!   — and every later boot — is mute until the board is power-cycled.
 //!
-//! So the state machine, the wake-up source and the low-power domain all work;
-//! what remains is why the core does not start again. The steps ESP-IDF takes
-//! around the request are implemented here and did not change the outcome:
-//! switching the CPU to the crystal (and every divider to 1) before the request,
-//! re-initialising the analog bus master after the wake, and powering the
-//! crystal and system PLLs back up before `ROOT_CLK` is switched onto them.
+//! One real defect was found and fixed on the way. The `PMU_HP_ACTIVE`
+//! registers, which the state machine applies again when it comes back, are at
+//! their reset values after a boot: `ICG_SYS_CLOCK_EN` = 0, which disables
+//! `ROOT_CLK`, and `XPD_PLL` = 0, which leaves the PLLs powered down. Nothing
+//! else wrote them — not the bootloader, not this driver — so a wake would
+//! return into a state with no CPU clock. [`Pmu::new`] now programs them. The
+//! rest of the way out follows ESP-IDF: run from the crystal before the
+//! request, and after the wake re-initialise the analog bus master, bring the
+//! system and CPU PLLs back, and only then select the CPU's source again.
 //!
 //! Eliminated one at a time, each with no effect on the outcome: keeping the
-//! crystal powered (with the `SLP_MEM_DBIAS[3]` bit that keeps the flash's LDO
-//! channel on), powering it down and moving `LP_FAST_CLK` to the RC oscillator
-//! with or without forcing its LP clock gate open, keeping the PLLs powered,
-//! feeding the HP domains from the on-chip regulator instead of the DC-DC
-//! converter, holding or not holding the pads,
-//! leaving the CPU and functional clocks running, and turning the
+//! crystal powered, powering it down and moving `LP_FAST_CLK` to the RC
+//! oscillator, forcing both LP clock gates open, opening the LP interrupt
+//! matrix's gate, keeping the PLLs powered, feeding the HP domains from the
+//! on-chip regulator instead of the DC-DC converter, holding or not holding the
+//! pads, leaving the CPU and functional clocks running, and turning the
 //! minimum-sleep protection off.
 //!
-//! The one configuration that got further ran an LP image. That difference is
-//! the thread to pull: the image's bring-up opens the LP clock gates and points
-//! `LP_FAST_CLK` at the RC oscillator, which no other attempt combined with a
-//! *clean* sleep entry. A next attempt should reproduce exactly that pair and
-//! then bisect from there.
+//! The next step is to bisect the LP core bring-up against a clean sleep: it is
+//! the only configuration that ever got past the wait loop.
 
 use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER, PMU,
@@ -377,6 +381,28 @@ impl<'d> Pmu<'d> {
         timer
             .date
             .modify_bits(|v| v | esp32p4_pac::lp_timer::Date::CLK_EN);
+
+        // The state machine applies the `HP_ACTIVE` configuration again when it
+        // comes back, so that configuration has to describe the state the chip
+        // runs in: root clock enabled, every functional clock on, the PLLs
+        // powered, nothing stalled. Its reset value does not — `ICG_SYS_CLOCK_EN`
+        // and `XPD_PLL` both come up 0 — and the bootloader is not guaranteed to
+        // have written it, so a wake would return to a state with no clock.
+        let block = &pmu;
+        block.hp_active_dig_power.write_bits(0);
+        block.hp_active_icg_hp_func.write_bits(u32::MAX);
+        block.hp_active_icg_hp_apb.write_bits(u32::MAX);
+        block.hp_active_hp_sys_cntl.write_bits(0);
+        block.hp_active_hp_ck_power.write_bits(
+            pmu::HpActiveHpCkPower::HP_ACTIVE_XPD_PLL_MASK
+                | pmu::HpActiveHpCkPower::HP_ACTIVE_XPD_PLL_I2C_MASK,
+        );
+        block
+            .hp_active_sysclk
+            .write_bits(pmu::HpActiveSysclk::HP_ACTIVE_ICG_SYS_CLOCK_EN);
+        block
+            .hp_active_xtal
+            .write_bits(pmu::HpActiveXtal::HP_ACTIVE_XPD_XTAL);
 
         Self {
             pmu,
