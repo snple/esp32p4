@@ -33,10 +33,14 @@
 //!
 //! # Scope
 //!
-//! The low-power-core side of the wake-up path is not modelled; the monitor's
-//! interrupt and its ETM event are.
+//! This is the HP-core view. The same monitor can wake the LP core instead, in
+//! which case the LP crate's `lp::tsens` driver owns the sensor; the two must
+//! not run at the same time.
 
-use esp32p4_pac::{LP_PERI, LP_TSENS};
+use esp32p4_pac::{
+    LP_PERI, LP_TSENS,
+    lp_tsens::{IntEnaW1tc, IntEnaW1ts},
+};
 
 use crate::regi2c;
 
@@ -316,11 +320,18 @@ impl TemperatureSensor {
     ///
     /// The interrupt line itself is `LP_TSENS_INTR` in the interrupt matrix;
     /// this only unmasks the sensor's own contribution.
+    ///
+    /// `LP_TSENS_INT_ENA` is write-1-to-clear (TRM register 64.5), so a plain
+    /// read-modify-write would clear the bit it meant to set: the writes go
+    /// through the `W1TS`/`W1TC` views instead.
     pub fn enable_interrupt(&self, enable: bool) {
+        let regs = self.regs();
         if enable {
-            self.regs().int_ena.set_cocpu_tsens_wake_int_ena();
+            regs.int_ena_w1ts
+                .write_bits(IntEnaW1ts::COCPU_TSENS_WAKE_INT_ENA_W1TS);
         } else {
-            self.regs().int_ena.clr_cocpu_tsens_wake_int_ena();
+            regs.int_ena_w1tc
+                .write_bits(IntEnaW1tc::COCPU_TSENS_WAKE_INT_ENA_W1TC);
         }
     }
 }

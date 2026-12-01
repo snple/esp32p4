@@ -327,3 +327,8 @@ required-features = ["defmt"]
 name = "lp_adc"
 path = "src/lp_adc.rs"
 required-features = ["defmt"]
+
+[[bin]]
+name = "lp_tsens"
+path = "src/lp_tsens.rs"
+required-features = ["defmt"]

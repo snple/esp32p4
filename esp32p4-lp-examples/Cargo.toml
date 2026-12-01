@@ -36,6 +36,10 @@ path = "src/lp_peripherals.rs"
 name = "lp_adc"
 path = "src/lp_adc.rs"
 
+[[bin]]
+name = "lp_tsens"
+path = "src/lp_tsens.rs"
+
 [dependencies]
 esp32p4-lp = { path = "../esp32p4-lp" }
 

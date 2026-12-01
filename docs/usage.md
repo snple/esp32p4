@@ -20,6 +20,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
+| `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -1628,8 +1629,38 @@ loop {
 - **`OverLimit` 事件正常**：接 `EtmTask::Set(pin)` 后，连续监测一越界引脚就抬起来，
   中断也同时 latched，两者是同一个触发源。
 
-示例 [`tsens_etm`](../esp32p4-examples/src/tsens_etm.rs) 把任务与事件两个方向都跑一遍；
-LP 核唤醒路径（`LP_TSENS_INTR` 送到 LP 核）还没做，见 [roadmap](roadmap.md)。
+示例 [`tsens_etm`](../esp32p4-examples/src/tsens_etm.rs) 把任务与事件两个方向都跑一遍。
+
+### LP 核的唤醒路径
+
+同一个监测窗口也能直接叫醒 LP 核：[`esp32p4-lp`](../esp32p4-lp/src/lp/tsens.rs) 的
+`LpTsens` 在 LP 侧配置采样率、阈值、绝对/变化量模式和中断，中断 ID 是 21
+（`interrupt::TSENS`，对应 `LP_INTR.STATUS` 的 `LP_TSENS_INTR_ST`），handler 里用
+`monitoring_reason()` 读越界方向、`clear_interrupt()` 清标志。
+
+```rust
+let mut sensor = LpTsens::new();
+sensor.set_range(Range::Normal);
+interrupt::register(interrupt::TSENS, on_limit);
+interrupt::enable(interrupt::TSENS);
+interrupt::enable_global();
+sensor.set_thresholds(0xff, 0);       // 任何读数都越界
+sensor.enable_monitoring(true);
+sensor.enable_interrupt(true);
+sensor.enable_sampling(true);
+```
+
+两个寄存器事实：
+
+- **`LP_TSENS_INT_ENA` 是写 1 清零**（TRM 64.5）。HAL 原来的 `enable_interrupt` 用
+  读-改-写，等于把刚打开的使能位清掉；现在 HP 与 LP 两侧都改走 `INT_ENA_W1TS` /
+  `INT_ENA_W1TC`。
+- **`CTRL.INT_EN` 与 `CTRL.WAKEUP_MASK` 手册没有说明**，实测把它们清零后中断照常到达
+  LP 核，所以驱动不去动这两位。
+
+`lp_tsens` 示例在 v3.2 上通过：`Normal` 档读回 raw 108（26.8 °C），窗口设成
+`0xff..=0` 后收到 20 次唤醒且全部报“超上限”，清标志后把窗口放宽到 `0..=0xff`，
+采样仍在运行（`SAMPLE_EN` 为 1）但计数停在 20；解除中断后再读 `INT_ENA` 回到 0。
 
 ## LED PWM（LEDC）
 
@@ -2489,6 +2520,7 @@ defmt::info!("{} {:?}", shared.heartbeat(), lp.status());
 | `timer` | LP TIMER：48 位计数器与比较器 0 中断 |
 | `wdt` | LP 看门狗：四阶段，阶段 0 配置为中断 |
 | `adc` | LP ADC：`LpAdc` 的 one-shot（`start`/`is_done`/`read_result`、`read_raw`）与阈值监视器（绝对/变化量、按速率自动采样、唤醒中断） |
+| `tsens` | LP 温度传感器：`LpTsens` 的五档量程、读数换算、自动监测与唤醒中断 |
 | `regi2c` | 模拟 I2C 主机的 LP 侧最小实现：只够读写 SAR ADC 的 trim 寄存器 |
 | `clock` | 读回 LP 快速时钟与 `LP_PERI_CLK`，并打开外设所属的衍生时钟 |
 

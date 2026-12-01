@@ -79,6 +79,24 @@ pub fn enable() {
     mst().clk160m.set_clk_i2c_mst_sel_160m();
 }
 
+/// Powers the analogue I2C bus the SAR ADC and the temperature sensor share.
+///
+/// The sequence is the one the HP `regi2c` module uses: reset the bus, power
+/// it, then release the reset. Safe to repeat.
+pub fn power_sar_analogue() {
+    // SAFETY: a fixed MMIO block; the handle is a view, not an owner.
+    let pmu = unsafe { &*esp32p4_pac::PMU::PTR };
+    pmu.rf_pwc.clr_perif_i2c_rstb();
+    for _ in 0..200 {
+        core::hint::spin_loop();
+    }
+    pmu.rf_pwc.set_xpd_perif_i2c();
+    for _ in 0..200 {
+        core::hint::spin_loop();
+    }
+    pmu.rf_pwc.set_perif_i2c_rstb();
+}
+
 /// Writes `value` to register `addr` of the SAR ADC analog block.
 ///
 /// # Panics

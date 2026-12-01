@@ -25,6 +25,8 @@ pub const I2C: u8 = 17;
 pub const GPIO: u8 = 18;
 /// LP CPU interrupt id of the ADC.
 pub const ADC: u8 = 19;
+/// LP CPU interrupt id of the temperature sensor.
+pub const TSENS: u8 = 21;
 /// LP CPU interrupt id of the mailbox.
 pub const MAILBOX: u8 = 26;
 /// LP CPU interrupt id of timer 0.
@@ -40,11 +42,12 @@ const SLOTS: usize = 32;
 static HANDLERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
 /// Status bits of `LP_INTR.STATUS` (register map order) paired with their interrupt id.
-const SOURCES: [(u32, u8); 8] = [
+const SOURCES: [(u32, u8); 9] = [
     (Status::LP_UART_INTR_ST, UART),
     (Status::LP_I2C_INTR_ST, I2C),
     (Status::LP_GPIO_INTR_ST, GPIO),
     (Status::LP_ADC_INTR_ST, ADC),
+    (Status::LP_TSENS_INTR_ST, TSENS),
     (Status::MB_LP_INTR_ST, MAILBOX),
     (Status::LP_TIMER_REG_0_INTR_ST, TIMER),
     (Status::LP_WDT_INTR_ST, WDT),

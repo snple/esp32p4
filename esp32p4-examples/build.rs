@@ -98,6 +98,7 @@ fn build_lp_images(out_dir: &Path) -> PathBuf {
         "lp_blink",
         "lp_peripherals",
         "lp_adc",
+        "lp_tsens",
     ] {
         fs::copy(built.join(name), staged.join(format!("{name}.elf"))).unwrap();
     }

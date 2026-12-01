@@ -44,6 +44,7 @@ pub mod panic;
 pub mod regi2c;
 pub mod start;
 pub mod timer;
+pub mod tsens;
 pub mod uart;
 pub mod wdt;
 

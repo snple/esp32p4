@@ -80,7 +80,7 @@
 //! it meant to set.
 
 use esp32p4_pac::{
-    EFUSE, LP_ADC, LP_PERI, PMU,
+    EFUSE, LP_ADC, LP_PERI,
     lp_adc::{self, CocpuIntRaw, IntClr, IntEnaW1tc, IntEnaW1ts},
     lp_peri::{AdcCtrl, ClkEn, ResetEn},
 };
@@ -300,18 +300,12 @@ impl LpAdc {
     /// wrong comparator code and every reading carries a large offset.
     pub fn new() -> Self {
         clock::enable();
-        // SAFETY: fixed MMIO blocks.
+        // SAFETY: a fixed MMIO block.
         let peri = unsafe { &*LP_PERI::PTR };
-        let pmu = unsafe { &*PMU::PTR };
 
         // The analogue front end (SAR comparators plus the I2C bus that holds
-        // their trim registers) hangs off `PMU_RF_PWC`; the sequence is the
-        // one the HP `regi2c` module uses: reset, power, release.
-        pmu.rf_pwc.clr_perif_i2c_rstb();
-        clock::spin(200);
-        pmu.rf_pwc.set_xpd_perif_i2c();
-        clock::spin(200);
-        pmu.rf_pwc.set_perif_i2c_rstb();
+        // their trim registers) hangs off `PMU_RF_PWC`.
+        regi2c::power_sar_analogue();
 
         peri.clk_en
             .modify_bits(|v| v | ClkEn::CK_EN_LP_ADC | ClkEn::CK_EN_LP_EFUSE);
