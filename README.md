@@ -47,7 +47,7 @@ cargo run --bin blink
 - `parlio` — PARL_IO 内部回环（TX 主 → RX 从，4 位）
 - `adc` / `adc_continuous` — ADC 单次、扫描与连续采样
 - `psram` / `psram_dma` — PSRAM 初始化与 DMA 语义
-- `usb_cdc` / `usb_uac2` / `usb_host_hid` — USB 设备（CDC-ACM、UAC 2.0 声卡）与主机
+- `usb_cdc` / `usb_uac2` / `usb_host_hid` / `usb_host_iso` — USB 设备（CDC-ACM、UAC 2.0 声卡）与主机（HID、等时流）
 - `emac` / `net_tcp_echo` — 以太网与 TCP/IP
 - `multicore` — 双 HP 核
 - `lp_core` — LP 核启动、心跳与信箱 ping-pong

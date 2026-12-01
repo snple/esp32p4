@@ -31,6 +31,7 @@ USB、网络、DMA、PWM 和定时器。
 | `usb_uac2` | UAC 2.0 声卡：高速 OTG 的等时端点 ⇄ I2S0 ⇄ ES8311（I2C + APLL 24.576 MHz），单声道 48 kHz/16 bit 双向，主机可改音量与静音 |
 | `usb_host_hid` | 全速 OTG 作主机：枚举 USB 键盘，打印按键的 HID usage code |
 | `usb_host_hub` | 全速 OTG 作主机：枚举 HUB，端口上电/复位后枚举下游键盘并读按键 |
+| `usb_host_iso` | 两个 OTG 口轮流作主机：打印描述符树，选中带等时端点的 alt setting，连续收发 2 s 并报告包数/字节数/丢帧（待上板验证） |
 | `timer` | `TIMG0` 的两路通用定时器：100 ms 周期中断闪灯，外加 1 s 的倒计时闹钟 |
 | `machine_timer` | CLINT machine timer（每核一个的 SysTick 等价物）：对 `SYSTIMER` 实测频率、单调性、比较器中断与周期重装、溢出标志 |
 | `interrupt_nesting` | 中断级别与嵌套：级别 6 抢占级别 2 的处理器、同级与低级别不抢占、`mintthresh` 阈值压住低级别请求、两条同时挂起时按级别排队 |
@@ -396,8 +397,10 @@ bulk 包，因此同一个 `CdcAcm` 在全速和高速控制器上都能直接�
 ```text
 host::class::hid::Keyboard     HID boot 键盘（其余 class 自备）
 host::Device / host::Pipe      枚举、控制传输、bulk / interrupt 传输
-host::HostController           trait：port_status / reset_port / alloc_channel / configure / setup / transfer_in / transfer_out
-UsbHostFs / UsbHostHs     DWC OTG 主机模式驱动（本仓库）
+host::Device / host::IsoPipe   枚举、控制传输、等时传输（一次一包）
+host::HostController           trait：port_status / reset_port / alloc_channel / configure / setup /
+                               transfer_in / transfer_out / transfer_iso_in / transfer_iso_out
+UsbHostFs / UsbHostHs          DWC OTG 主机模式驱动（本仓库）
 ```
 
 `usb-stack` 本身按方向分层：`device`（总线 trait、控制管道、状态机、class）与
@@ -467,8 +470,32 @@ loop {
   的驱动功能；改用 `UsbHostHs::new_fsls_only` 让高速核以 FS/LS-only 主机工作，HUB
   就会以全速枚举，下游 FS/LS 设备无需拆分事务（与 ESP-IDF 的 `fsls_only` 相同）。
   HS HUB 后面的 HS 设备仍可用普通 `UsbHostHs::new`。
-- **限制**：HUB 可级联（全速链路上）；等时传输、多包流水（transfer level）未
-  实现；主机口不支持 SRP/HNP（芯片的 ID/VBUS 悬空）。
+- **等时传输**：`Device::open_iso` 接受 `EndpointType::Isochronous` 的端点（这类
+  端点通常只在非 0 的 alt setting 里出现，先用 `Request::set_interface` 选过去），
+  返回 `IsoPipe`。等时端点没有握手也没有重传，所以一次调用只搬一包，`read` 返回
+  `Ok(0)` 表示这个服务间隔没拿到数据——是丢帧而不是错误，`write` 丢帧同样静默。
+  驱动在每次传输前等 `HFNUM` 走一帧再启通道，因此背靠背调用天然是「全速一帧一包、
+  高速一微帧一包」；`bInterval` 大于 1 的端点由调用方自己跳帧。`HCCHAR.OddFrm` 没置：
+  厂商寄存器表没写它在这个 IP 上的语义，按帧对齐已经能保证包不会落在错误的帧里。
+  **状态**：代码与示例已就位，但手上没有等时设备，尚未上板验证。
+
+```rust
+// 等时端点通常只在非 0 的 alt setting 上，先切过去再打开。
+device.control(&Request::set_interface(1, 1), &mut [])?;
+let pipe = device.open_iso(&endpoint)?;               // endpoint 来自配置描述符
+
+let mut packet = [0u8; 96];
+loop {
+    match pipe.read(&mut packet) {
+        Ok(0) => {}                                   // 这个间隔丢帧，下一帧照常
+        Ok(length) => play(&packet[..length]),
+        Err(error) => break,                          // 设备掉了
+    }
+}
+```
+
+- **限制**：HUB 可级联（全速链路上）；多包流水（transfer level）未实现；主机口不
+  支持 SRP/HNP（芯片的 ID/VBUS 悬空）。
 
 ## 以太网 MAC
 

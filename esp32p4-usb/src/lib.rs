@@ -77,8 +77,8 @@
 //! - Device: endpoint handles for custom classes (`bulk`, `interrupt`,
 //!   `isochronous`)
 //! - Host: root port reset and enumeration at low, full and high speed, control,
-//!   bulk and interrupt transfers, descriptor parsing, a HID boot keyboard
-//!   driver ([`host::class::hid::Keyboard`]) and hubs
+//!   bulk, interrupt and isochronous transfers, descriptor parsing, a HID boot
+//!   keyboard driver ([`host::class::hid::Keyboard`]) and hubs
 //!   ([`host::class::hub::Hub`])
 //!
 //! ## Hosts and hubs

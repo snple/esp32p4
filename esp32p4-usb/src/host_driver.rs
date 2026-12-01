@@ -20,6 +20,17 @@
 //! generous: a reset that lasts a few milliseconds longer than the specification
 //! requires is harmless.
 //!
+//! # Isochronous transfers
+//!
+//! Isochronous endpoints have no handshake and no retry, so one call moves one
+//! packet and a service opportunity the bus could not carry is reported as zero
+//! bytes. Each call blocks until the frame counter moves, which puts
+//! back-to-back calls one packet per frame (full speed) or microframe (high
+//! speed); an endpoint whose `bInterval` is longer than that needs the caller to
+//! pace itself. `HCCHAR.OddFrm` is left clear: the vendor register table does
+//! not document what it does on this IP, and the frame alignment above already
+//! keeps packets out of the wrong frame.
+//!
 //! # Hubs
 //!
 //! The driver programs `HCCHAR.LSPDDev` for a low-speed device behind a hub, so
@@ -50,7 +61,8 @@ use core::cell::RefCell;
 use core::sync::atomic::Ordering;
 
 use crate::dwc::{
-    Dwc, gintsts, gotgctl, grxstsp, gusbcfg, hcchar, hcfg, hcint, hctsiz, hfir, hprt, htxsts, reg,
+    Dwc, gintsts, gotgctl, grxstsp, gusbcfg, hcchar, hcfg, hcint, hctsiz, hfir, hfnum, hprt,
+    htxsts, reg,
 };
 use crate::endpoint::{Direction, EndpointType};
 use crate::host::controller::{
@@ -82,6 +94,9 @@ const ERROR_RETRIES: u32 = 3;
 
 /// Spin iterations to wait for a channel to halt (about 20 ms).
 const HALT_SPINS: u32 = 6_000_000;
+
+/// Spin iterations to wait for the next USB frame (about 2 ms).
+const FRAME_SPINS: u32 = 2 * TICKS_PER_MS;
 
 /// Spin iterations to wait for the RX status entry after an IN transfer.
 const RX_SETTLE_SPINS: u32 = 10_000;
@@ -392,7 +407,7 @@ impl Core {
             EndpointType::Control => hcchar::EPTYPE_CONTROL,
             EndpointType::Bulk => hcchar::EPTYPE_BULK,
             EndpointType::Interrupt => hcchar::EPTYPE_INTR,
-            EndpointType::Isochronous { .. } => return Err(HostError::Unsupported),
+            EndpointType::Isochronous { .. } => hcchar::EPTYPE_ISO,
         };
         if endpoint.max_packet == 0 || endpoint.max_packet > self.max_packet {
             return Err(HostError::Overflow);
@@ -628,6 +643,109 @@ impl Core {
             return Err(HostError::Protocol);
         }
     }
+
+    /// Wait for the next USB frame (or microframe, on a high-speed core).
+    ///
+    /// Two packets must never share a service opportunity, and the frame
+    /// counter is the only clock the core and the device agree on: waiting for
+    /// it to move is what makes back-to-back calls one packet per frame.
+    fn wait_frame(&self) {
+        let dwc = self.dwc;
+        let start = dwc.read(reg::HFNUM) & hfnum::FRNUM_MASK;
+        let mut spins = FRAME_SPINS;
+        while dwc.read(reg::HFNUM) & hfnum::FRNUM_MASK == start && spins > 0 {
+            spins -= 1;
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Run one isochronous packet on `channel`.
+    ///
+    /// Isochronous endpoints get no handshake and no retry: a packet the bus
+    /// could not carry is reported as zero bytes, because the next interval
+    /// follows regardless. The caller decides when to ask again, which is what
+    /// sets the packet rate; the core queues the request as soon as the channel
+    /// is enabled because `HCFG.PERSCHEDENA` stays clear.
+    fn run_iso(
+        &self,
+        channel: Channel,
+        direction: Direction,
+        out: &[u8],
+        in_buffer: &mut [u8],
+    ) -> HostResult<usize> {
+        let dwc = self.dwc;
+        let index = channel.index();
+        let config = self.state.borrow().channels[index];
+        if !config.used {
+            return Err(HostError::Protocol);
+        }
+
+        let is_out = direction == Direction::Out;
+        let length = if is_out { out.len() } else { in_buffer.len() };
+        if length == 0 {
+            return Err(HostError::Overflow);
+        }
+        if length > usize::from(config.max_packet) {
+            return Err(HostError::Overflow);
+        }
+
+        if dwc.read(reg::hcchar(index)) & hcchar::CHENA != 0 {
+            self.halt(channel);
+        }
+        dwc.write(reg::hcint(index), u32::MAX);
+
+        // One packet per service opportunity, and the frame counter is the only
+        // clock the core and the device share.
+        self.wait_frame();
+
+        if is_out {
+            // Isochronous OUT endpoints use the periodic TX FIFO.
+            dwc.flush_tx_fifo(1);
+            let words = (length as u32).div_ceil(4);
+            if dwc.read(reg::HPTXSTS) & htxsts::SPCAVAIL_MASK < words {
+                return Err(HostError::Overflow);
+            }
+            dwc.p_tx_fifo().push(out);
+        } else {
+            self.drain_rx(channel, &mut []);
+        }
+
+        // One packet, DATA0: isochronous endpoints have no toggle to track.
+        dwc.write(
+            reg::hctsiz(index),
+            (length as u32 & hctsiz::XFERSIZE_MASK)
+                | (1 << hctsiz::PKTCNT_SHIFT)
+                | hctsiz::PID_DATA0,
+        );
+        let direction_bits = if is_out { 0 } else { hcchar::EPDIR };
+        dwc.write(
+            reg::hcchar(index),
+            config.hcchar | direction_bits | hcchar::CHENA,
+        );
+
+        let flags = self.wait_halt(channel)?;
+
+        if flags & hcint::AHBERR != 0 {
+            // The core could not reach the data FIFO, which is a driver
+            // problem rather than a lost packet.
+            return Err(HostError::Transaction);
+        }
+        if flags & hcint::XFERCOMPL == 0 {
+            // Frame overrun or a corrupted packet: this interval is lost.
+            return Ok(0);
+        }
+        if is_out {
+            return Ok(length);
+        }
+
+        // The core fills the FIFO before it halts the channel.
+        let mut settle = RX_SETTLE_SPINS;
+        while !dwc.rx_level() && settle > 0 {
+            settle -= 1;
+            core::hint::spin_loop();
+        }
+        Ok(self.drain_rx(channel, in_buffer))
+    }
 }
 
 /// Decode `HPRT.PrtSpd`.
@@ -690,6 +808,15 @@ macro_rules! impl_host_controller {
             ) -> HostResult<()> {
                 self.core
                     .run(channel, Direction::Out, Pid::Data(toggle), data, &mut [])?;
+                Ok(())
+            }
+
+            fn transfer_iso_in(&self, channel: Channel, buffer: &mut [u8]) -> HostResult<usize> {
+                self.core.run_iso(channel, Direction::In, &[], buffer)
+            }
+
+            fn transfer_iso_out(&self, channel: Channel, data: &[u8]) -> HostResult<()> {
+                self.core.run_iso(channel, Direction::Out, data, &mut [])?;
                 Ok(())
             }
 
