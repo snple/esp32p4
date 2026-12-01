@@ -30,14 +30,6 @@ impl Access {
         }
     }
 
-    pub fn rust_type(&self) -> &'static str {
-        match self {
-            Access::ReadOnly => "RO",
-            Access::WriteOnly => "WO",
-            Access::ReadWrite => "RW",
-        }
-    }
-
     /// Short form used in YAML. `rw` is the default and is usually omitted.
     pub fn short(&self) -> &'static str {
         match self {
