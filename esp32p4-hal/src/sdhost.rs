@@ -53,13 +53,13 @@
 //!
 //! # Scope
 //!
-//! Not covered yet: SDIO function access (CMD52/53 and the card interrupt),
-//! UHS-I signalling and MMC's 8-bit bus. The P4 package routes four data lines,
-//! so [`BusWidth::Bit4`] is the widest bus the controller is used with here.
+//! Not covered yet: SDIO function access (CMD52/53 and the card interrupt) and
+//! MMC's 8-bit bus. The P4 package routes four data lines, so
+//! [`BusWidth::Bit4`] is the widest bus the controller is used with here.
 //!
 //! High speed needs nothing beyond CMD6: the card stays at 3.3 V, which the
-//! board already supplies. UHS-I would need 1.8 V switching on the card supply,
-//! which this board does not have.
+//! board already supplies. UHS-I is out of scope: it would need 1.8 V switching
+//! on the card supply, which this board does not have.
 
 use core::cell::UnsafeCell;
 

@@ -48,7 +48,7 @@
 
 | 模块 | 缺什么 | 前置 |
 |------|--------|------|
-| `sdhost` | SDIO（CMD52/53 + 卡中断）；UHS-I（1.8 V/SDR50/104）、MMC 8 位、卡检测/写保护引脚这三项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；UHS-I 需 1.8 V 供电与电平切换，8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成） |
+| `sdhost` | SDIO（CMD52/53 + 卡中断）；MMC 8 位、卡检测/写保护引脚这两项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成；UHS-I 见[第 6 节](#6-非目标)） |
 | `adc` | LP ADC（LP 域自己的 one-shot 与阈值唤醒；HP 侧 ADC1/ADC2 的 one-shot、扫描、连续、滤波、阈值都已实现） | LP 核与 LP 外设时钟 |
 | `tsens` | LP 核唤醒路径（`LP_TSENS_INTR` 送给 LP 核；`StopSample` 在这颗芯片上没有可观测效果，只能靠 `enable_sampling` 停） | — |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
@@ -164,6 +164,8 @@ bring-up，8–9 补齐 LP 外设与低功耗路径；10 起是安全与高速�
   访问；本仓库的从机只提供 FIFO 模型（`read` / `write`），10 位地址已经支持。
 - 安全启动 / Flash 加密的完整流程：镜像布局见 [`boot.md`](boot.md)，相关 eFuse 编程排
   在第三档。
+- **SD 卡的 UHS-I**（1.8 V 信号、SDR50/104）：要先把卡供电切到 1.8 V 再做电平切换，
+  本板没有这条通路；驱动停在 3.3 V 的 CMD6 高速模式（40 MHz）就够用。
 - **任务调度器**（协作式或抢占式）：HAL 提供原语，不提供调度模型。`multicore` 给出
   `Mutex`、SPSC `Queue`、跨核 `signal`/msip 和三路 `SYSTIMER` 比较器，需要调度的程序
   用它自己搭（`embassy-executor`、`rtic` 或应用自带的 RTOS）。一旦 HAL 自己排任务，
