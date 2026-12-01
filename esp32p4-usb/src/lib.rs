@@ -88,9 +88,9 @@
 //! need no special handling beyond the low-speed signalling bit the driver sets
 //! for a LS device behind a hub.
 //!
-//! The high-speed core has no transaction translator in this driver (and the
-//! IP does not document the split-transaction register), so a FS/LS device
-//! behind a high-speed hub cannot be reached. Either put the hub on the
+//! The IP has no transaction translator (the vendor register table does not
+//! document the split-transaction register), so a FS/LS device behind a
+//! high-speed hub cannot be reached. Either put the hub on the
 //! full-speed port, or power the high-speed core with
 //! [`UsbHostHs::new_fsls_only`]: it then never chirps, the hub enumerates at
 //! full speed, and downstream FS/LS devices work without splits. High-speed

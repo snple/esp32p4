@@ -462,11 +462,11 @@ loop {
 - **HUB 支持**：`usb-stack` 的 `host::class::hub` 负责 HUB 类请求（读 HUB 描述符、
   端口上电、端口状态/复位、子设备枚举），`host::AddressPool` 分配 1–126 的地址。
   全速口直接支持 FS HUB 及其 FS/LS 下游设备（LS 下游由驱动置
-  `HCCHAR.LSPDDev`）。高速口没有实现 TT 拆分事务（`HCSPLT` 在 P4 的寄存器定义里
-  也未公开），所以 FS/LS 设备接在高速 HUB 后面会得到 `HostError::Unsupported`；
-  改用 `UsbHostHs::new_fsls_only` 让高速核以 FS/LS-only 主机工作，HUB 就会以全速
-  枚举，下游 FS/LS 设备无需拆分事务（与 ESP-IDF 的 `fsls_only` 相同）。HS HUB 后面
-  的 HS 设备仍可用普通 `UsbHostHs::new`。
+  `HCCHAR.LSPDDev`）。P4 的高速主机核不带 TT（寄存器表里没有 `HCSPLT`），所以
+  FS/LS 设备接在高速 HUB 后面会得到 `HostError::Unsupported`，这是非目标而不是待补
+  的驱动功能；改用 `UsbHostHs::new_fsls_only` 让高速核以 FS/LS-only 主机工作，HUB
+  就会以全速枚举，下游 FS/LS 设备无需拆分事务（与 ESP-IDF 的 `fsls_only` 相同）。
+  HS HUB 后面的 HS 设备仍可用普通 `UsbHostHs::new`。
 - **限制**：HUB 可级联（全速链路上）；等时传输、多包流水（transfer level）未
   实现；主机口不支持 SRP/HNP（芯片的 ID/VBUS 悬空）。
 

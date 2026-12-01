@@ -23,8 +23,8 @@
 //! # Hubs
 //!
 //! The driver programs `HCCHAR.LSPDDev` for a low-speed device behind a hub, so
-//! a full-speed hub and its low-speed devices work on either core. It does not
-//! implement split transactions, so a FS/LS device behind a high-speed hub is
+//! a full-speed hub and its low-speed devices work on either core. The IP has
+//! no split-transaction path, so a FS/LS device behind a high-speed hub is
 //! rejected with [`HostError::Unsupported`](crate::host::HostError::Unsupported).
 //! [`UsbHostHs::new_fsls_only`] avoids the problem by keeping the high-speed
 //! core at FS/LS, which makes the hub enumerate at full speed.
@@ -397,8 +397,8 @@ impl Core {
         if endpoint.max_packet == 0 || endpoint.max_packet > self.max_packet {
             return Err(HostError::Overflow);
         }
-        // Split transactions (a FS/LS device behind a high-speed hub) need the
-        // channel's split register; this driver does not implement them.
+        // Split transactions (a FS/LS device behind a high-speed hub) need a
+        // transaction translator; this IP does not provide one.
         if endpoint.route.and_then(|route| route.translator).is_some() {
             return Err(HostError::Unsupported);
         }
