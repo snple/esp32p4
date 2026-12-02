@@ -41,6 +41,7 @@ pub mod gpio;
 pub mod i2c;
 pub mod interrupt;
 pub mod panic;
+pub mod pmu;
 pub mod regi2c;
 pub mod start;
 pub mod timer;

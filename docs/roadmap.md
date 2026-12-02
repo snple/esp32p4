@@ -68,7 +68,7 @@
 | P2 | 按电源域选择 | 深睡只有"全关"或 `keep_hp_domains()` | 底层已验证各域可单独下电；浅睡只有 `PD_CNNT` 有意义（`PD_TOP` 掉电后代码在 flash 里，无法原地返回；LP 外设域按 TRM 只能在 `HP_SLEEP↔LP_SLEEP` 切换） |
 | ~~P2 拒绝睡眠（reject）掩码~~ | ✅ `LightSleep::rejecting(sources)`：写 `SLP_WAKEUP_CNTL1.SLEEP_REJECT_ENA`，请求被拒时 `light_sleep` 返回空唤醒掩码、`reject_cause()` 指出源。深睡不做——深睡入口不返回，被拒会让核永久停在那里 | 需要一个会断言 reject 的外设（如 UART 正忙）才能上板验证 |
 | ~~P2 RTC 定时器 comparator 1~~ | ✅ `wakeup_timer1` / `wakeup_timer1_ticks` / `cancel_timer1`，上板 `Wakeup::TIMER1`（`wake 0x40000`）可唤醒关域深睡 | — |
-| P2 | LP 核协作 | ✅ 唤醒矩阵已封装为 `Pmu::wakeup_lp_core(sources)`；LP 核启动/停止/共享内存仍由 `esp32p4-lp` 负责 | 尚缺"LP 核侧主动唤醒 HP"的便捷封装（`Wakeup::LP_CORE_EXCEPTION` 只有位定义） |
+| ~~P2 LP 核协作~~ | ✅ 两个方向都通了：HP→LP 是 `Pmu::wakeup_lp_core(sources)`，LP→HP 是 `esp32p4_lp::lp::pmu::trigger_hp()`（写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，bit 30 写触发），对应 HP 侧的 `Wakeup::LP_CORE_WAKEUP`（`PMU_LP_CORE_WAKEUP_HP_EN` = `SLP_WAKEUP_CNTL2[1]`，与 IDF `pmu_bit_defs.h` 一致）。示例 `deep_sleep_lp_wake`：HP 只arm `0x2`、无定时器无引脚，LP 镜像等 500 ms 后触发，上板 `wake cause 0x2`、`reset Some(CoreUsbUart)`、LP 侧记到 68000 ticks | 两个坑：①请求会把唤醒状态清掉（`arm()` 清 `HP_INT_CLR`），早于请求的触发会被丢弃，所以镜像要等 HP 在入睡前放开的 `arg0`；②`LP_TIMER` 在常电域里，睡眠中不保留 LP 外设域也照常计数 |
 | P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 只有位定义。其中 `LP_GPIO` 要配 `LP_GPIO_PINn.WAKEUP_ENABLE`、`LP_UART` 要配 LP UART 的唤醒使能 —— 两者都属 [`esp32p4-lp`](../esp32p4-lp/) 的引脚/外设驱动，不在 PMU 这一层 | 在 `esp32p4-lp` 里补齐，再由 PMU 的位图接上 |
 | P3 | 睡眠唤醒桩（wake stub） | `LP_STORE8` 只标记"这是深睡" | 唤醒后先跑一小段 LP/IRAM 代码（抓 ADC、看引脚）再决定是否重启 |
 | ~~flash deep power-down~~ | **不需要**：深睡已把 flash 的 LDO 通道关掉（`SLP_MEM_DBIAS[3]=0`），flash 直接断电，比 DPD 更彻底；浅睡保留供电、代码还在 flash 里执行，也不能进 DPD | — |

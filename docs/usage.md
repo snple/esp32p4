@@ -23,6 +23,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
+| `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
@@ -2322,8 +2323,14 @@ assert!(cause.contains(Wakeup::TIMER0));
   arm：`wakeup_timer()` / `wakeup_timer1()`，各自 `cancel_timer()` / `cancel_timer1()`；
   关域深睡的实测里 `Wakeup::TIMER1` 单独就能唤醒（`wake 0x40000`）。
 - **LP 核可以被同一批唤醒源唤醒**：`Pmu::wakeup_lp_core(sources)` 把位图写进
-  `LP_CPU_WAKEUP_EN`，LP 核就能在 HP 域断电期间继续跑（观察者/协处理）。反过来
-  LP 核用 `Wakeup::LP_CORE_EXCEPTION` 叫醒 HP。
+  `LP_CPU_WAKEUP_EN`，LP 核就能在 HP 域断电期间继续跑（观察者/协处理）。
+- **反过来，LP 核叫醒 HP 是写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`**（bit 30，写触发），
+  对应 HP 侧 arm 的 `Wakeup::LP_CORE_WAKEUP`（`SLP_WAKEUP_CNTL2[1]`）；LP 侧封装在
+  [`esp32p4_lp::lp::pmu::trigger_hp`](../esp32p4-lp/src/lp/pmu.rs)。`LP_CORE_EXCEPTION`
+  是另一回事（LP 核自己出异常）。上板实测：HP 只 arm `0x2`、无定时器无引脚，500 ms 后
+  被 LP 唤醒，`wake cause 0x2`。两个坑：①**请求会清唤醒状态**（`arm()` 清 `HP_INT_CLR`），
+  早于请求的触发被丢弃，所以触发要等 HP 在入睡前放开一个握手字；②`LP_TIMER` 在常电域，
+  睡眠中不保留 LP 外设域也照常计数。
 - **EXT1（`Wakeup::EXT_IO`）只认 LP GPIO0–7**，`EXT_WAKEUP_SEL`/`EXT_WAKEUP_LV` 是
   引脚位图与电平位图；焊盘本身要先配成 LP GPIO 输入（LP 侧用 `LpPin`，HP 侧直接写
   `LP_IO_MUX` 的 `MUX_SEL`/`FUN_IE`）。

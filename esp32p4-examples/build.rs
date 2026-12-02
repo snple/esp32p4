@@ -64,6 +64,13 @@ fn build_lp_images(out_dir: &Path) -> PathBuf {
     // to an LP source has to rebuild the image.
     rerun_if_changed(&lp_crate.join("src"));
     rerun_if_changed(&firmware_crate.join("src"));
+    // The image list itself lives in the manifest: a new `[[bin]]` there has to
+    // rebuild the images, or the HP side's `include_bytes!` looks for a file
+    // that was never produced.
+    println!(
+        "cargo:rerun-if-changed={}",
+        firmware_crate.join("Cargo.toml").display()
+    );
     println!(
         "cargo:rerun-if-changed={}",
         lp_crate.join("lp-link.x").display()
@@ -92,16 +99,15 @@ fn build_lp_images(out_dir: &Path) -> PathBuf {
     let built = target_dir.join(target).join("release");
     let staged = out_dir.join("lp-images");
     fs::create_dir_all(&staged).unwrap();
-    for name in [
-        "lp_hello",
-        "lp_pingpong",
-        "lp_blink",
-        "lp_peripherals",
-        "lp_adc",
-        "lp_tsens",
-        "lp_sleep_watch",
-    ] {
-        fs::copy(built.join(name), staged.join(format!("{name}.elf"))).unwrap();
+    // Every image the crate declares, so a new `[[bin]]` needs no change here.
+    // The artifacts carry no extension (the target is a bare-metal one), and the
+    // `.d` files next to them are dependency lists.
+    for entry in fs::read_dir(&built).unwrap().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_file() && path.extension().is_none() {
+            let name = path.file_name().unwrap();
+            fs::copy(&path, staged.join(name).with_extension("elf")).unwrap();
+        }
     }
     staged
 }
