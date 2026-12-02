@@ -41,6 +41,7 @@
 | `dma` | [dma/](../esp32p4-hal/src/dma) | GDMA-AHB + GDMA-AXI：通道句柄、描述符链/环、mem2mem、突发宽度、硬件 CRC、加权仲裁（v3.0+）；DW_GDMA（`DMA`）：4 通道、LLI 块传输、mem2mem（它的 CSI/DSI/ISP 外设角色属第 6 节排除项，不做） |
 | `multicore` | [multicore.rs](../esp32p4-hal/src/multicore.rs) | 双 HP 核启动（启动后清 core1 的 boot address，core1 运行期间照样能重新烧录）、跨核软中断（矩阵源 79/80 与 CLINT `msip`）、软件 Mutex、SPSC `Queue` |
 | `spin` | [spin.rs](../esp32p4-hal/src/spin.rs) | 有界自旋助手 |
+| `pmu` | [pmu.rs](../esp32p4-hal/src/pmu.rs) | HP 状态机浅睡 / 深睡 / 关域深睡：RTC 定时器（TAR0）与 LP 引脚唤醒、唤醒与拒绝原因解码、入睡前切 XTAL 并在唤醒后按 `regi2c → SPLL/CPLL → ROOT_CLK` 恢复；剩余功能与功耗项见 2.1 |
 
 ## 2. 缺口
 
@@ -51,8 +52,32 @@
 | `sdhost` | SDIO（CMD52/53 + 卡中断）；MMC 8 位、卡检测/写保护引脚这两项暂不具备条件 | SDIO 需一块 SDIO 外设卡（卡槽里的存储卡不算：其 CSD 命令类 `0x5b5` 无 I/O 模式类，`CMD5` 也无 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器）；8 位 MMC 需 8 位卡与走线，检测引脚需板上有该信号（CMD6 高速模式与 CSD 写保护位已完成；UHS-I 见[第 6 节](#6-非目标)） |
 | `i2s` | PDM2PCM 接收（自发自收帧边界问题，需真麦克风/同步时钟验证） | — |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `pmu` | 浅睡已打通（ESP32-P4 v3.2 上验证）。`HP_SLEEP`/`LP_SLEEP` 状态配置、**`HP_ACTIVE` 返回态配置**、唤醒源位图（RTC 定时器 TAR0/TAR1、LP 引脚）、唤醒/拒绝原因解码、入睡前切 XTAL、唤醒后按 `regi2c -> SPLL/CPLL -> ROOT_CLK` 顺序恢复、`#[ramfunc]` 的 `request_sleep`。关键坑：`SLP_WAKEUP_CNTL1.SLP_REJECT_EN` 必须为 1（否则唤醒源不被采样）；`HP_ACTIVE` 返回态不能留复位值（否则根时钟关、PLL 断电）。**深睡入口已实现但唤不醒**：DC-DC → 片内 LDO 的交接已按 IDF 实现并上板验证（不交接时芯片在入睡瞬间断电），之后芯片进入 `LP_SLEEP` 后再不返回，RTC 定时器与 RTC 看门狗都不响应；需要能在睡眠期间存活的观察者才能继续 | 深睡唤醒（需要观察者/PAU retention） |
+| `pmu` | 浅睡与深睡均已打通（ESP32-P4 v3.2 上验证）。`HP_SLEEP`/`LP_SLEEP` 状态配置、**`HP_ACTIVE` 返回态配置**、唤醒源位图（RTC 定时器 TAR0、LP 引脚 `EXT_IO`）、唤醒/拒绝原因解码、入睡前切 XTAL、唤醒后按 `regi2c -> SPLL/CPLL -> ROOT_CLK` 顺序恢复、`#[ramfunc]` 的入睡路径。关键坑（全部上板定位）：①`SLP_WAKEUP_CNTL1.SLP_REJECT_EN` 必须为 1，否则唤醒源不被采样；②`HP_ACTIVE` 返回态不能留复位值；③`PMU_POWER_PD_*_CNTL` 的 force 位复位值全 1（板上 `0x1c`），启动时必须清掉；④`LP_FAST_CLK` 复位接晶振，深睡要先把 mux 切到 RC_FAST；⑤启动时补 IDF `rtc_clk_init` 的 **“Switch to DCDC”**（`PMU_DCM_CTRL.ON_REQ` 是写触发、复位不置位；先摘出反馈分压器、等 1 ms、`LP_FIB_SEL=0xEF`、再放回）；⑥入睡的最后几步必须从 RAM 执行。**⑦也是“关域必卡死”的真正根因：`PMU_POWER_WAIT_TIMER0/1`、`PMU_POWER_CK_WAIT_CNTL`、`SLP_WAKEUP_CNTL3/5/7` 里的等待值是“时间”而不是“周期数”，必须用 μs 常数乘实际 LP 快/慢时钟频率换算（IDF `PMU_SLEEP_MC_DEFAULT` + `pmu_sleep_param_config_default`）。按手册写死的周期数会让数字电源上电等待只有 32 而正确值是 437（本人实测转储对比），状态机因此走不完 `HP_ACTIVE→HP_SLEEP`：`current_st=2`、`active_switch_sleep_end` 永不置位；修好后深睡可关 `PD_TOP`/`PD_CNNT`/`PD_HP_MEM`/`PD_HP_CPU`/LP 外设域并正常定时唤醒（`wake cause 0x2000`、复位原因 `0x05`），浅睡关 `PD_CNNT` 也恢复正常。已上板排除：DC-DC 握手、`DIG_CPU_STALL`、`SLEEP_PRT_SEL`、睡眠期保 HP 调压器、串口排空、不初始化控制台、core 1 parked、pad hold。板级供电（`VDD_LDO`/`VDD_DCDCC`/`VDD_LP`/`VDD_ANA` 均 3.3 V、DCDC 为 MP1605 VREF 0.6 V、200k/200k 分压）经万用表核对正常，与故障无关 | 深睡期间不暂停 RWDT（否则卡死无自救）；`DeepSleep::keep_hp_domains()` 仅在需要保域时使用 |
 | `usb` | 主机侧等时传输：驱动与示例已写（`IsoPipe`、`HCCHAR.EPTYPE_ISO`、按帧对齐），**待上板验证** | 需要一台带等时端点的设备（UAC 声卡/麦克风、UVC 摄像头）。设备侧等时已可用并验证过：UAC 2.0 声卡实测不丢包，但服务间隔不能小于 1 ms——核每 2 个微帧才收 1 包，125/250 µs 实测掉到一半/七成 |
+
+**`pmu` 未完成部分**。睡眠路径（浅睡 / 深睡 / 关域）已通，下面是还没做的功能与功耗项，
+按优先级排列；根因与已排除项见上表 `pmu` 条目。
+
+| 优先级 | 项目 | 现状 | 影响 / 前置 |
+|--------|------|------|-------------|
+| P0 | 深睡电流实测 | **未测**（此前深睡进不去，无法量） | 关域与保域两档各测一次，才能把"能睡"变成可量化的待机指标 |
+| P0 | 关域路径回归矩阵 | 只测过"定时器唤醒"与"关 `PD_CNNT` 的浅睡" | 时序改动后需重跑：LP 引脚唤醒、定时器+引脚组合、浅睡关 `PD_TOP` 能否返回 |
+| P1 | `LP_SLEEP` 振荡器掉电 | `LP_SLEEP_LP_CK_POWER` 保 `FOSC`/`XTAL32K`/`RC32K` 全开（IDF 深睡全关） | 待机电流的最大单项。要做成可选：保 RWDT 时留 `RC32K`，最省电时全关；同时要确认 LP 状态机仍有时钟 |
+| P1 | GPIO 隔离 / 睡眠态 pad | 未做（IDF 深睡前 `esp_sleep_isolate_digital_gpio(true)`） | `PD_TOP` 掉电后引脚悬空，漏电且可能误触发；也是偏低电流的前提 |
+| P1 | `SLP_MEM_DBIAS`（flash LDO 通道） | 强制 `=1` 保 `VO1` | IDF 深睡为 0；需确认关掉后唤醒还能读 flash（或用 flash DPD 替代） |
+| P2 | 按电源域选择 | 深睡只有"全关"或 `keep_hp_domains()`；浅睡只有 `without_cnnt()` | 底层已验证 `PD_TOP`/`PD_HP_MEM`/`PD_HP_CPU`/`PD_CNNT` 可单独下电，缺的是配置与 API |
+| P2 | 拒绝睡眠（reject）掩码 | `SLP_REJECT_EN` 置位但掩码恒 0；只有 `reject_cause()` 可读 | 浅睡时让"外设正忙"拒绝入睡（IDF 浅睡依赖它），否则只能硬睡 |
+| P2 | RTC 定时器 comparator 1 | `Wakeup::TIMER1` 只有位定义，`wakeup_timer()` 只 arm comparator 0 | 双定时事件（周期采样 + 超时）做不了 |
+| P2 | LP 核协作 | `LP_CPU_WAKEUP_EN`、LP 核睡眠/唤醒握手、`Wakeup::LP_CORE_EXCEPTION` 未封装（示例手写寄存器） | LP 核做睡眠期间协处理/观察需要 |
+| P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 无驱动级配置 | 位图能 arm，但没有配套的引脚/外设唤醒配置，实际用不起来 |
+| P3 | 睡眠唤醒桩（wake stub） | `LP_STORE8` 只标记"这是深睡" | 唤醒后先跑一小段 LP/IRAM 代码（抓 ADC、看引脚）再决定是否重启 |
+| P3 | flash deep power-down | 未实现（IDF `CONFIG_ESP_SLEEP_SET_FLASH_DPD`，rev>300 另有步骤） | 深睡时 flash 仍耗电，且与 `SLP_MEM_DBIAS` 关联 |
+| P3 | PVT 自动 DBIAS | 未做（IDF 启动时 `pvt_auto_dbias_enable()`） | 电压/功耗没到最优点；与 `clock` 的 PVT 支持一起做 |
+| P3 | 内存 deep-sleep 模式（`MEM_DSLP`） | 未用 | `HP_ACTIVE` 下保数据但不可访问，省内存漏电的可选项 |
+| P3 | 等待周期的时钟校准 | 用时钟树标称频率（136 kHz / 17.5 MHz）换算 | IDF 用 RC 校准值；极端温度/批次下时序余量差几个百分点，功能不受影响 |
+
+`PAU`（REGDMA 备份恢复，深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、
+`LP_I2S` VAD、`LP_SYS` TRNG 属独立模块，见 2.2。
 
 ### 2.2 完全没有驱动
 
@@ -67,7 +92,7 @@
 | LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做 |
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
-| 深睡（`LP_SLEEP`） | `PMU` / `LP_TIMER` | 入口已实现，**唤醒未打通**：供电路径（DC-DC → 片内 LDO）已按其上板验证的时序实现，进入睡眠后芯片不再返回，见 2.1 与 `deep_sleep` 示例 |
+| ~~深睡（`LP_SLEEP`）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：关掉 HP 数字域与 LP 外设域后由 RTC 定时器唤醒，`wake cause = 0x2000`、复位原因 `0x05`，ROM 重启后程序继续跑，见 `deep_sleep` 示例。根因是电源开关等待计数器要按 μs × 实际时钟频率换算（详见 2.1 的 `pmu` 条目）。注意睡眠期间不要暂停 RWDT |
 | 睡眠寄存器备份 | `PAU` | 深睡若要“原地恢复”而不是复位，需要它 |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
 | VAD（语音活动检测） | `LP_I2S0`（VAD 寄存器） | 属语音处理，不在图形图像排除范围内 |
@@ -134,7 +159,7 @@ LP I2S 驱动落地即可）。
 | 6 | ~~双 HP 核~~ | 已完成：`multicore` 示例跨核互踢与加锁计数通过；core 1 运行时的烧录问题也已解决（启动后清 core1 boot address） |
 | 7 | ~~LP 核 bring-up（[lp-core.md](lp-core.md)）~~ | 已完成：`lp_core` 示例（心跳 + 信箱 ping-pong + LP GPIO 闪灯），v3.2 实机通过 |
 | 8 | LP 引脚模型 | LP 外设可复用现有驱动 |
-| 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | 睡眠-唤醒示例 |
+| 9 | 低功耗（PMU / LP WDT / brownout / PAU / LP 信箱） | PMU 睡眠-唤醒（浅睡 / 深睡 / 关域）已通过；剩余功耗与 API 收尾见 2.1 的 `pmu` 待办 |
 | 10 | 加密套件 + TRNG | TLS / 安全启动前提 |
 | 11 | ~~AXI_DMA~~ → ~~SPI DMA~~ / ~~PARL_IO~~ / AES / SHA | SPI DMA、PARL_IO 已完成；AES / SHA 各自示例 |
 | 12 | 调试与监测（TRACE / PVT / ASSIST_DEBUG / AXI_ICM / BITSCRAMBLER） | 按需补齐 |

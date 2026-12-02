@@ -22,7 +22,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
-| `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后进深睡。**目前唤不醒**，见「低功耗管理（PMU）」的上板结论 |
+| `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
 | `psram_dma` | PSRAM 上的 DMA 缓存语义：writeback/invalidate 的两个方向、40 轮单双向校验、PSRAM→PSRAM 拷贝 |
@@ -2304,7 +2304,7 @@ P4 的电源管理单元在 `HP_ACTIVE`、`HP_SLEEP`、`LP_SLEEP` 三个状态�
 ```rust
 use esp32p4_hal::pmu::{LightSleep, Pmu, Wakeup};
 
-let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, &clocks);
+let pmu = Pmu::init(dp.PMU, dp.LP_TIMER, &clocks);
 
 pmu.wakeup_timer(1_000_000);                  // RTC 定时器 1 s 后比较器 0 命中
 let cause = pmu.light_sleep(Wakeup::TIMER0, LightSleep::new());
@@ -2347,7 +2347,7 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 2. **"返回态"必须配置**：`PMU_HP_ACTIVE` 复位值是 `ICG_SYS_CLOCK_EN=0`（关 `ROOT_CLK`）、
    `XPD_PLL=0`（PLL 断电）、`xpd_bias=0`、`dcm_mode=0`（DCDC 被切成 LDO 模式），
    bootloader 也没写过。唤醒时状态机重新应用这套配置，所以它必须描述"当前真正运行的
-   状态"——`Pmu::new` 现在会写好。
+   状态"——`Pmu::init` 现在会写好。
 3. **出入睡眠有顺序**：睡眠会断掉模拟总线主控（regi2c）和 PLL，而 PLL 分频寄存器在
    模拟总线上，所以唤醒后要**先恢复 regi2c，再重配并重新校准 SPLL/CPLL，最后才把
    `ROOT_CLK` 切回 CPLL**；入睡前则相反，先把 CPU 切到 XTAL。
@@ -2359,22 +2359,37 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 两个实用注意点：USB Serial/JTAG 控制台在睡眠后会重新枚举（主机要重新打开串口），
 而且主机没打开时 `write` 会丢数据（所以复位后立刻打印的日志会丢，要先等一会儿）。
 
-**深睡还没打通**（ESP32-P4 v3.2）。上板得到的两条结论：
+**深睡已打通**（ESP32-P4 v3.2）：`Pmu::deep_sleep` 关掉 `PD_TOP`、`PD_CNNT`、`PD_HP_MEM`、
+`PD_HP_CPU` 与 LP 外设域之后，RTC 定时器把芯片唤醒（`Wakeup::TIMER0`、复位原因
+`ResetReason::CorePmuPowerDown`），ROM 重启后程序继续跑，`deep_sleep` 示例即是这条路径。
 
-- **睡眠前必须先把芯片从板上的 DC-DC 换到片内 HP 稳压器上**。DC-DC 靠芯片的反馈环
-  稳压，而深睡要关掉它正在稳的那个域；只写 `PMU_DCM_CTRL.off_req` 而不先让稳压器接管，
-  芯片会当场断电（实测如此）。正确顺序是 IDF 的
-  `pmu_sleep_increase_ldo_volt → 等 185 µs → pmu_sleep_shutdown_dcdc`：把 HP 稳压器
-  的 `dbias` 提到 30 接管、把 DC-DC 目标电压先降下来、等它稳定，再关 DC-DC（
-  `PMU_DCM_CTRL` 在 TRM 的寄存器章节里没有，偏移 `0x204`、`OFF_REQ` 位 1、
-  `DONE_FORCE` 位 7，取自厂商头文件）。这一段已经上板验证：交接之后核还能继续跑。
-- **交接之后芯片就不回来了**：进入睡眠后既没有被唤醒，也没有被 RTC 看门狗复位（看门狗
-  已武装 5 s 且不随睡眠暂停）——说明常电域既没拿到时钟也没拿到电。已排除：`LP_SLEEP`
-  保留 RC_FAST、去掉 PMU 等待 LP CPU 进入 halt 的两个条件、以及
-  `PD_TOP`/`PD_CNNT`/`PD_CPU`/`PD_HP_MEM` 的各种组合。域断电之后 HP 核看不到状态机，
-  下一步需要能在睡眠中存活的观察者。
+除上面浅睡的三条之外，深睡还要做到四件事，缺一件就停在切换态：
 
-`Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。
+1. **启动时清掉所有 `PMU_POWER_PD_*_CNTL` 的 force 位**（复位值是 `0x1c`：强制上电、
+   强制不复位、强制不隔离）。它们压过状态机，域永远下不了电。`Pmu::init` 会清。
+2. **`LP_FAST_CLK` 先切到 RC_FAST**：深睡会给晶振掉电，而状态机、`LP_DYN_SLOW_CLK` 和
+   RTC 看门狗都跑在 `LP_FAST_CLK` 上，留在 XTAL 就会让整个常电域失钟。
+3. **从板上的 DC-DC 交接到片内 HP 稳压器**：DC-DC 靠芯片反馈环稳压，而深睡要关掉它正在
+   稳的那个域。顺序照 IDF：`dbias` 提到 30 让稳压器接管 → DC-DC 目标电压降到 24 →
+   等 185 µs → `PMU_DCM_CTRL.off_req|done_force` 关掉 DC-DC。另外**每次启动**还要做一遍
+   IDF `rtc_clk_init` 的 "Switch to DCDC"（摘出反馈分压器 → `ON_REQ` 写触发 → 稳定 1 ms
+   → `LP_FIB_SEL=0xEF` → 放回），`PMU_DCM_CTRL` 的 `ON_REQ` 是写触发、复位不置位。
+4. **电源开关的等待值是"时间"而不是"周期数"**（这是关域必卡死的根因）：`POWER_WAIT_TIMER0/1`、
+   `POWER_CK_WAIT_CNTL`、`SLP_WAKEUP_CNTL3/5/7` 里的计数器跑在 LP 快/慢时钟上，必须用
+   **µs 常数 × 实际时钟频率**换算（IDF 的 `PMU_SLEEP_MC_DEFAULT` +
+   `pmu_sleep_param_config_default`）。照 TRM 写死周期数会让上电等待只有 32 而正确值是
+   437，状态机给域重新上电的时间不够，`HP_ACTIVE → HP_SLEEP` 就永远走不完——
+   `PMU_MAIN_STATE.current_st` 停在 2、`ACTIVE_SWITCH_SLEEP_END` 永不置位，唤醒源只被
+   记录不被处理。同一处缺陷也会让**浅睡关域**卡死。`Pmu` 现在按 `lp_slow_hz()`/
+   `lp_fast_hz()` 换算：最小睡眠 450 µs、HP 模拟等待 260 µs、LP 模拟等待 154 µs、
+   供电等待 2 µs、HP 上电等待 26 µs、晶振稳定 250 µs、PLL 稳定 50 µs。
+
+深睡期间有两件事要记住：**不要暂停 RWDT**（`DeepSleep::keep_watchdog_running`），它是
+唯一能从"睡不回来"里救回芯片的东西；`keep_hp_domains()` 只门控时钟、不下电，唤醒是
+原地继续，用来换更短的唤醒延迟。
+
+`Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧的收尾（关
+`LP_SLEEP` 振荡器、GPIO 隔离、flash DPD、睡眠电压）见路线图 2.1 的 `pmu` 待办。
 
 ## 定时器
 
