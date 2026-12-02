@@ -48,6 +48,10 @@ path = "src/lp_sleep_watch.rs"
 name = "lp_wake_hp"
 path = "src/lp_wake_hp.rs"
 
+[[bin]]
+name = "lp_pin_wake"
+path = "src/lp_pin_wake.rs"
+
 [dependencies]
 esp32p4-lp = { path = "../esp32p4-lp" }
 

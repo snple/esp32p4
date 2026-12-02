@@ -339,6 +339,11 @@ path = "src/sleep_current.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "lp_pin_wake"
+path = "src/lp_pin_wake.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "deep_sleep_lp_wake"
 path = "src/deep_sleep_lp_wake.rs"
 required-features = ["defmt"]
