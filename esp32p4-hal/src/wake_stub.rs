@@ -267,14 +267,20 @@ pub unsafe fn install_sleeping(period_us: u64, wakes: u32, slow_hz: u32) {
         ROM_ENTRY as u32,
     ];
 
-    // SAFETY: the caller guarantees the LP SRAM area is free and clocked.
-    unsafe { install(&STUB) };
+    // Everything the stub reads goes in **before** the vector is pointed at it:
+    // `install` clears the vector as its last step, and a reset that landed
+    // between that and the parameters would run the stub against whatever the
+    // previous session left there.
     for (index, word) in table[..len].iter().enumerate() {
+        // SAFETY: the caller guarantees the LP SRAM area is free and clocked.
         unsafe { ((TABLE_BASE + index * 4) as *mut u32).write_volatile(*word) };
     }
     for (index, word) in params.iter().enumerate() {
+        // SAFETY: as above.
         unsafe { ((PARAMS + index * 4) as *mut u32).write_volatile(*word) };
     }
+    // SAFETY: the caller guarantees the LP SRAM area is free and clocked.
+    unsafe { install(&STUB) };
 }
 
 /// The count of wakes the stub has been entered for.
