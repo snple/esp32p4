@@ -1,7 +1,10 @@
-# The deep-sleep wake stub, as assembled into `STUB` in `wake_stub.rs`.
+# The deep-sleep wake stub, as assembled into `STUB` in
+# `esp32p4-hal/src/wake_stub.rs`.
 #
-# `cargo xtask stub-image` assembles this file for rv32ima, compares the bytes
-# with the array in the driver, and rewrites the array with `--write`. The
+# It sits in the workspace root next to `esp32p4.yaml` for the same reason that
+# file does: both are inputs that produce checked-in code, not sources of a
+# crate. `cargo xtask stub-image` assembles this file for rv32ima, compares the
+# bytes with the driver's array, and rewrites the array with `--write`. The
 # listing is the source of truth: the array is generated, not edited by hand.
 #
 # It is entered at 0x5010_8000 by the reset that ends a deep sleep, with no

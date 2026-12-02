@@ -5,7 +5,8 @@
 //! HAL itself: a library has no build script that may cross-compile assembly for
 //! the target, and the array has to be a plain `const` for the driver to copy.
 //! The listing is therefore the source of truth and this command is what turns
-//! it into bytes.
+//! it into bytes. It lives in the workspace root next to `esp32p4.yaml`, for the
+//! same reason: both are inputs that produce checked-in code.
 
 use std::path::Path;
 use std::process::Command;

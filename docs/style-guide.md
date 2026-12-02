@@ -12,13 +12,15 @@ CPU 是 RISC-V RV32IMAFC（stable 目标使用 `riscv32imafc-unknown-none-elf`�
 
 ```
 esp32p4/                 # 工作区根
+├── esp32p4.yaml         # 寄存器表：PAC 的输入（cargo xtask gen-pac）
+├── esp32p4-wake-stub.S  # 深睡唤醒桩：STUB 数组的输入（cargo xtask stub-image）
 ├── esp32p4-hal/         # HAL：本指南的主角（手写，面向用户）
 ├── esp32p4-pac/         # 由 `esp32p4.yaml` 生成的 PAC（勿手改 src/generated）
 ├── esp32p4-rt/          # 运行时：_start、trap、link.x、CSR/asm
 ├── esp32p4-macro/       # 过程宏：#[main]
 ├── esp32p4-examples/    # 独立二进制示例（blink）
 ├── docs/                # 设计/启动说明（本文件、boot.md、lp-core.md、usage.md、system.md）
-└── xtask/               # 构建辅助（cargo xtask gen-pac）
+└── xtask/               # 构建辅助（cargo xtask gen-pac / stub-image）
 ```
 
 分层原则：

@@ -2462,7 +2462,7 @@ LP SRAM 并清这一位。桩必须自己设栈指针（LP SRAM）、不调用�
 （那时 `CK_EN_LP_RAM` 还没开，会卡总线）。
 
 镜像不再靠手写字节：汇编清单在
-[`esp32p4-hal/src/wake_stub/stub.S`](../esp32p4-hal/src/wake_stub/stub.S)，参数块布局用 `.equ`
+[`esp32p4-wake-stub.S`](../esp32p4-wake-stub.S)（仓库根目录，和 `esp32p4.yaml` 一起），参数块布局用 `.equ`
 写在文件头，`cargo xtask stub-image` 用 `clang --target=riscv32-unknown-elf -march=rv32ima`
 汇编、从 `.text` 取字节、与 [`wake_stub.rs`](../esp32p4-hal/src/wake_stub.rs) 里的 `STUB`
 数组逐字节比对；不一致时报出第一个不同的字，加 `--write` 就把数组重写回去（幂等）。改桩代码

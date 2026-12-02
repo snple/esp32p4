@@ -74,7 +74,7 @@ enum Commands {
     /// differs, so the array cannot drift away from the code it came from.
     /// Needs `clang` (or another assembler that takes the same flags) on PATH.
     StubImage {
-        /// Assembly listing (default: esp32p4-hal/src/wake_stub/stub.S)
+        /// Assembly listing (default: esp32p4-wake-stub.S in workspace root)
         #[arg(long)]
         listing: Option<PathBuf>,
 
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
             write,
         } => {
             let root = workspace_root();
-            let listing = listing.unwrap_or_else(|| root.join("esp32p4-hal/src/wake_stub/stub.S"));
+            let listing = listing.unwrap_or_else(|| root.join("esp32p4-wake-stub.S"));
             let source = source.unwrap_or_else(|| root.join("esp32p4-hal/src/wake_stub.rs"));
             stub_image::run(&listing, &source, &assembler, write)
         }

@@ -223,7 +223,8 @@ cargo xtask gen-pac --check    # 仅校验生成代码是否与寄存器表一�
 深睡唤醒桩是手写的 RISC-V 汇编，最终以 `const` 数组形式放在
 [`esp32p4-hal/src/wake_stub.rs`](../esp32p4-hal/src/wake_stub.rs) 里：HAL 是库，没有能跑交叉
 汇编的 build script，所以镜像不能由它自己生成。源文件是
-[`esp32p4-hal/src/wake_stub/stub.S`](../esp32p4-hal/src/wake_stub/stub.S)：
+[`esp32p4-wake-stub.S`](../esp32p4-wake-stub.S)，和 `esp32p4.yaml` 放在仓库根目录：两者都是
+“生成已提交代码的输入”，不是某个 crate 的源码：
 
 ```bash
 cargo xtask stub-image            # 汇编清单并与数组逐字节比对
