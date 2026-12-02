@@ -99,6 +99,24 @@ pub fn arm_wakeup_output(pin: u8) {
     gpio().status_w1tc.write_bits(1 << pin);
 }
 
+/// Sets the level of a pad [`arm_wakeup_output`] turned into an output.
+///
+/// The HP side can drive the same register the LP core does, which makes a pad
+/// level something a test can put where it wants before asking for a sleep —
+/// the `EXT_IO` comparator looks at the pad, not at who drives it.
+///
+/// # Panics
+///
+/// Panics when `pin` is 16 or above.
+pub fn drive(pin: u8, high: bool) {
+    assert!(pin < COUNT, "LP GPIO only has pins 0..=15");
+    if high {
+        gpio().out_w1ts.write_bits(1 << pin);
+    } else {
+        gpio().out_w1tc.write_bits(1 << pin);
+    }
+}
+
 /// How the wake logic reacts to the pad.
 ///
 /// The values are the interrupt types of the pad's own register

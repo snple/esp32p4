@@ -324,6 +324,11 @@ path = "src/light_sleep.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "light_sleep_reject"
+path = "src/light_sleep_reject.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "deep_sleep"
 path = "src/deep_sleep.rs"
 required-features = ["defmt"]

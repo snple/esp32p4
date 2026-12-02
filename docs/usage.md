@@ -22,6 +22,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
+| `light_sleep_reject` | 拒绝睡眠的 A/B：LP pad 配成低电平输出并 arm `EXT_IO` 低电平，同一个条件分别“不拒绝”（立即唤醒）与 `rejecting(EXT_IO)`（空掩码 + `reject_cause()`），最后把 pad 拉高证明拒绝掩码对正常睡眠无副作用；睡眠时长用 `Pmu::timer_ticks()` 量 |
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
 | `lp_pin_wake` | 深睡被**真实的 LP 引脚边沿**唤醒：HP 把 LP GPIO0 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x1`（不需要跳线） |
@@ -2341,7 +2342,15 @@ assert!(cause.contains(Wakeup::TIMER0));
   漏了会让 flash 在睡眠中断电，而唤醒后要执行的指令就在 flash 里。
 - **拒绝睡眠**：`LightSleep::rejecting(Wakeup::...)` 允许某些源在“外设正忙”时拒绝请求，
   状态机会放弃切换、原地返回：`light_sleep` 返回空掩码，`reject_cause()` 指出是谁拒的。
-  深睡没有这个能力——入口不返回，被拒会让核停在那里。
+  深睡没有这个能力——入口不返回，被拒会让核停在那里。**已上板验证**（`light_sleep_reject`）：
+  `EXT_IO` 是电平比较器，把 LP pad 配成低电平输出、同时按低电平 arm，请求发出时该源已经
+  成立——不加拒绝掩码时睡眠立刻结束并报 `EXT_IO`，加了之后 `reject_cause()` = `EXT_IO`、
+  `light_sleep` 返回空掩码，pad 拉高后同一掩码不影响一次 100 ms 的定时睡眠。
+  两个实现细节：①`SLP_WAKEUP_STATUS0` 是**锁存**的，被拒的请求根本没睡，里面留的还是上一轮
+  的位，所以“是否被拒”要看结束等待的中断位（`Pmu::last_sleep_interrupt()`，bit30 = 拒绝、
+  bit31 = 唤醒），命中拒绝时 `light_sleep` 返回空掩码；②**别用 `delay::micros()` 量睡眠**，
+  它读 HP 机器定时器，睡眠期间不走（实测一次 100 ms 的睡眠只“量到”约 400 µs），
+  要用 `Pmu::timer_ticks()`——LP 定时器在常电域，睡眠中照常计数。
 - **看门狗可以用来兜底**：`LP_WDT` 在 LP 域里照常计数，配成 stage0 = 系统复位、并且
   不让 PMU 在睡眠中暂停它（`LightSleep::keep_watchdog_running`），一次叫不回来的睡眠
   就会以复位收场，而不是把芯片停在那里（复位原因

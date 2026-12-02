@@ -496,6 +496,8 @@ pub struct Pmu<'d> {
     clocks: &'d ClockTree,
     /// `LP_FAST_CLK` mux value to put back after a sleep that moved it.
     saved_fast: core::cell::Cell<u32>,
+    /// `PMU_INT_RAW` as the last [`light_sleep`](Self::light_sleep) saw it.
+    last_sleep_interrupt: core::cell::Cell<u32>,
 }
 
 impl<'d> Pmu<'d> {
@@ -575,6 +577,7 @@ impl<'d> Pmu<'d> {
             timer,
             clocks,
             saved_fast: core::cell::Cell::new(0),
+            last_sleep_interrupt: core::cell::Cell::new(0),
         }
     }
 
@@ -591,6 +594,7 @@ impl<'d> Pmu<'d> {
             timer: unsafe { LP_TIMER::steal() },
             clocks,
             saved_fast: core::cell::Cell::new(0),
+            last_sleep_interrupt: core::cell::Cell::new(0),
         })
     }
 
@@ -761,6 +765,20 @@ impl<'d> Pmu<'d> {
         Wakeup(self.pmu.slp_wakeup_status0.read_bits() & pmu::SlpWakeupStatus0::WAKEUP_CAUSE_MASK)
     }
 
+    /// `PMU_INT_RAW` as the last [`light_sleep`](Self::light_sleep) left its
+    /// wait loop.
+    ///
+    /// Bit 31 is "a wake-up source fired" and bit 30 is "a source refused the
+    /// request", the two ways that loop ends. Read it when
+    /// [`reject_cause`](Self::reject_cause) is empty but the sleep was over
+    /// before it started: a request the hardware ends in microseconds is one
+    /// whose wake conditions were already true, and the cause register then
+    /// holds whatever the previous session left there.
+    #[inline]
+    pub fn last_sleep_interrupt(&self) -> u32 {
+        self.last_sleep_interrupt.get()
+    }
+
     /// The sources that refused a sleep request, if any did.
     #[inline]
     pub fn reject_cause(&self) -> Wakeup {
@@ -781,6 +799,12 @@ impl<'d> Pmu<'d> {
     /// [`Wakeup::TIMER0`] without arming the comparator sleeps until something
     /// else happens.
     ///
+    /// A request that a source refuses — [`LightSleep::rejecting`] — returns an
+    /// empty mask and leaves the source in [`reject_cause`](Self::reject_cause):
+    /// the chip never slept, so there is no wake-up to report. The status
+    /// register still holds what the last real wake left in it, which is why the
+    /// refusal is read from the interrupt that ended the wait instead.
+    ///
     /// Interrupts are disabled for the duration: an enabled interrupt would be
     /// taken the moment the core starts again, before the pad sleep select is
     /// back to "active".
@@ -789,10 +813,15 @@ impl<'d> Pmu<'d> {
         let dividers = self.clocks.dividers();
         self.setup_sleep(sources, config);
         self.cpu_to_xtal();
-        let cause = crate::interrupt::free(|_| enter_sleep(&self.pmu));
+        let (cause, interrupt) = crate::interrupt::free(|_| enter_sleep(&self.pmu));
+        self.last_sleep_interrupt.set(interrupt);
         self.cpu_restore(root, dividers);
         self.teardown_sleep(config);
-        cause
+        if interrupt & pmu::IntRaw::SOC_SLEEP_REJECT_INT_RAW != 0 {
+            Wakeup::NONE
+        } else {
+            cause
+        }
     }
 
     /// Runs the CPU from the crystal at 40 MHz, which is the only clock the
@@ -1562,7 +1591,7 @@ fn switch_to_dcdc(pmu: &pmu::RegisterBlock) {
 /// the core has no clock, so an instruction fetched from flash would never
 /// arrive.
 #[ramfunc]
-fn enter_sleep(pmu: &pmu::RegisterBlock) -> Wakeup {
+fn enter_sleep(pmu: &pmu::RegisterBlock) -> (Wakeup, u32) {
     request_sleep(pmu);
 
     // The core stops here and starts again when the PMU reports either a
@@ -1570,12 +1599,10 @@ fn enter_sleep(pmu: &pmu::RegisterBlock) -> Wakeup {
     loop {
         let raw = pmu.int_raw.read_bits();
         if raw & (pmu::IntRaw::SOC_WAKEUP_INT_RAW | pmu::IntRaw::SOC_SLEEP_REJECT_INT_RAW) != 0 {
-            break;
+            return (release_sleep(pmu), raw);
         }
         core::hint::spin_loop();
     }
-
-    release_sleep(pmu)
 }
 
 /// Requests the sleep and parks the core, all of it from RAM.
