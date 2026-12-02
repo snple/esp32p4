@@ -24,6 +24,19 @@
 //! packet, so a full FIFO means "no host listening" just as much as "host is
 //! busy".
 //!
+//! Two rules keep a host that was away from costing the port for good, and both
+//! were learnt the hard way on a board whose console kept going quiet after a
+//! deep-sleep wake:
+//!
+//! - `WR_DONE` is written **only when bytes are queued and not yet handed
+//!   over**. A hand-over with an empty FIFO is a packet with nothing in it, and
+//!   repeating it while a packet is still pending can leave the FIFO full for
+//!   good.
+//! - A packet that the host has not collected is never re-triggered. The driver
+//!   remembers whether it queued bytes since the last hand-over and, when the
+//!   FIFO stays full with nothing of its own in it, waits instead of writing
+//!   `WR_DONE` again.
+//!
 //! # Host presence
 //!
 //! There is no way to tell a busy host from an absent one, so the driver never
@@ -76,6 +89,8 @@ const HOST_TIMEOUT_SPINS: u32 = 1_000_000;
 /// CDC-ACM serial port over the USB Serial/JTAG controller.
 pub struct UsbSerialJtag {
     usb: USB_DEVICE,
+    /// Bytes sit in the TX FIFO and have not been handed over yet.
+    pending: core::cell::Cell<bool>,
 }
 
 impl UsbSerialJtag {
@@ -89,6 +104,12 @@ impl UsbSerialJtag {
     /// host for a few hundred milliseconds, and `espflash monitor` would have to
     /// reopen the port. Everything the driver relies on is either idempotent or
     /// restored here, so a running bootloader session keeps working.
+    ///
+    /// A sleep that stops this peripheral's clock leaves it mid-transfer, and a
+    /// fresh `init` does not by itself clear that: the port can stay silent
+    /// until the chip is power-cycled. Resetting the module here would clear it
+    /// at the cost of forcing a re-enumeration on every boot, so it is left out
+    /// until there is a measurement that says it helps.
     pub fn init(usb: USB_DEVICE, clkrst: &HP_SYS_CLKRST, aon: &LP_AON_CLKRST) -> Self {
         // APB clock for the register block, plus the 48 MHz clock of the
         // internal full-speed PHY.
@@ -107,7 +128,10 @@ impl UsbSerialJtag {
         usb.conf0.clr_usb_serial_jtag_phy_sel();
         usb.conf0.set_usb_serial_jtag_usb_pad_enable();
 
-        Self { usb }
+        Self {
+            usb,
+            pending: core::cell::Cell::new(false),
+        }
     }
 
     /// Give the peripheral back.
@@ -129,11 +153,16 @@ impl UsbSerialJtag {
     }
 
     /// Queue one byte, returning `false` if the TX FIFO is full.
+    ///
+    /// A byte that cannot be queued leaves the FIFO and the driver's state
+    /// untouched, so the caller can retry after [`flush`](Self::flush) or give
+    /// up without confusing the next write.
     pub fn try_write_byte(&self, byte: u8) -> bool {
         if !self.is_tx_free() {
             return false;
         }
         self.usb.ep1.write_bits(byte as u32);
+        self.pending.set(true);
         true
     }
 
@@ -143,23 +172,21 @@ impl UsbSerialJtag {
     /// prefer [`write`](Self::write) or [`try_write_byte`](Self::try_write_byte)
     /// in code that may run without a cable.
     pub fn write_byte(&self, byte: u8) {
-        while !self.try_write_byte(byte) {
-            self.flush();
+        while !self.queue(byte) {
+            core::hint::spin_loop();
         }
     }
 
     /// Queue as much of `data` as the host accepts.
     ///
-    /// Full packets are handed over on the way; the rest is dropped once the
-    /// host stops collecting. Flushing the tail is left to the caller.
+    /// Packets are handed over on the way; the rest is dropped once the host
+    /// stops collecting. Flushing the tail is left to the caller.
     ///
     /// Returns the number of bytes queued.
     pub fn write(&self, data: &[u8]) -> usize {
         let mut written = 0;
         for &byte in data {
-            // A full FIFO means the 64-byte packet is waiting for the host:
-            // hand it over and retry the byte that did not fit.
-            if !self.try_write_byte(byte) && (!self.flush() || !self.try_write_byte(byte)) {
+            if !self.queue(byte) {
                 break;
             }
             written += 1;
@@ -175,9 +202,17 @@ impl UsbSerialJtag {
     /// Hand everything queued so far to the host and wait until it is collected.
     ///
     /// Returns `false` if the host did not pick up the packet within ~10 ms,
-    /// which normally means there is no cable attached. The bytes are then
-    /// still in the FIFO; a later flush retries them.
+    /// which normally means there is no cable attached or nothing is reading the
+    /// port. Nothing is lost by that: the packet is with the peripheral, and the
+    /// next write waits for the host to collect it.
     pub fn flush(&self) -> bool {
+        // Nothing queued means there is nothing to hand over. Writing `WR_DONE`
+        // here would be an empty packet, and doing that while a real packet is
+        // still pending is what used to leave the FIFO full for good.
+        if !self.pending.replace(false) {
+            return true;
+        }
+
         self.usb.ep1_conf.write_bits(EP1_CONF_WR_DONE);
 
         // The host only gets to see `WR_DONE` after a few PHY cycles; without
@@ -187,6 +222,34 @@ impl UsbSerialJtag {
             core::hint::spin_loop();
         }
 
+        self.wait_free()
+    }
+
+    /// One byte into the FIFO, handing over a full packet if that is what is in
+    /// the way.
+    ///
+    /// Returns `false` only when the host has stopped collecting: the FIFO is
+    /// full and either a packet this driver queued has just been handed over
+    /// without the host taking it, or a packet from an earlier hand-over is
+    /// still pending. Neither is retried — re-triggering `WR_DONE` on a pending
+    /// packet is what leaves the port dead.
+    fn queue(&self, byte: u8) -> bool {
+        if self.try_write_byte(byte) {
+            return true;
+        }
+        if self.pending.get() {
+            self.flush();
+            return self.try_write_byte(byte);
+        }
+        // Someone else's packet is pending; wait for the host, do not re-arm it.
+        if !self.wait_free() {
+            return false;
+        }
+        self.try_write_byte(byte)
+    }
+
+    /// Wait for the host to collect the pending packet, up to the timeout.
+    fn wait_free(&self) -> bool {
         let mut spins = HOST_TIMEOUT_SPINS;
         while !self.is_tx_free() {
             if spins == 0 {
@@ -358,12 +421,19 @@ pub mod logger {
         clkrst.soc_clk_ctrl2.reg_usb_device_apb_clk_en()
     }
 
-    /// Set once a flush timed out, so the next frames are dropped without
-    /// waiting again. Cleared as soon as the FIFO reports room, which means the
-    /// host came back.
+    /// Set once a frame could not be handed over, so the frames that follow are
+    /// dropped without waiting again. Cleared as soon as the FIFO reports room,
+    /// which means the host came back.
     static STALLED: AtomicBool = AtomicBool::new(false);
 
-    /// Queue one byte, dropping it when the FIFO stays full.
+    /// Bytes sit in the TX FIFO and have not been handed over yet.
+    ///
+    /// `WR_DONE` must not be written without this, and must not be written twice
+    /// for the same packet: an empty hand-over and a re-triggered one both leave
+    /// the port unusable, which is what used to happen after a sleep.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+
+    /// Queue one byte, dropping the frame when the FIFO stays full.
     #[inline]
     fn push(byte: u8) {
         if !running() {
@@ -372,25 +442,23 @@ pub mod logger {
 
         let usb = regs();
         if !usb.ep1_conf.usb_serial_jtag_serial_in_ep_data_free() {
-            // No host, or one that stopped reading: drop the frame instead of
-            // stalling the core inside a log statement.
-            if STALLED.load(Ordering::Relaxed) {
-                return;
+            // A full FIFO can be a packet of our own waiting for the host: hand
+            // it over, then look again.
+            if PENDING.load(Ordering::Relaxed) {
+                hand_over();
             }
-            let mut spins = HOST_TIMEOUT_SPINS;
-            while !usb.ep1_conf.usb_serial_jtag_serial_in_ep_data_free() {
-                if spins == 0 {
-                    STALLED.store(true, Ordering::Relaxed);
-                    return;
-                }
-                spins -= 1;
-                core::hint::spin_loop();
+            if !usb.ep1_conf.usb_serial_jtag_serial_in_ep_data_free() {
+                // No host, or one that stopped reading: drop the frame instead
+                // of stalling the core inside a log statement.
+                STALLED.store(true, Ordering::Relaxed);
+                return;
             }
         } else {
             STALLED.store(false, Ordering::Relaxed);
         }
 
         usb.ep1.write_bits(byte as u32);
+        PENDING.store(true, Ordering::Relaxed);
     }
 
     #[inline]
@@ -400,10 +468,11 @@ pub mod logger {
         }
     }
 
-    /// Hand the queued bytes to the host as one packet.
+    /// Hand the queued bytes to the host as one packet, and wait for it to be
+    /// collected.
     #[inline]
     fn hand_over() {
-        if !running() || STALLED.load(Ordering::Relaxed) {
+        if !running() || !PENDING.swap(false, Ordering::Relaxed) {
             return;
         }
 
@@ -421,6 +490,7 @@ pub mod logger {
             spins -= 1;
             core::hint::spin_loop();
         }
+        STALLED.store(false, Ordering::Relaxed);
     }
 
     unsafe impl defmt::Logger for Logger {
@@ -466,9 +536,7 @@ pub mod logger {
                 let restore = STATE.restore.get().read();
                 STATE.taken.store(false, Ordering::Relaxed);
                 // One packet per frame keeps the monitor's output line-based.
-                if running() {
-                    regs().ep1_conf.write_bits(EP1_CONF_WR_DONE);
-                }
+                hand_over();
                 critical_section::release(restore);
             }
         }
