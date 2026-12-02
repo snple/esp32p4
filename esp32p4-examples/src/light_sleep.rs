@@ -51,7 +51,7 @@ fn main() -> ! {
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
 
-    let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, &clocks);
+    let pmu = Pmu::init(dp.PMU, dp.LP_TIMER, &clocks);
 
     let _ = writeln!(
         serial,

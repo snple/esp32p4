@@ -7,15 +7,13 @@
 //! cause is still there to read in the next run.
 //!
 //! The first run arms the RTC timer, prints why it is about to vanish and
-//! enters the sleep. The next run is meant to find `Wakeup::TIMER0` as the wake
-//! cause and report it instead of sleeping again.
+//! enters the sleep. The next run finds `Wakeup::TIMER0` as the wake cause and
+//! reports it instead of sleeping again.
 //!
-//! **It does not get there yet on the ESP32-P4 v3.2 board**: the entry
-//! completes and the chip stays dark, so this example currently ends with a
-//! power cycle. The RTC watchdog is armed for five seconds and left unpaused so
-//! that a sleep which never wakes ends in a reset rather than a stopped chip;
-//! it does not fire either, which is the report the run produces. The driver's
-//! `# Status` section has what has been ruled out.
+//! The sleep powers every digital domain down. The RTC watchdog is left running
+//! so a sleep that never wakes ends in a reset instead of a stopped chip; the
+//! driver's `# Status` section explains what the state machine needs for this to
+//! complete.
 //!
 //! ```text
 //! cargo run --bin deep_sleep
@@ -47,9 +45,8 @@ const SLEEP_US: u64 = 2_000_000;
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
     let mut serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
-
     // The console drops whatever it cannot hand over, and the host takes a
-    // moment to open the port after the chip restarts: without this the log
+    // moment to open the port after the chip restarts: without this the report
     // below is lost and a run that never wakes leaves nothing behind.
     for _ in 0..20_000_000u32 {
         core::hint::spin_loop();
@@ -58,19 +55,44 @@ fn main() -> ! {
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
 
-    let pmu = Pmu::new(dp.PMU, dp.LP_TIMER, &clocks);
-    let cause = pmu.wake_cause();
+    let pmu = Pmu::init(dp.PMU, dp.LP_TIMER, &clocks);
+
+    // The run before this one armed the RTC watchdog, and its configuration
+    // lives in the always-on domain, so it is still counting. Take it down
+    // before anything else: both the report below and the wait for a host take
+    // longer than its timeout.
+    disarm_rtc_watchdog();
+
+    // The wake status is read-only and lives in the always-on domain, so it also
+    // still holds whatever the last *light* sleep in this power session
+    // returned. `LP_STORE8[0]` is the bit `Pmu::deep_sleep` sets, and that the
+    // ROM reads, to ask for the deep-sleep wake path: only a real sleep wake
+    // left it behind, so it is what makes the status trustworthy here.
+    let lp_sys = unsafe { &*esp32p4_hal::pac::LP_SYS::PTR };
+    let woke_from_deep_sleep = lp_sys.lp_store8.read_bits() & 1 != 0;
+    lp_sys.lp_store8.modify_bits(|v| v & !1);
+    // The USB Serial/JTAG device goes off the bus with the sleep, so the host
+    // only starts reading again a moment after the wake, and the console drops
+    // whatever it cannot hand over in the meantime.
+    if woke_from_deep_sleep {
+        delay::delay_ms(1_500);
+    }
+    let cause = if woke_from_deep_sleep {
+        pmu.wake_cause()
+    } else {
+        Wakeup::NONE
+    };
 
     let _ = writeln!(
         serial,
-        "reset reason {:?}, wake cause {:#x}, PMU state {:#x}",
+        "reset {:?}, wake cause {:#x}, PMU state {:#x}",
         reset_reason(Cpu::ProCpu),
         cause.bits(),
         pmu.main_state()
     );
 
-    // The watchdog reset that ends a sleep which never woke: stop here rather
-    // than sleeping again, so the record below stays readable.
+    // The watchdog reset that ended a sleep which never woke: stop here rather
+    // than sleeping again, so the report stays readable.
     if reset_reason(Cpu::ProCpu) == Some(ResetReason::SysRwdg) {
         let _ = writeln!(
             serial,
@@ -95,8 +117,8 @@ fn main() -> ! {
     pmu.wakeup_timer(SLEEP_US);
     // Deep sleep is the one mode the core never returns from, so the RTC
     // watchdog is left counting through it: a sleep that never wakes ends in a
-    // reset, and the reset carries the PMU's own record of what happened.
-    arm_rtc_watchdog((pmu.slow_hz() * 5) as u32);
+    // reset rather than in a stopped chip.
+    arm_rtc_watchdog(pmu.slow_hz() * 5);
     let _ = writeln!(
         serial,
         "deep sleeping {SLEEP_US} us from state {:#x}; the chip restarts on the wake",
@@ -105,26 +127,56 @@ fn main() -> ! {
     pmu.deep_sleep(Wakeup::TIMER0, DeepSleep::new().keep_watchdog_running());
 }
 
+/// Stops the RTC watchdog left armed by the run before this one.
+fn disarm_rtc_watchdog() {
+    use esp32p4_hal::pac::LP_WDT;
+
+    // SAFETY: a fixed MMIO block; the sequence is the vendor HAL's
+    // `wdt_hal_write_protect_disable` + `wdt_hal_disable` +
+    // `wdt_hal_write_protect_enable`.
+    unsafe {
+        let wdt = &*LP_WDT::PTR;
+        wdt.wprotect.write_bits(0x50d8_3aa1);
+        wdt.config0.modify_bits(|v| v & !(1 << 31));
+        wdt.wprotect.write_bits(0);
+        wdt.int_clr.write_bits(u32::MAX);
+    }
+}
+
 /// Arms the RTC watchdog to reset the chip after `ticks` LP slow-clock ticks.
 ///
 /// Deep sleep is the one mode the core never returns from, so the watchdog is
 /// the only way back from a sleep that never wakes — and the reset it produces
 /// leaves the PMU's record of the attempt behind, which is what makes a failed
-/// sleep debuggable at all.
+/// sleep debuggable at all. It only counts if the always-on domain has a clock,
+/// which is what [`Pmu::deep_sleep`] arranges before it powers the crystal down.
 fn arm_rtc_watchdog(ticks: u32) {
-    use esp32p4_hal::pac::LP_WDT;
+    use esp32p4_hal::pac::{LP_AON_CLKRST, LP_WDT};
 
     // SAFETY: a fixed MMIO block, and the register writes are the sequence the
     // vendor HAL uses (`wdt_hal_init` + `wdt_hal_config_stage`).
     unsafe {
+        // The reset line has to be released before the block answers.
+        (&*LP_AON_CLKRST::PTR)
+            .lp_aonclkrst_lp_rst_en
+            .modify_bits(|v| {
+                v & !esp32p4_hal::pac::lp_aon_clkrst::LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_WDT
+            });
         let wdt = &*LP_WDT::PTR;
         wdt.wprotect.write_bits(0x50d8_3aa1);
         wdt.date
             .modify_bits(|v| v | esp32p4_hal::pac::lp_wdt::Date::CLK_EN);
-        // Stage 0 resets the whole chip; nothing else is staged. `PAUSE_IN_SLP`
+        // Stage 0 resets the whole system, which is the strongest action the
+        // RTC watchdog has on this chip (`RTC_WDT_STG0` = 4): anything less
+        // leaves the LP domain — and the PMU state machine inside it — as it
+        // was, so a sleep that got stuck stays stuck. `PAUSE_IN_SLP` (bit 9)
         // stays clear so the counter keeps going through the sleep.
+        //
+        // Stage 0's hold value is multiplied by an eFuse-selected factor
+        // (`WDT_DELAY_SEL`), so the real timeout is `ticks << (1 + sel)`: the
+        // five seconds below are a floor, not a bound.
         let wdt_en = 1 << 31;
-        let stg0_reset_system = 3 << 28;
+        let stg0_reset_system = 4 << 28;
         let sys_reset_length = 1 << 13;
         let reset_en = (1 << 11) | (1 << 10);
         wdt.config0
