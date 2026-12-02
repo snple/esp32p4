@@ -162,6 +162,19 @@
 //! holding the pads, and the state registers' values — the last three of which
 //! match ESP-IDF's deep-sleep preset field for field.
 //!
+//! ## What the sleep turns off
+//!
+//! Deep sleep's supply settings follow ESP-IDF's preset: `LP_SLEEP` keeps no
+//! gated oscillator at all — in that state the machine's `LP_DYN_FAST_CLK`
+//! follows `LP_SLOW_CLK`, and the RTC timer and the watchdog count on the same
+//! source, neither of which is behind these gates — `HP_SLEEP` keeps only the RC
+//! oscillator (the driver points `LP_FAST_CLK` at it) and the LP PLL, and the
+//! flash's own LDO channel (`SLP_MEM_DBIAS[3]`) goes away with the domain, so
+//! the copy of the code the wake runs comes back from a freshly powered flash.
+//! The one case that needs more is `LP_SLOW_CLK` on `XTAL32K`, which the driver
+//! notices and keeps powered. Light sleep keeps the flash channel, because it
+//! comes back in place.
+//!
 //! Two notes for anything that observes a sleep: the USB Serial/JTAG console
 //! re-enumerates across one, so a host has to reopen the port, and its writes
 //! are dropped while no host is attached, so a report printed straight after a
@@ -173,7 +186,7 @@ use esp32p4_pac::{
     LP_AON_CLKRST, LP_TIMER, PMU, cache,
     lp_aon_clkrst::LpAonclkrstLpClkPoEn,
     lp_sys,
-    lp_timer::{MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Update},
+    lp_timer::{MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Tar1High, Tar1Low, Update},
     pmu,
 };
 
@@ -586,6 +599,44 @@ impl<'d> Pmu<'d> {
         self.wakeup_timer_ticks(ticks);
     }
 
+    /// Arms [`Wakeup::TIMER1`] `micros` microseconds from now.
+    ///
+    /// The second comparator is what makes a sleep with two deadlines possible:
+    /// a first event that samples something and goes back to sleep, and a later
+    /// one that ends the sleep, or a deadline that a wake-up source can cancel.
+    pub fn wakeup_timer1(&self, micros: u64) {
+        let ticks = micros.saturating_mul(u64::from(self.slow_hz())) / 1_000_000;
+        self.wakeup_timer1_ticks(ticks);
+    }
+
+    /// Arms [`Wakeup::TIMER1`] `ticks` `LP_SLOW_CLK` cycles from now.
+    pub fn wakeup_timer1_ticks(&self, ticks: u64) {
+        let target = self.timer_ticks().wrapping_add(ticks);
+        let timer = &self.timer;
+        timer
+            .tar1_high
+            .modify_bits(|v| v & !Tar1High::MAIN_TIMER_TAR_EN1);
+        timer
+            .tar1_low
+            .write_bits(target as u32 & Tar1Low::MAIN_TIMER_TAR_LOW1_MASK);
+        timer
+            .tar1_high
+            .write_bits((target >> 32) as u32 & Tar1High::MAIN_TIMER_TAR_HIGH1_MASK);
+        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
+        timer
+            .tar1_high
+            .modify_bits(|v| v | Tar1High::MAIN_TIMER_TAR_EN1);
+        timer.int_clr.write_bits(u32::MAX);
+    }
+
+    /// Disarms comparator 1.
+    pub fn cancel_timer1(&self) {
+        self.timer
+            .tar1_high
+            .modify_bits(|v| v & !Tar1High::MAIN_TIMER_TAR_EN1);
+        self.timer.int_clr.write_bits(u32::MAX);
+    }
+
     /// Arms [`Wakeup::TIMER0`] `ticks` `LP_SLOW_CLK` cycles from now.
     pub fn wakeup_timer_ticks(&self, ticks: u64) {
         let target = self.timer_ticks().wrapping_add(ticks);
@@ -940,10 +991,13 @@ impl<'d> Pmu<'d> {
             pmu::HpSleepSysclk::HP_SLEEP_SYS_CLK_SLP_SEL | pmu::HpSleepSysclk::HP_SLEEP_ICG_SLP_SEL,
         );
         pmu.hp_sleep_xtal.write_bits(0);
+        // `SLP_MEM_DBIAS[3]` is the flash's own LDO channel. ESP-IDF's
+        // deep-sleep preset leaves it off (`xpd_0p1a` is only set for a wake-up
+        // that keeps the domain), so the flash loses power here and the ROM
+        // brings it back on the wake; the light-sleep path keeps it on, because
+        // that one comes back in place.
         pmu.hp_sleep_hp_regulator0.write_bits(
-            (DEEP_SLEEP_DBIAS << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_DBIAS_OFFSET)
-                | (FLASH_LDO_ON
-                    << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_SLP_MEM_DBIAS_OFFSET),
+            DEEP_SLEEP_DBIAS << pmu::HpSleepHpRegulator0::HP_SLEEP_HP_REGULATOR_DBIAS_OFFSET,
         );
         pmu.hp_sleep_hp_regulator1.write_bits(0);
         pmu.hp_sleep_bias
@@ -955,11 +1009,23 @@ impl<'d> Pmu<'d> {
         // too (`PMU_SLEEP_POWER_CONFIG_DEFAULT` sets `peri_pd_en` only for the
         // `LP_SLEEP` state).
         pmu.hp_sleep_lp_dig_power.write_bits(0);
+        // The RC oscillator and the LP PLL, plus whatever `LP_SLOW_CLK` is
+        // running from: the state machine walks out of the sleep on that clock,
+        // and the RTC timer and the watchdog count on it. With the slow RC
+        // oscillator — the reset choice and the only one without a power gate —
+        // nothing else is needed, which is what ESP-IDF's deep-sleep preset
+        // describes for its default configuration.
+        let slow_clock = match self.clocks.lp_slow_source() {
+            Some(crate::clock::LpSlowSource::Xtal32k) => {
+                pmu::HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K
+            }
+            // `OscSlow` is fed from outside the chip; `RcSlow` has no gate.
+            _ => 0,
+        };
         pmu.hp_sleep_lp_ck_power.write_bits(
             pmu::HpSleepLpCkPower::HP_SLEEP_XPD_LPPLL
                 | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_FOSC_CLK
-                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K
-                | pmu::HpSleepLpCkPower::HP_SLEEP_XPD_RC32K,
+                | slow_clock,
         );
         // The LP regulator has to stay on: it feeds the PMU itself.
         pmu.hp_sleep_lp_regulator0.write_bits(
@@ -971,26 +1037,19 @@ impl<'d> Pmu<'d> {
             DEEP_SLEEP_LP_DRV_B << pmu::HpSleepLpRegulator1::HP_SLEEP_LP_REGULATOR_DRV_B_OFFSET,
         );
 
-        // `LP_SLEEP` is the state the machine settles in once the HP domain is
-        // gone. The oscillators the LP system can pick its slow and fast clocks
-        // from stay powered, exactly as ESP-IDF's deep-sleep preset leaves them
-        // (`PMU_SLEEP_POWER_CONFIG_DEFAULT`): the RTC timer and the watchdog
-        // that the caller armed run from one of them, and the PMU state machine
-        // needs its own work clock to walk back out of the sleep. Turning them
-        // off here — the reset value of the register only keeps `RC_FAST` —
-        // leaves the always-on domain without a clock, and the sleep then never
-        // ends and no watchdog can end it either. Only `PLL_LP_CLK` goes.
         pmu.lp_sleep_lp_dig_power
             .write_bits(if config.keep_lp_peripherals {
                 0
             } else {
                 pmu::LpSleepLpDigPower::LP_SLEEP_PD_LP_PERI_PD_EN
             });
-        pmu.lp_sleep_lp_ck_power.write_bits(
-            pmu::LpSleepLpCkPower::LP_SLEEP_XPD_FOSC_CLK
-                | pmu::LpSleepLpCkPower::LP_SLEEP_XPD_XTAL32K
-                | pmu::LpSleepLpCkPower::LP_SLEEP_XPD_RC32K,
-        );
+        // Nothing in `LP_SLEEP` needs a gated oscillator: the state machine's
+        // `LP_DYN_FAST_CLK` follows `LP_SLOW_CLK` there (TRM "low-power
+        // clocks"), and the RTC timer and the watchdog count on
+        // `LP_DYN_SLOW_CLK`, from the same source. Neither the RC slow
+        // oscillator nor an externally supplied one has a gate, so this is
+        // safe for every choice of source.
+        pmu.lp_sleep_lp_ck_power.write_bits(0);
         pmu.lp_sleep_xtal.write_bits(0);
         pmu.lp_sleep_lp_regulator0.write_bits(
             pmu::LpSleepLpRegulator0::LP_SLEEP_LP_REGULATOR_XPD
@@ -1219,6 +1278,22 @@ impl<'d> Pmu<'d> {
             .modify_bits(|v| v | pmu::SlpWakeupCntl4::SLP_REJECT_CAUSE_CLR);
     }
 
+    /// Lets the LP core be woken by the same sources the HP core sleeps on.
+    ///
+    /// The LP core is the one part of the chip that keeps running while the HP
+    /// domain is off, which is what makes it useful as a co-processor or a
+    /// watcher for the sleep itself. `sources` uses the same bitmap as the
+    /// sleep's wake-up mask; [`Wakeup::LP_CORE_EXCEPTION`] is the LP core's way
+    /// of waking the HP side in turn.
+    ///
+    /// The LP core's own entry point, its idle behaviour and its shared memory
+    /// are `esp32p4-lp`'s; this only wires the wake-up matrix.
+    pub fn wakeup_lp_core(&self, sources: Wakeup) {
+        self.pmu
+            .lp_cpu_pwr2
+            .write_lp_cpu_wakeup_en(sources.bits() & pmu::SlpWakeupCntl2::WAKEUP_ENA_MASK);
+    }
+
     /// Undoes what the sleep entry changed.
     fn finish(&self) {
         let pmu = &self.pmu;
@@ -1277,10 +1352,9 @@ const HP_SLEEP_DBIAS: u32 = 1;
 /// DC-DC output voltage code during sleep, for the converter the reference
 /// design uses (a TLV62569).
 const DCDC_SLEEP_VSET: u32 = 14;
-/// `SLP_MEM_DBIAS[3]` keeps the flash's own LDO channel (`VO1`) on while the HP
-/// domain sleeps. Without it the flash loses power, and so does the code the
-/// core is going to run after the wake — the state machine switches `VO1` on its
-/// own, unlike the other output regulators.
+/// `SLP_MEM_DBIAS[3]` is the flash's own LDO channel (`VO1`). Light sleep keeps
+/// it on, because it comes back in place and runs from flash; deep sleep leaves
+/// it off and lets the ROM power the flash again on the wake.
 const FLASH_LDO_ON: u32 = 1 << 3;
 /// `HP_SLEEP_PD_CPU_PD_EN`: the CPU's own power domain, which the v3 dies have.
 const HP_SLEEP_PD_CPU_PD_EN: u32 = 1 << 29;

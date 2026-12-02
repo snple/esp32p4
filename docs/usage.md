@@ -2317,7 +2317,12 @@ assert!(cause.contains(Wakeup::TIMER0));
   RC_SLOW（实测约 113.7 kHz）。RTC 定时器按 `LP_SLOW_CLK` 计数：100 ms 实测
   11370 个 tick，50 ms 的闹钟在 59.8 ms（轮询延迟内）命中。
 - **RTC 定时器当唤醒源不需要开中断**：PMU 直接看比较器输出，`PMU_WAKEUP_ENA` 的
-  bit13 对应 TAR0、bit18 对应 TAR1（`Wakeup::TIMER0` / `TIMER1`）。
+  bit13 对应 TAR0、bit18 对应 TAR1（`Wakeup::TIMER0` / `TIMER1`）。两个比较器都可以
+  arm：`wakeup_timer()` / `wakeup_timer1()`，各自 `cancel_timer()` / `cancel_timer1()`；
+  关域深睡的实测里 `Wakeup::TIMER1` 单独就能唤醒（`wake 0x40000`）。
+- **LP 核可以被同一批唤醒源唤醒**：`Pmu::wakeup_lp_core(sources)` 把位图写进
+  `LP_CPU_WAKEUP_EN`，LP 核就能在 HP 域断电期间继续跑（观察者/协处理）。反过来
+  LP 核用 `Wakeup::LP_CORE_EXCEPTION` 叫醒 HP。
 - **EXT1（`Wakeup::EXT_IO`）只认 LP GPIO0–7**，`EXT_WAKEUP_SEL`/`EXT_WAKEUP_LV` 是
   引脚位图与电平位图；焊盘本身要先配成 LP GPIO 输入（LP 侧用 `LpPin`，HP 侧直接写
   `LP_IO_MUX` 的 `MUX_SEL`/`FUN_IE`）。
@@ -2385,8 +2390,19 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
    供电等待 2 µs、HP 上电等待 26 µs、晶振稳定 250 µs、PLL 稳定 50 µs。
 
 深睡期间有两件事要记住：**不要暂停 RWDT**（`DeepSleep::keep_watchdog_running`），它是
-唯一能从"睡不回来"里救回芯片的东西；`keep_hp_domains()` 只门控时钟、不下电，唤醒是
-原地继续，用来换更短的唤醒延迟。
+唯一能从"睡不回来"里救回芯片的东西（实测在振荡器关断后仍然生效，`rst=0x10`）；
+`keep_hp_domains()` 只门控时钟、不下电，唤醒是原地继续，用来换更短的唤醒延迟。
+
+为待机电流做的三处取舍（都与 IDF 的深睡预设一致）：
+
+- **`LP_SLEEP` 的振荡器全部关断**（`FOSC`/`XTAL32K`/`RC32K`/`LPPLL`）。这不会让常电域
+  失钟：在 `LP_SLEEP` 状态下状态机的 `LP_DYN_FAST_CLK` 跟随 `LP_SLOW_CLK`，而 RTC 定时器
+  与看门狗数的是同源的 `LP_DYN_SLOW_CLK`，两者都不经过这些门控。唯一例外是 `LP_SLOW_CLK`
+  选了 `XTAL32K`——驱动会查时钟树，把 `XTAL32K` 那一档留着。
+- **`HP_SLEEP` 只留 `FOSC` 与 `LPPLL`**：过渡阶段 `LP_DYN_FAST_CLK` 用 `LP_FAST_CLK`，
+  而驱动把 `LP_FAST_CLK` 指向了 RC_FAST，所以 RC 振荡器必须在。
+- **`SLP_MEM_DBIAS[3]`（flash 自己的 LDO 通道）在深睡中关掉**：flash 断电，ROM 在唤醒时
+  重新给它上电；浅睡保留这一位，因为浅睡是原地返回、代码还在 flash 里。
 
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧的收尾（关
 `LP_SLEEP` 振荡器、GPIO 隔离、flash DPD、睡眠电压）见路线图 2.1 的 `pmu` 待办。

@@ -93,6 +93,14 @@ fn main() -> ! {
         core::hint::spin_loop();
     }
 
+    // LP SRAM keeps its contents across the sleep and the reset that ends it,
+    // but its clock gate and its reset line come out of power-on closed: reading
+    // it before opening them stalls the bus, with no log and no reset to explain
+    // it. `LpCore::init` would do this, but it also restarts the LP core, and the
+    // record has to be read before that. Done before the clock tree takes the
+    // peripheral.
+    open_lp_sram(&dp.LP_AON_CLKRST);
+
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
 
@@ -293,12 +301,9 @@ fn main() -> ! {
 
     let pmu = Pmu::init(pmu_block, dp.LP_TIMER, &clocks);
     if LP_MODE != LpMode::None {
-        // The same timer event should wake the LP core too, so the watcher can
-        // record when it happened. `LP_CPU_WAKEUP_EN` uses the sleep masks'
-        // layout.
-        pmu.regs()
-            .lp_cpu_pwr2
-            .write_lp_cpu_wakeup_en(Wakeup::TIMER0.bits());
+        // The same timer event wakes the LP core too, so the watcher can record
+        // when it happened.
+        pmu.wakeup_lp_core(Wakeup::TIMER0);
     }
     pmu.wakeup_timer(SLEEP_US);
     arm_rtc_watchdog(pmu.slow_hz() * 5);
@@ -322,6 +327,20 @@ fn main() -> ! {
         deep = deep.with_lp_peripherals();
     }
     pmu.deep_sleep(Wakeup::TIMER0, deep);
+}
+
+/// Opens the LP SRAM clock gate and releases its reset line, which is what any
+/// HP-side access to LP SRAM needs.
+fn open_lp_sram(clkrst: &esp32p4_hal::pac::LP_AON_CLKRST) {
+    clkrst
+        .lp_aonclkrst_lp_clk_en
+        .set_lp_aonclkrst_ck_en_lp_ram();
+    clkrst
+        .lp_aonclkrst_lpmem_force
+        .set_lp_aonclkrst_lpmem_clk_force_on();
+    clkrst
+        .lp_aonclkrst_lp_rst_en
+        .clr_lp_aonclkrst_rst_en_lp_ram();
 }
 
 /// Stops the RTC watchdog left armed by the run before this one.
