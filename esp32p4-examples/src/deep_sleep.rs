@@ -55,6 +55,10 @@ fn main() -> ! {
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
 
+    // A sleep is a number of LP ticks, and an RC oscillator is not exactly the
+    // frequency its nameplate says: measuring it against the crystal is what
+    // makes "two seconds" two seconds.
+    clocks.calibrate_lp_slow(dp.TIMG0);
     let pmu = Pmu::init(dp.PMU, dp.LP_TIMER, &clocks);
 
     // The run before this one armed the RTC watchdog, and its configuration

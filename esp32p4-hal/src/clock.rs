@@ -431,7 +431,12 @@ pub struct ClockTree {
     lp: LP_AON_CLKRST,
     /// What the tree runs at. Reprogramming a PLL moves an entry.
     sources: Cell<Sources>,
+    /// `LP_SLOW_CLK` as measured against the crystal, when it has been.
+    measured_lp_slow: Cell<Option<u32>>,
 }
+
+/// Timer group 0's calibration source select for `RC_SLOW`.
+const CAL_RC_SLOW: u32 = 8;
 
 impl ClockTree {
     /// Take both clock controllers.
@@ -451,6 +456,7 @@ impl ClockTree {
             hp,
             lp,
             sources: Cell::new(sources),
+            measured_lp_slow: Cell::new(None),
         }
     }
 
@@ -859,9 +865,78 @@ impl ClockTree {
         LpSlowSource::from_select(self.lp.lp_aonclkrst_lp_clk_conf.lp_aonclkrst_slow_clk_sel())
     }
 
-    /// The frequency of `LP_SLOW_CLK`.
+    /// The frequency of `LP_SLOW_CLK`, as the tree is configured.
+    ///
+    /// This is the nominal frequency of the source, which is what the sleep
+    /// state machine's waits are converted with. It is *not* what the timer
+    /// conversion uses once [`Self::calibrate_lp_slow`] has run — see
+    /// [`Self::lp_slow_timer_hz`].
     pub fn lp_slow_hz(&self) -> u32 {
         self.lp_slow_source().map_or(0, LpSlowSource::frequency_hz)
+    }
+
+    /// The frequency to convert durations with for the RTC timer.
+    ///
+    /// A sleep of "two seconds" is `LP_SLOW_CLK` ticks of the RTC timer, and how
+    /// long that really lasts depends on what an RC oscillator actually runs at,
+    /// not on its nameplate. Measured against the crystal on this board,
+    /// `RC_SLOW` is 16 % below its nominal 136 kHz, which is why an uncalibrated
+    /// two-second sleep lasted 2.4 s. Falls back to the nominal value.
+    pub fn lp_slow_timer_hz(&self) -> u32 {
+        self.measured_lp_slow
+            .get()
+            .unwrap_or_else(|| self.lp_slow_hz())
+    }
+
+    /// Measures `LP_SLOW_CLK` against the crystal and makes the timer conversion
+    /// use the result.
+    ///
+    /// Timer group 0 has a calibration unit that counts crystal cycles over a
+    /// fixed number of cycles of a selectable clock, which is how ESP-IDF's
+    /// `rtc_clk_cal` measures on this chip: the crystal is the reference, so no
+    /// 32 kHz crystal is needed. Only the timer conversion is affected — the
+    /// state machine's waits keep the configured value, so a measurement can
+    /// change how long a sleep lasts but not how the sleep itself is sequenced.
+    ///
+    /// Nothing happens when `LP_SLOW_CLK` is a crystal, which is exact by
+    /// definition.
+    pub fn calibrate_lp_slow(&self, timg0: esp32p4_pac::TIMG0) {
+        if self.lp_slow_source() != Some(LpSlowSource::RcSlow) {
+            return;
+        }
+        // 256 cycles is about 2 ms at the nominal frequency.
+        const CYCLES: u32 = 256;
+
+        let clkrst = &self.hp.peri_clk_ctrl21;
+        clkrst.write_reg_timergrp0_tgrt_clk_src_sel(CAL_RC_SLOW);
+        clkrst.write_reg_timergrp0_tgrt_clk_div_num(0);
+
+        let cali = &timg0.rtccalicfg;
+        cali.modify_bits(|v| {
+            (v & !(esp32p4_pac::timg0::Rtccalicfg::RTC_CALI_MAX_MASK
+                | esp32p4_pac::timg0::Rtccalicfg::RTC_CALI_START_CYCLING))
+                | (CYCLES << esp32p4_pac::timg0::Rtccalicfg::RTC_CALI_MAX_OFFSET)
+        });
+        // In crystal cycles: a threshold this high only expires when the clock
+        // under test is not running at all.
+        timg0.rtccalicfg2.modify_bits(|v| {
+            (v & !esp32p4_pac::timg0::Rtccalicfg2::RTC_CALI_TIMEOUT_THRES_MASK)
+                | ((CYCLES << 10) << esp32p4_pac::timg0::Rtccalicfg2::RTC_CALI_TIMEOUT_THRES_OFFSET)
+        });
+        cali.clr_rtc_cali_start();
+        cali.set_rtc_cali_start();
+        while !cali.rtc_cali_rdy() && !timg0.rtccalicfg2.rtc_cali_timeout() {
+            core::hint::spin_loop();
+        }
+        let ready = cali.rtc_cali_rdy();
+        let counted = timg0.rtccalicfg1.rtc_cali_value();
+        cali.clr_rtc_cali_start();
+
+        if ready && counted != 0 {
+            // Crystal cycles per `CYCLES` cycles of the clock under test.
+            let hz = (u64::from(self.sources().xtal_hz) * u64::from(CYCLES)) / u64::from(counted);
+            self.measured_lp_slow.set(Some(hz as u32));
+        }
     }
 
     /// The source of `LP_FAST_CLK`.

@@ -49,12 +49,17 @@ fn main() -> ! {
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
 
+    // A sleep is a number of LP ticks, and an RC oscillator is not exactly the
+    // frequency its nameplate says: measuring it against the crystal is what
+    // makes "two seconds" two seconds.
+    clocks.calibrate_lp_slow(dp.TIMG0);
     let pmu = Pmu::init(dp.PMU, dp.LP_TIMER, &clocks);
 
     let _ = writeln!(
         serial,
-        "LP_SLOW_CLK {} Hz, LP_FAST_CLK {:?} {} Hz, PMU state {:#x}",
+        "LP_SLOW_CLK {} Hz (timer counts it as {} Hz), LP_FAST_CLK {:?} {} Hz, PMU state {:#x}",
         pmu.slow_hz(),
+        pmu.timer_hz(),
         clocks.lp_fast_source(),
         clocks.lp_fast_hz(),
         pmu.main_state()

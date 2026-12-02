@@ -600,10 +600,26 @@ impl<'d> Pmu<'d> {
         &self.pmu
     }
 
-    /// `LP_SLOW_CLK` in Hz, as durations are converted.
+    /// `LP_SLOW_CLK` in Hz, as the sleep state machine's waits are converted.
+    ///
+    /// This is the configured frequency. Durations given to
+    /// [`wakeup_timer`](Self::wakeup_timer) are converted with
+    /// [`timer_hz`](Self::timer_hz) instead, which is the measured one once the
+    /// clocks have been calibrated.
     #[inline]
     pub fn slow_hz(&self) -> u32 {
         self.clocks.lp_slow_hz()
+    }
+
+    /// The frequency the RTC timer really counts at.
+    ///
+    /// Equal to [`slow_hz`](Self::slow_hz) until
+    /// [`ClockTree::calibrate_lp_slow`](crate::clock::ClockTree::calibrate_lp_slow)
+    /// has measured the oscillator against the crystal. Watchdog timeouts and
+    /// anything else expressed in timer ticks belong on this one.
+    #[inline]
+    pub fn timer_hz(&self) -> u32 {
+        self.clocks.lp_slow_timer_hz()
     }
 
     /// The `RTC_TIMER` count.
@@ -625,7 +641,7 @@ impl<'d> Pmu<'d> {
     /// Nothing else has to be enabled: the PMU watches comparator 0 directly,
     /// so the timer's own interrupt stays off.
     pub fn wakeup_timer(&self, micros: u64) {
-        let ticks = micros.saturating_mul(u64::from(self.slow_hz())) / 1_000_000;
+        let ticks = micros.saturating_mul(u64::from(self.timer_hz())) / 1_000_000;
         self.wakeup_timer_ticks(ticks);
     }
 
@@ -635,7 +651,7 @@ impl<'d> Pmu<'d> {
     /// a first event that samples something and goes back to sleep, and a later
     /// one that ends the sleep, or a deadline that a wake-up source can cancel.
     pub fn wakeup_timer1(&self, micros: u64) {
-        let ticks = micros.saturating_mul(u64::from(self.slow_hz())) / 1_000_000;
+        let ticks = micros.saturating_mul(u64::from(self.timer_hz())) / 1_000_000;
         self.wakeup_timer1_ticks(ticks);
     }
 

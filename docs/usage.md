@@ -2434,6 +2434,13 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
   见到标记就恢复。上板实测：唤醒后 `xpd`=0，`init` 后置回，PSRAM 初始化 32 MiB、
   16 KiB 读回 0 错。
 
+**LP 时钟要校准，否则"睡 2 秒"不是 2 秒**。`LP_SLOW_CLK` 的标称值只用来描述时钟树；RTC 定时器
+实际数的速率要用 TIMG0 的 `RTC_CALI` 单元以主晶振为基准测（`ClockTree::calibrate_lp_slow`，
+不需要 32 kHz 晶振）。本板实测 `RC_SLOW` = 113.7 kHz（标称 136 kHz，**-16 %**），未校准时
+`wakeup_timer(2 s)` 实测睡 2.4–2.6 s，校准后 2.00–2.02 s。因此 `Pmu` 有两个频率：
+`timer_hz()`（实测，`wakeup_timer*` 与看门狗超时用它）和 `slow_hz()`（标称，状态机等待用它——
+把状态机也改成实测值会让浅睡挂住，原因未定位，别一起改）。
+
 **唤醒桩**（`wake_stub`）是"唤醒后、启动前"跑自己代码的唯一入口。P4 的 ROM **没有**
 IDF 那套 stub 钩子（`ESP_ROM_SUPPORT_DEEP_SLEEP_WAKEUP_STUB` 未定义，头文件里也没有
 `esp_rom_set_rtc_wake_addr`），但复位向量是可选的：
