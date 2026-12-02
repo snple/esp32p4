@@ -60,7 +60,7 @@
 
 | 优先级 | 项目 | 现状 | 影响 / 前置 |
 |--------|------|------|-------------|
-| P0 | 深睡电流实测 | 固件已就绪（`sleep_current`：`MODE` 四档、20 s 一周期、每轮报复位/唤醒原因）；**读数待用户上台架**，需要万用表/功耗仪 | **测量时不能挂控制台**：主机打开端口会以 `rst:0x17` 复位芯片并截断睡眠（实测） |
+| P0 | 深睡电流实测 | **已量（USB 5 V 进线）**：上电 38 mA（醒）→ 11 mA（睡）→ 周期变化；睡眠态稳定在 **11 mA**。芯片本身是几十 µA 量级，这 11 mA 由板级器件主导（电源 LED、3.3 V LDO 静态、封装内 PSRAM 的片内 LDO、SD 卡与音频 codec 的待机、USB PHY），需逐项拆解才能给芯片归因。**测量前提**：拔掉控制台并停掉主机会自己打开 `ttyACM` 的服务（ModemManager 会打开端口→`rst:0x17` 复位芯片，实测会把 40 s 睡眠量成 20 s）；长窗口可用 `sleep_current` 把 `SLEEP_US` 设成 1 小时，读数即纯睡眠态 | 拆解顺序：拔 SD 卡 → 断 codec 供电 → 去掉/量电源 LED → 断 3V3 串表量芯片单独电流 |
 | P0 | 关域路径回归矩阵 | ✅ 定时器 comparator 0 / comparator 1 单独唤醒、`TIMER0`+`EXT_IO`（引脚未触发）组合、关域浅睡、RWDT 兜底（`rst=0x10`）均已上板通过 | 仍缺：**真正被 LP 引脚触发**的唤醒（需一根跳线拉 LP GPIO0–7，或用 LP 核改引脚电平） |
 | P1 | `LP_SLEEP` / `HP_SLEEP` 振荡器掉电 | ✅ 已做：`LP_SLEEP` 全部关断（IDF 同），`HP_SLEEP` 只留 `FOSC`+`LPPLL`，且当 `LP_SLOW_CLK` 选 `XTAL32K` 时自动保留该振荡器 | 深睡时不再给三路振荡器供电 |
 | P1 | `SLP_MEM_DBIAS`（flash LDO 通道） | ✅ 深睡改为 0（IDF 值），flash 在睡眠中断电、ROM 唤醒时重新上电；浅睡仍保留 | 已上板验证深睡唤醒正常 |
@@ -72,6 +72,7 @@
 | P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 无驱动级配置 | 位图能 arm，但没有配套的引脚/外设唤醒配置，实际用不起来 |
 | P3 | 睡眠唤醒桩（wake stub） | `LP_STORE8` 只标记"这是深睡" | 唤醒后先跑一小段 LP/IRAM 代码（抓 ADC、看引脚）再决定是否重启 |
 | P3 | flash deep power-down | 未实现（IDF `CONFIG_ESP_SLEEP_SET_FLASH_DPD`，rev>300 另有步骤） | 深睡时 flash 只是断电，未进入 DPD 命令态 |
+| P2 | 封装内 PSRAM 的片内 LDO | IDF 深睡会关掉它（`ldo_ll_enable(LDO_ID2UNIT(2), false)`）；照猜的通道（`ext_ldo_p10p1a.xpd`）关掉后**板子烧完不响应**（esptool 两个端口都连不上，需断电重上电），改动已回退 | 需要先用 IDF 深睡前的 PMU 寄存器转储逐位确认通道映射，再重做；这是芯片侧为数不多的可省项 |
 | P3 | PVT 自动 DBIAS | 未做（IDF 启动时 `pvt_auto_dbias_enable()`） | 电压/功耗没到最优点；与 `clock` 的 PVT 支持一起做 |
 | P3 | 内存 deep-sleep 模式（`MEM_DSLP`） | 未用 | `HP_ACTIVE` 下保数据但不可访问，省内存漏电的可选项 |
 | P3 | 等待周期的时钟校准 | 用时钟树标称频率（136 kHz / 17.5 MHz）换算 | IDF 用 RC 校准值；极端温度/批次下时序余量差几个百分点，功能不受影响 |
