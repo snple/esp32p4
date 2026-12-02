@@ -24,6 +24,7 @@ USB、网络、DMA、PWM 和定时器。
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
+| `wake_stub` | 唤醒桩：把复位向量指向 LP SRAM，唤醒后先跑一段桩代码（记录、再决定），然后跳回 ROM 启动应用 |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
@@ -2432,6 +2433,16 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
   所以下次启动只要把 `xpd` 置回——`Pmu::deep_sleep` 在 `LP_STORE8[1]` 留标记，`Pmu::init`
   见到标记就恢复。上板实测：唤醒后 `xpd`=0，`init` 后置回，PSRAM 初始化 32 MiB、
   16 KiB 读回 0 错。
+
+**唤醒桩**（`wake_stub`）是"唤醒后、启动前"跑自己代码的唯一入口。P4 的 ROM **没有**
+IDF 那套 stub 钩子（`ESP_ROM_SUPPORT_DEEP_SLEEP_WAKEUP_STUB` 未定义，头文件里也没有
+`esp_rom_set_rtc_wake_addr`），但复位向量是可选的：
+`LP_AON_CLKRST.HPCPU_RESET_CTRL0`(0x5011_1014) bit 15 为 1 时 HP 核从 ROM `0x4FC00000`
+起跑，为 0 时从 LP SRAM `0x5010_8000` 起跑。`wake_stub::install(image)` 就是把镜像拷到
+LP SRAM 并清这一位。桩必须自己设栈指针（LP SRAM）、不调用应用代码（此刻 flash 还读不了）、
+并在结束时清掉这一位再跳到 `0x4FC00000`，否则下一次复位又落回桩里。注意桩和 LP 核镜像
+都从 `0x5010_8000` 起，不能共存；也**别**把它做成镜像里的 RAM 段让 bootloader 拷
+（那时 `CK_EN_LP_RAM` 还没开，会卡总线）。
 
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
 （深睡按域选择、PVT 自动 DBIAS、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
