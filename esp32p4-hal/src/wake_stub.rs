@@ -31,11 +31,13 @@
 //!   which after the ROM's own reset is a loop) and jump to [`ROM_ENTRY`] unless
 //!   it wants to end the boot, for example by starting another sleep.
 //!
-//! [`install`] only copies the image and switches the vector; producing the
-//! image is the caller's build step. An image has to be linked at
-//! [`IMAGE_BASE`], which is the same 32 KB LP SRAM an LP core image occupies —
-//! a stub and an LP core program cannot both live at [`IMAGE_BASE`], because
-//! both are entered there.
+//! [`install`] only copies the image and switches the vector; the image itself
+//! is the [`STUB`] array, which is assembled from `stub.S` in the
+//! `wake_stub/` directory next to this file — `cargo xtask stub-image`
+//! reassembles it and rewrites the array, and fails when the two have drifted
+//! apart. An image has to be linked at [`IMAGE_BASE`], which is the same 32 KB
+//! LP SRAM an LP core image occupies — a stub and an LP core program cannot
+//! both live at [`IMAGE_BASE`], because both are entered there.
 //!
 //! # What it does not do yet
 //!
@@ -125,7 +127,7 @@ const OP_OR: u32 = 1;
 const OP_AND_NOT: u32 = 2;
 const OP_SPIN: u32 = 3;
 
-/// The stub program.
+/// The stub program, assembled from `stub.S` by `cargo xtask stub-image`.
 ///
 /// It counts the wake it was entered for, records it, and then either hands the
 /// boot to the ROM (the count reached the limit) or starts another deep sleep:

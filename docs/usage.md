@@ -2461,6 +2461,14 @@ LP SRAM 并清这一位。桩必须自己设栈指针（LP SRAM）、不调用�
 都从 `0x5010_8000` 起，不能共存；也**别**把它做成镜像里的 RAM 段让 bootloader 拷
 （那时 `CK_EN_LP_RAM` 还没开，会卡总线）。
 
+镜像不再靠手写字节：汇编清单在
+[`esp32p4-hal/src/wake_stub/stub.S`](../esp32p4-hal/src/wake_stub/stub.S)，参数块布局用 `.equ`
+写在文件头，`cargo xtask stub-image` 用 `clang --target=riscv32-unknown-elf -march=rv32ima`
+汇编、从 `.text` 取字节、与 [`wake_stub.rs`](../esp32p4-hal/src/wake_stub.rs) 里的 `STUB`
+数组逐字节比对；不一致时报出第一个不同的字，加 `--write` 就把数组重写回去（幂等）。改桩代码
+的流程因此是“改 `.S` → `cargo xtask stub-image --write` → 上板”，而不是手算十六进制。
+`-march=rv32ima` 不带 `c`，保证每条指令四字节，清单里的偏移和字节一一对应。
+
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
 （深睡按域选择、PVT 自动 DBIAS、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
 
