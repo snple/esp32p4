@@ -66,15 +66,15 @@
 | P1 | `SLP_MEM_DBIAS`（flash LDO 通道） | ✅ 深睡改为 0（IDF 值），flash 在睡眠中断电、ROM 唤醒时重新上电；浅睡仍保留 | 已上板验证深睡唤醒正常 |
 | P1 | GPIO 隔离 / 睡眠态 pad | **P4 rev≥3 不需要**：IDF 的 `SOC_GPIO_SUPPORT_HOLD_SINGLE_IO_IN_DSLP=1` 且未定义 `SOC_GPIO_NEED_SOFT_ISOLATE_DURING_PD`，深睡路径直接跳过软隔离 | 若在 rev<3 上工作则需补；本板不用做 |
 | P2 | 按电源域选择 | 深睡只有"全关"或 `keep_hp_domains()` | 底层已验证各域可单独下电；浅睡只有 `PD_CNNT` 有意义（`PD_TOP` 掉电后代码在 flash 里，无法原地返回；LP 外设域按 TRM 只能在 `HP_SLEEP↔LP_SLEEP` 切换） |
-| P2 | 拒绝睡眠（reject）掩码 | `SLP_REJECT_EN` 置位但掩码恒为 0，只有 `reject_cause()` 可读 | 浅睡时让"外设正忙"拒绝入睡（IDF 浅睡依赖它） |
+| ~~P2 拒绝睡眠（reject）掩码~~ | ✅ `LightSleep::rejecting(sources)`：写 `SLP_WAKEUP_CNTL1.SLEEP_REJECT_ENA`，请求被拒时 `light_sleep` 返回空唤醒掩码、`reject_cause()` 指出源。深睡不做——深睡入口不返回，被拒会让核永久停在那里 | 需要一个会断言 reject 的外设（如 UART 正忙）才能上板验证 |
 | ~~P2 RTC 定时器 comparator 1~~ | ✅ `wakeup_timer1` / `wakeup_timer1_ticks` / `cancel_timer1`，上板 `Wakeup::TIMER1`（`wake 0x40000`）可唤醒关域深睡 | — |
 | P2 | LP 核协作 | ✅ 唤醒矩阵已封装为 `Pmu::wakeup_lp_core(sources)`；LP 核启动/停止/共享内存仍由 `esp32p4-lp` 负责 | 尚缺"LP 核侧主动唤醒 HP"的便捷封装（`Wakeup::LP_CORE_EXCEPTION` 只有位定义） |
-| P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 无驱动级配置 | 位图能 arm，但没有配套的引脚/外设唤醒配置，实际用不起来 |
+| P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 只有位定义。其中 `LP_GPIO` 要配 `LP_GPIO_PINn.WAKEUP_ENABLE`、`LP_UART` 要配 LP UART 的唤醒使能 —— 两者都属 [`esp32p4-lp`](../esp32p4-lp/) 的引脚/外设驱动，不在 PMU 这一层 | 在 `esp32p4-lp` 里补齐，再由 PMU 的位图接上 |
 | P3 | 睡眠唤醒桩（wake stub） | `LP_STORE8` 只标记"这是深睡" | 唤醒后先跑一小段 LP/IRAM 代码（抓 ADC、看引脚）再决定是否重启 |
-| P3 | flash deep power-down | 未实现（IDF `CONFIG_ESP_SLEEP_SET_FLASH_DPD`，rev>300 另有步骤） | 深睡时 flash 只是断电，未进入 DPD 命令态 |
+| ~~flash deep power-down~~ | **不需要**：深睡已把 flash 的 LDO 通道关掉（`SLP_MEM_DBIAS[3]=0`），flash 直接断电，比 DPD 更彻底；浅睡保留供电、代码还在 flash 里执行，也不能进 DPD | — |
 | P2 | 封装内 PSRAM 的片内 LDO | IDF 深睡会关掉它（`ldo_ll_enable(LDO_ID2UNIT(2), false)`）；照猜的通道（`ext_ldo_p10p1a.xpd`）关掉后**板子烧完不响应**（esptool 两个端口都连不上，需断电重上电），改动已回退 | 需要先用 IDF 深睡前的 PMU 寄存器转储逐位确认通道映射，再重做；这是芯片侧为数不多的可省项 |
 | P3 | PVT 自动 DBIAS | 未做（IDF 启动时 `pvt_auto_dbias_enable()`） | 电压/功耗没到最优点；与 `clock` 的 PVT 支持一起做 |
-| P3 | 内存 deep-sleep 模式（`MEM_DSLP`） | 未用 | `HP_ACTIVE` 下保数据但不可访问，省内存漏电的可选项 |
+| P3 | 内存 deep-sleep 模式（`MEM_DSLP`） | 未用（`HP_ACTIVE`/`HP_SLEEP` 的 `MEM_DSLP` 位） | 只在“域保电、内存保数据但不可访问”的浅睡里有意义；深睡关域后内存本来就断了电，所以优先级低 |
 | P3 | 等待周期的时钟校准 | 用时钟树标称频率（136 kHz / 17.5 MHz）换算 | IDF 用 RC 校准值；极端温度/批次下时序余量差几个百分点，功能不受影响 |
 
 `PAU`（REGDMA 备份恢复，深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、

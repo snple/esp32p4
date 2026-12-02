@@ -339,6 +339,17 @@ pub struct LightSleep {
     /// never comes back — the watchdog then resets the chip instead of leaving
     /// it stopped.
     pub pause_watchdog: bool,
+    /// Sources that are allowed to refuse the sleep request.
+    ///
+    /// A peripheral that is in the middle of something it cannot interrupt
+    /// raises one of these, and the state machine abandons the switch instead of
+    /// cutting its clock: the call then returns with an empty wake-up mask and
+    /// [`Pmu::reject_cause`] naming the source. Empty by default, which means no
+    /// request is ever refused.
+    ///
+    /// Only light sleep has it: the same request in deep sleep would leave the
+    /// core parked with no way back, because the entry never returns.
+    pub reject: Wakeup,
 }
 
 impl LightSleep {
@@ -351,7 +362,15 @@ impl LightSleep {
             power_down_cnnt: false,
             keep_xtal: false,
             pause_watchdog: true,
+            reject: Wakeup::empty(),
         }
+    }
+
+    /// Lets `sources` refuse the sleep request; see [`reject`](Self::reject).
+    #[inline]
+    pub const fn rejecting(mut self, sources: Wakeup) -> Self {
+        self.reject = sources;
+        self
     }
 
     /// Feeds the HP domain from the on-chip regulator instead.
@@ -804,7 +823,7 @@ impl<'d> Pmu<'d> {
             self.set_lp_fast_select(LP_FAST_RC_FAST);
         }
         self.prepare_light_sleep(config);
-        self.arm(sources);
+        self.arm(sources, config.reject);
     }
 
     fn teardown_sleep(&self, config: LightSleep) {
@@ -846,7 +865,9 @@ impl<'d> Pmu<'d> {
         if !config.keep_hp_domains {
             self.shutdown_dcdc();
         }
-        self.arm(sources);
+        // Deep sleep has no reject mask: a refused request would leave the core
+        // parked in `enter_deep_sleep` with nothing to return to.
+        self.arm(sources, Wakeup::empty());
         // The L1 cache loses power with the domain it lives in, so its dirty
         // lines have to reach the memory first. ESP-IDF does the same writeback
         // through the cache's sync engine right before it raises the request
@@ -1261,16 +1282,20 @@ impl<'d> Pmu<'d> {
         );
     }
 
-    /// Programs the wake-up mask and clears what an earlier sleep left behind.
-    fn arm(&self, sources: Wakeup) {
+    /// Programs the wake-up and reject masks and clears what an earlier sleep
+    /// left behind.
+    fn arm(&self, sources: Wakeup, reject: Wakeup) {
         let pmu = &self.pmu;
-        // `PMU_SLP_REJECT_EN` is set even though nothing may refuse the sleep.
+        // `PMU_SLP_REJECT_EN` is set even when nothing may refuse the sleep.
         // ESP-IDF's `pmu_ll_hp_set_reject_enable` does the same unconditionally,
         // and it is not optional: with this bit clear the state machine still
         // enters `HP_SLEEP` but no wake-up source is ever sampled, so the core
-        // never comes back.
-        pmu.slp_wakeup_cntl1
-            .write_bits(pmu::SlpWakeupCntl1::SLP_REJECT_EN);
+        // never comes back. The mask next to it is what a peripheral raises to
+        // refuse the request.
+        pmu.slp_wakeup_cntl1.write_bits(
+            pmu::SlpWakeupCntl1::SLP_REJECT_EN
+                | (reject.bits() & pmu::SlpWakeupCntl1::SLEEP_REJECT_ENA_MASK),
+        );
         pmu.slp_wakeup_cntl2
             .write_bits(sources.bits() & pmu::SlpWakeupCntl2::WAKEUP_ENA_MASK);
         pmu.hp_int_clr.write_bits(u32::MAX);

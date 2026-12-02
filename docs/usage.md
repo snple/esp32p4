@@ -2330,6 +2330,9 @@ assert!(cause.contains(Wakeup::TIMER0));
 - **flash 的供电通道 VO1 由状态机管**：`HP_SLEEP`/`LP_SLEEP` 下要不要给 VO1 供电由
   `HP_SLEEP_HP_REGULATOR0` 的 `SLP_MEM_DBIAS[3]` 决定（VO2/3/4 只受软件控制）。这一位
   漏了会让 flash 在睡眠中断电，而唤醒后要执行的指令就在 flash 里。
+- **拒绝睡眠**：`LightSleep::rejecting(Wakeup::...)` 允许某些源在“外设正忙”时拒绝请求，
+  状态机会放弃切换、原地返回：`light_sleep` 返回空掩码，`reject_cause()` 指出是谁拒的。
+  深睡没有这个能力——入口不返回，被拒会让核停在那里。
 - **看门狗可以用来兜底**：`LP_WDT` 在 LP 域里照常计数，配成 stage0 = 系统复位、并且
   不让 PMU 在睡眠中暂停它（`LightSleep::keep_watchdog_running`），一次叫不回来的睡眠
   就会以复位收场，而不是把芯片停在那里（复位原因
