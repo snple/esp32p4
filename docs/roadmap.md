@@ -72,15 +72,17 @@
 | P2 | 唤醒源只到"置位"级 | `LP_GPIO`/`LP_UART`/`TOUCH`/`ETM`/`EMAC_PMT`/`EMAC_LPI`/`BROWNOUT`/`VBAT_UNDERVOLTAGE` 只有位定义。其中 `LP_GPIO` 要配 `LP_GPIO_PINn.WAKEUP_ENABLE`、`LP_UART` 要配 LP UART 的唤醒使能 —— 两者都属 [`esp32p4-lp`](../esp32p4-lp/) 的引脚/外设驱动，不在 PMU 这一层 | 在 `esp32p4-lp` 里补齐，再由 PMU 的位图接上 |
 | P3 | 睡眠唤醒桩（wake stub） | `LP_STORE8` 只标记"这是深睡" | 唤醒后先跑一小段 LP/IRAM 代码（抓 ADC、看引脚）再决定是否重启 |
 | ~~flash deep power-down~~ | **不需要**：深睡已把 flash 的 LDO 通道关掉（`SLP_MEM_DBIAS[3]=0`），flash 直接断电，比 DPD 更彻底；浅睡保留供电、代码还在 flash 里执行，也不能进 DPD | — |
-| P2 | 封装内 PSRAM 的片内 LDO | IDF 深睡会关掉它（`ldo_ll_enable(LDO_ID2UNIT(2), false)`）；照猜的通道（`ext_ldo_p10p1a.xpd`）关掉后**板子烧完不响应**（esptool 两个端口都连不上，需断电重上电），改动已回退 | 需要先用 IDF 深睡前的 PMU 寄存器转储逐位确认通道映射，再重做；这是芯片侧为数不多的可省项 |
+| ~~P2 封装内 PSRAM 的片内 LDO~~ | ✅ 深睡关、下次启动开：通道 2 对应 `PMU_EXT_LDO_P1_0P1A`（0x1d0，`xpd` = bit 8）。IDF 的 `ldo_ll_enable` 里 unit→寄存器是重排过的（`index_array = {0,3,1,4}`），`LDO_ID2UNIT(2)` = unit 1 → 索引 3，正是这一块；该通道同时供 MPLL。`Pmu::deep_sleep` 在 cache 回写之后清 `xpd` 并在 `LP_STORE8[1]` 留标记，`Pmu::init` 见到标记就把 `xpd` 置回（电压/owner/延时都留在常电域里，只需补这一位）。上板实测：唤醒后 `rail boot 0x40200080`（`xpd`=0）→ `init` 后 `0x40200180`，PSRAM 初始化 32 MiB、16 KiB 读回 0 错 | 早先「关掉后板子不响应」是那次烧录没成功的误判，与这一位无关 |
 | P3 | PVT 自动 DBIAS | 未做（IDF 启动时 `pvt_auto_dbias_enable()`） | 电压/功耗没到最优点；与 `clock` 的 PVT 支持一起做 |
 | P3 | 内存 deep-sleep 模式（`MEM_DSLP`） | 未用（`HP_ACTIVE`/`HP_SLEEP` 的 `MEM_DSLP` 位） | 只在“域保电、内存保数据但不可访问”的浅睡里有意义；深睡关域后内存本来就断了电，所以优先级低 |
 | P3 | 等待周期的时钟校准 | 用时钟树标称频率（136 kHz / 17.5 MHz）换算 | IDF 用 RC 校准值；极端温度/批次下时序余量差几个百分点，功能不受影响 |
 
-**观测限制**：USB Serial/JTAG 在深睡唤醒后的第一包之后会丢数据（唤醒原因只能靠复位原因间接判断），
-示例里此前的 2000 万次自旋（实测 ≈21 s，比任何看门狗都长）已改成 300 ms 有界延时。
-逐次唤醒原因的可靠抓取需要先修 USB Serial/JTAG 的写路径（FIFO 满后放弃→之后长期为满），
-这项不在 PMU 里，但会挡住 PMU 的回归验证。
+**观测限制**：曾以为"USB Serial/JTAG 在深睡唤醒后只出第一包就死"，实为驱动的写路径缺陷
+（`WR_DONE` 空包 + 对已交出的包重复握手→FIFO 永久写满），已在 `usb_serial_jtag` 修掉并上板验证：
+深睡循环 10 轮、每轮醒后 25 行，一行不少。剩下的是主机侧而非驱动侧——主机打开端口（DTR/RTS）
+本身就以 `rst:0x17` 复位芯片，所以"每轮都看到复位原因 `CoreUsbUart`"是观察者造成的；
+另外主机没打开时 `write` 会丢数据，因此示例保留 300 ms 有界延时
+（此前的 2000 万次自旋实测 ≈21 s，比任何看门狗都长）。
 
 `PAU`（REGDMA 备份恢复，深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、
 `LP_I2S` VAD、`LP_SYS` TRNG 属独立模块，见 2.2。

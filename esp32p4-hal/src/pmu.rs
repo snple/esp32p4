@@ -175,6 +175,13 @@
 //! notices and keeps powered. Light sleep keeps the flash channel, because it
 //! comes back in place.
 //!
+//! The external LDO channels follow the same rule: the one that feeds the
+//! in-package PSRAM and the MPLL (`VO2`) keeps regulating through a sleep that
+//! has taken down everything it supplies, so [`Pmu::deep_sleep`] switches it
+//! off and [`Pmu::init`] switches it back on at the next boot — the channel's
+//! voltage and owner survive in the always-on domain, so restoring the enable
+//! bit restores the supply the memory was configured for.
+//!
 //! Two notes for anything that observes a sleep: the USB Serial/JTAG console
 //! re-enumerates across one, so a host has to reopen the port, and its writes
 //! are dropped while no host is attached, so a report printed straight after a
@@ -508,6 +515,10 @@ impl<'d> Pmu<'d> {
         // Release the power domains from the force states reset leaves them in.
         // Until this runs, no sleep that powers a domain down can complete.
         release_power_domains(&pmu);
+        // A sleep that cut the PSRAM's channel left a marker behind; the memory
+        // is unreachable until the channel is enabled again, and nothing may
+        // touch it before that.
+        restore_psram_supply(&pmu);
         // The domain has to be running from the external converter before the
         // state machine is asked to switch it, or the switch never completes.
         switch_to_dcdc(&pmu);
@@ -844,9 +855,10 @@ impl<'d> Pmu<'d> {
     /// [`wakeup_pins`](Self::wakeup_pins) before the call.
     ///
     /// The HP domain goes away, and with it the flash cache, so the entry runs
-    /// from RAM and never touches flash again. The flash chip keeps its supply
-    /// through the PMU's `VO1` channel, which is left on, exactly as for light
-    /// sleep.
+    /// from RAM and never touches flash again. The flash's own LDO channel
+    /// (`VO1`) goes with the domain (`SLP_MEM_DBIAS[3]`), and the channel that
+    /// feeds the in-package PSRAM and the MPLL is switched off explicitly, so a
+    /// sleep draws the always-on domain and nothing else.
     pub fn deep_sleep(&self, sources: Wakeup, config: DeepSleep) -> ! {
         self.switch_to_hp_ldo();
         self.prepare_deep_sleep(config);
@@ -874,6 +886,7 @@ impl<'d> Pmu<'d> {
         // (`pmu_sleep_cache_sync_items`).
         if !config.keep_hp_domains {
             self.writeback_l1_dcache();
+            self.cut_psram_supply();
         }
         self.cpu_to_xtal();
         // Interrupts go off and the request goes out from RAM: from that store
@@ -900,6 +913,26 @@ impl<'d> Pmu<'d> {
         while cache.sync_ctrl.read_bits() & cache::SyncCtrl::SYNC_DONE == 0 {
             core::hint::spin_loop();
         }
+    }
+
+    /// Cuts the supply of the in-package PSRAM.
+    ///
+    /// The memory hangs off the chip's own `VO2` channel
+    /// (`PMU_EXT_LDO_P1_0P1A`, LDO channel 2), which also feeds the MPLL. The
+    /// channel keeps regulating through a sleep that has taken every domain
+    /// down, so the memory sits there drawing its standby current for nothing.
+    /// ESP-IDF disables it right before it raises the request
+    /// (`ldo_ll_enable(LDO_ID2UNIT(CONFIG_ESP_LDO_CHAN_PSRAM_DOMAIN), false)`)
+    /// and lets the next boot's PSRAM bring-up enable it again.
+    ///
+    /// The rest of the channel's configuration lives in the always-on domain and
+    /// survives the sleep, so the boot that follows only has to set `XPD` back —
+    /// which [`init`](Self::init) does when it finds the marker left here. Call
+    /// it before the request goes out and after the cache has been written back:
+    /// from here on nothing may touch the memory.
+    fn cut_psram_supply(&self) {
+        lp_store8().modify_bits(|v| v | PSRAM_RAIL_CUT);
+        self.pmu.ext_ldo_p10p1a.clr_0p1a_xpd_1();
     }
 
     /// Moves the HP domain onto the chip's own regulator.
@@ -1381,6 +1414,9 @@ const DCDC_SLEEP_VSET: u32 = 14;
 /// it on, because it comes back in place and runs from flash; deep sleep leaves
 /// it off and lets the ROM power the flash again on the wake.
 const FLASH_LDO_ON: u32 = 1 << 3;
+/// `LP_SYS.LP_STORE8[1]`: the sleep before this boot cut the PSRAM's supply, so
+/// the channel has to be enabled again before anything reaches the memory.
+const PSRAM_RAIL_CUT: u32 = 1 << 1;
 /// `HP_SLEEP_PD_CPU_PD_EN`: the CPU's own power domain, which the v3 dies have.
 const HP_SLEEP_PD_CPU_PD_EN: u32 = 1 << 29;
 const LP_ACTIVE_DBIAS: u32 = 29;
@@ -1548,8 +1584,34 @@ fn enter_deep_sleep(pmu: &pmu::RegisterBlock) -> ! {
 /// jump back into a caller whose memory the sleep has already taken away.
 #[ramfunc]
 fn inform_deep_sleep_wake() {
-    let store8 = &unsafe { &*esp32p4_pac::LP_SYS::PTR }.lp_store8;
-    store8.modify_bits(|v| v | 1);
+    lp_store8().modify_bits(|v| v | 1);
+}
+
+/// `LP_SYS.LP_STORE8`, the byte a boot's state is passed in.
+///
+/// It lives in the always-on domain, so a sleep does not clear it: the ROM reads
+/// it after the wake to tell a deep-sleep wake from a cold start, and this
+/// driver reads it to restore what the sleep switched off. It is in RAM because
+/// [`inform_deep_sleep_wake`] runs after the request is out, when the flash cache
+/// is gone.
+#[ramfunc]
+fn lp_store8() -> &'static lp_sys::LpStore8 {
+    &unsafe { &*esp32p4_pac::LP_SYS::PTR }.lp_store8
+}
+
+/// Powers the PSRAM's channel again if the sleep before this boot cut it.
+///
+/// The channel's voltage, owner and delays are still where the previous session
+/// left them — only `XPD` was cleared — so setting the enable bit restores the
+/// supply the memory was configured for. ESP-IDF's bootloader and PSRAM bring-up
+/// do the same through `esp_ldo_acquire_channel`.
+fn restore_psram_supply(pmu: &pmu::RegisterBlock) {
+    if lp_store8().read_bits() & PSRAM_RAIL_CUT == 0 {
+        return;
+    }
+    pmu.ext_ldo_p10p1a.set_0p1a_xpd_1();
+    // Cleared after the enable so a boot that dies in between retries.
+    lp_store8().modify_bits(|v| v & !PSRAM_RAIL_CUT);
 }
 
 /// Parks the core in RAM until the state machine cuts its domain.

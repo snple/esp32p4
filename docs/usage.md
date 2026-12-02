@@ -2417,9 +2417,17 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
   而驱动把 `LP_FAST_CLK` 指向了 RC_FAST，所以 RC 振荡器必须在。
 - **`SLP_MEM_DBIAS[3]`（flash 自己的 LDO 通道）在深睡中关掉**：flash 断电，ROM 在唤醒时
   重新给它上电；浅睡保留这一位，因为浅睡是原地返回、代码还在 flash 里。
+- **封装内 PSRAM 的供电通道也关掉**（`PMU_EXT_LDO_P1_0P1A`，0x1d0，`xpd` = bit 8）。它属
+  LDO 通道 2，同时也是 MPLL 的电源；睡眠里所有喂给它的负载都下电了，留着只是让 PSRAM
+  白吃待机电流。**通道映射不是顺序的**：IDF `ldo_ll` 里 unit→寄存器是
+  `index_array = {0,3,1,4}`，`LDO_ID2UNIT(2)` 是 unit 1，落在索引 3，也就是 `P1_0P1A`
+  （我们 PAC 里 `ext_ldo_p10p1a`）。关掉只清 `xpd`，电压/owner/延时都在常电域里跟着睡过去，
+  所以下次启动只要把 `xpd` 置回——`Pmu::deep_sleep` 在 `LP_STORE8[1]` 留标记，`Pmu::init`
+  见到标记就恢复。上板实测：唤醒后 `xpd`=0，`init` 后置回，PSRAM 初始化 32 MiB、
+  16 KiB 读回 0 错。
 
-`Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧的收尾（关
-`LP_SLEEP` 振荡器、GPIO 隔离、flash DPD、睡眠电压）见路线图 2.1 的 `pmu` 待办。
+`Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
+（深睡按域选择、PVT 自动 DBIAS、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
 
 ## 定时器
 
