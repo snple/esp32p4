@@ -206,6 +206,7 @@ pub mod parlio;
 pub mod pcnt;
 pub mod pmu;
 pub mod psram;
+pub mod pvt;
 pub mod regi2c;
 pub mod reset;
 pub mod rmt;
