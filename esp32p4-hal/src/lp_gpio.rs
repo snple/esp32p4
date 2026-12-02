@@ -98,3 +98,65 @@ pub fn arm_wakeup_output(pin: u8) {
     }
     gpio().status_w1tc.write_bits(1 << pin);
 }
+
+/// How the wake logic reacts to the pad.
+///
+/// The values are the interrupt types of the pad's own register
+/// (`LP_GPIO_PINn.INT_TYPE`), which is what the sleep logic reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeMode {
+    /// Wake while the pad is low.
+    Low = 4,
+    /// Wake while the pad is high.
+    High = 5,
+    /// Wake on a rising edge.
+    PositiveEdge = 1,
+    /// Wake on a falling edge.
+    NegativeEdge = 2,
+    /// Wake on either edge.
+    AnyEdge = 3,
+}
+
+/// Arms `pin` as an HP GPIO wake-up source for a deep sleep.
+///
+/// The HP GPIO peripheral is in a power domain that the sleep switches off, so
+/// its wake-up does not work through `HP_GPIO`'s own interrupt: the pad's `LP_GPIO`
+/// register carries the trigger (`INT_TYPE`), the wake-up enable and a latch the
+/// hardware sets on an edge. ESP-IDF's
+/// `esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown` does the same, and the
+/// pins it accepts are exactly the LP pads (`SOC_GPIO_HP_PERIPH_PD_SLEEP_WAKEABLE_MASK`
+/// is `0xFFFF`).
+///
+/// Arm [`Wakeup::HP_GPIO`](crate::pmu::Wakeup::HP_GPIO) in the sleep mask as
+/// well; this function only configures the pin.
+///
+/// **Not verified end to end yet.** With the pin configured this way and
+/// `Wakeup::HP_GPIO` in the mask, a deep sleep on this board does come back when
+/// an LP image drives the pad — but `wake_cause()` reports `0x1000` (`EXT_IO`)
+/// rather than `0x4`, so either the status bit of `SLP_WAKEUP_STATUS0` is a stale
+/// one from an earlier run or the HP-GPIO wake is reported somewhere else. Until
+/// that is answered, treat the wake-up cause for this source as unknown. Level modes fire whenever the
+/// pad sits at that level, so the pin has to start at the other one.
+pub fn arm_hp_gpio_wakeup(pin: u8, mode: WakeMode) {
+    assert!(pin < COUNT, "only the LP pads can wake the HP domain");
+    let _ = &gpio().pin0;
+    // `PINn` registers are four bytes apart from `PIN0`.
+    // SAFETY: a fixed register, and `INT_TYPE`/`WAKEUP_ENABLE`/`EDGE_WAKEUP_CLR`
+    // are the three fields it carries.
+    unsafe {
+        let pin_reg = (LP_GPIO::PTR as *mut u8).add(PIN_BASE + 4 * pin as usize) as *mut u32;
+        let mut value = pin_reg.read_volatile();
+        value &= !(0b111 << lp_gpio::Pin0::REG_GPIO_PIN0_INT_TYPE_OFFSET);
+        value |= (mode as u32) << lp_gpio::Pin0::REG_GPIO_PIN0_INT_TYPE_OFFSET;
+        value |= lp_gpio::Pin0::REG_GPIO_PIN0_WAKEUP_ENABLE;
+        pin_reg.write_volatile(value);
+        // A latch left by an earlier edge would wake the next sleep immediately.
+        pin_reg.write_volatile(value | lp_gpio::Pin0::REG_GPIO_PIN0_EDGE_WAKEUP_CLR);
+    }
+
+    // The pad has to survive the sleep as it is: hold it.
+    unsafe {
+        let pad = (LP_IO_MUX::PTR as *mut u8).add(0x08 + 4 * pin as usize) as *mut u32;
+        pad.write_volatile(pad.read_volatile() | 1);
+    }
+}
