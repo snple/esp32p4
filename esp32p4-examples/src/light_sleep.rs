@@ -44,9 +44,7 @@ fn main() -> ! {
     // The console drops whatever it cannot hand over, and the host takes a
     // moment to open the port after the chip resets: without this the log below
     // is lost and a run that never wakes leaves nothing behind.
-    for _ in 0..20_000_000u32 {
-        core::hint::spin_loop();
-    }
+    delay::delay_ms(300);
 
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);

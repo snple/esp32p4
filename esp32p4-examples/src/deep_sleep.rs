@@ -47,10 +47,10 @@ fn main() -> ! {
     let mut serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
     // The console drops whatever it cannot hand over, and the host takes a
     // moment to open the port after the chip restarts: without this the report
-    // below is lost and a run that never wakes leaves nothing behind.
-    for _ in 0..20_000_000u32 {
-        core::hint::spin_loop();
-    }
+    // below is lost and a run that never wakes leaves nothing behind. Bounded on
+    // purpose — a spin long enough for the host to attach is longer than the
+    // watchdogs allow, and it is the sleep that should be long, not the wait.
+    delay::delay_ms(300);
 
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);

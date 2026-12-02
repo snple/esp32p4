@@ -89,9 +89,7 @@ fn main() -> ! {
     let dp = Peripherals::take().unwrap();
     let mut serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
     // The host takes a moment to open the port after the chip restarts.
-    for _ in 0..20_000_000u32 {
-        core::hint::spin_loop();
-    }
+    delay::delay_ms(300);
 
     // LP SRAM keeps its contents across the sleep and the reset that ends it,
     // but its clock gate and its reset line come out of power-on closed: reading
