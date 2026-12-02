@@ -22,6 +22,8 @@
 //! - For the chip's own share, break the 3V3 rail and put a multimeter in
 //!   series, or use a Joulescope-class instrument.
 //! - `Awake` first, to know the floor the board adds, then `CutDomains`.
+//! - For the sleep floor alone, set [`SLEEP_US`] to an hour: every reading taken
+//!   in the first minutes is then the sleep state and nothing else.
 //!
 //! Each wake prints one line with the reset reason and the wake cause, so a
 //! reading can be matched with the interval it came from. The RTC watchdog is
@@ -34,7 +36,10 @@
 //!
 //! Change [`MODE`] and rebuild for another configuration.
 //!
-//! **Unplug the console before taking a reading.** A host attached to USB
+//! **Unplug the console before taking a reading**, and stop anything on the host
+//! that opens serial ports by itself — a modem manager probing `ttyACM` asserts
+//! the control lines and resets the chip over the interface.
+//! A host attached to USB
 //! Serial/JTAG resets the chip over the interface (`rst:0x17`) whenever it opens
 //! the port, and the port disappears on every sleep, so a monitor reconnecting
 //! in a loop cuts the sleeps short — measured, and the reason a reading taken
