@@ -32,19 +32,25 @@
 //!   it wants to end the boot, for example by starting another sleep.
 //!
 //! [`install`] only copies the image and switches the vector; the image itself
-//! is the [`STUB`] array, which is assembled from `esp32p4-wake-stub.S` in the
+//! is a `const` byte array, which is assembled from `esp32p4-wake-stub.S` in the
 //! workspace root — `cargo xtask stub-image` reassembles it and rewrites the
 //! array, and fails when the two have drifted apart. An image has to be linked at [`IMAGE_BASE`], which is the same 32 KB
 //! LP SRAM an LP core image occupies — a stub and an LP core program cannot
 //! both live at [`IMAGE_BASE`], because both are entered there.
 //!
-//! # What it does not do yet
+//! # What it does not do
 //!
-//! Starting *another* sleep from the stub needs the sleep entry itself to run
-//! from LP SRAM, which is not implemented: the entry path lives in flash (see
-//! [`Pmu::deep_sleep`](crate::pmu::Pmu::deep_sleep)) and HP SRAM loses its
-//! contents with the HP domain. A stub can therefore record and inspect, and
-//! then either boot or park.
+//! It cannot bring the application back: a deep-sleep wake is still a reset of
+//! the core, the HP domain comes up empty, and the stub has no way to restore
+//! what was there — that is the `PAU` backup path, a separate module. What it
+//! can do is stay in LP SRAM for as long as it likes and send the core back to
+//! sleep, which [`install_sleeping`] uses to run several sleep periods before
+//! one boot: see [`install_sleeping`] for the sequence and the table it walks.
+//!
+//! The re-sleep also has no watchdog behind it. If nothing wakes the chip
+//! again — the timer was mis-armed, the counter it computes from is wrong — the
+//! core parks in the image's `park` loop and stays there until the power is
+//! cycled.
 
 use esp32p4_pac::{LP_AON_CLKRST, lp_timer, pmu};
 
