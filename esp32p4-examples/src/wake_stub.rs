@@ -1,10 +1,11 @@
 //! Deep sleep with a wake stub: code that runs before the boot.
 //!
 //! The chip's reset vector is pointed at LP SRAM, so the HP core starts there
-//! instead of in the mask ROM when the sleep wakes it. The stub counts the
-//! boots, records that it ran, and then hands over to the ROM — which is the
-//! first half of "look at the world before deciding whether to boot at all"
-//! (`esp32p4_hal::wake_stub` explains the mechanism and what is still missing).
+//! instead of in the mask ROM when the sleep wakes it. This stub does what a
+//! wake stub is for: it counts the wake, and instead of booting it starts
+//! *another* deep sleep — twice — and only then hands over to the ROM. The
+//! application that finally runs finds the count and the elapsed time to prove
+//! no boot happened in between (`esp32p4_hal::wake_stub` has the mechanism).
 //!
 //! The image below is 68 bytes of RISC-V, assembled from:
 //!
@@ -30,9 +31,13 @@
 //! ```text
 //! cargo run --bin wake_stub
 //! -->
-//! reset Some(PowerDown), wake cause 0x2000
-//! the stub ran: 1 boot through it, seen from the application
+//! reset Some(PowerDown), wake cause 0x2000 (woke true), armed true
+//! the stub ran: 3 wake(s) went through it before this boot
 //! ```
+//!
+//! `wakes` is 2, and the count comes out 3: a host that opens the console while
+//! the vector is armed resets the chip (`rst:0x17`), and that reset is a core
+//! reset like any other, so the stub is entered for it too.
 //!
 //! An image is built for a fixed address, so it is not Rust source compiled with
 //! this application: it is assembled separately and embedded as bytes.
@@ -60,28 +65,10 @@ use esp32p4_hal::wake_stub;
 /// How long the chip stays down.
 const SLEEP_US: u64 = 2_000_000;
 
-/// Where the stub's record lives, below the LP core's shared window.
-const RECORD: usize = 0x5010_e000;
-const STUB_RAN: u32 = 0x5354_5542;
-
-/// The stub image: 17 instructions, assembled from the listing above.
-const STUB: [u8; 68] = [
-    0x37, 0xf1, 0x10, 0x50, 0xb7, 0xe2, 0x10, 0x50, 0x03, 0xa3, 0x02, 0x00, 0x13, 0x03, 0x13, 0x00,
-    0x23, 0xa0, 0x62, 0x00, 0xb7, 0x53, 0x54, 0x53, 0x93, 0x83, 0x23, 0x54, 0x23, 0xa2, 0x72, 0x00,
-    0x37, 0x1e, 0x11, 0x50, 0x13, 0x0e, 0x4e, 0x01, 0x83, 0x2e, 0x0e, 0x00, 0x37, 0x8f, 0xff, 0xff,
-    0x13, 0x0f, 0xff, 0xff, 0xb3, 0xfe, 0xee, 0x01, 0x23, 0x20, 0xde, 0x01, 0xb7, 0x0f, 0xc0, 0x4f,
-    0x67, 0x80, 0x0f, 0x00,
-];
-
-fn peek(address: usize) -> u32 {
-    // SAFETY: fixed LP SRAM addresses, and the caller has opened its clock gate.
-    unsafe { core::ptr::read_volatile(address as *const u32) }
-}
-
-fn poke(address: usize, value: u32) {
-    // SAFETY: as above.
-    unsafe { core::ptr::write_volatile(address as *mut u32, value) };
-}
+/// How long each of the stub's sleeps lasts.
+const SLEEP_AGAIN_US: u64 = 500_000;
+/// How many of those the stub takes before it lets the boot continue.
+const SLEEP_AGAIN_COUNT: u32 = 2;
 
 #[main]
 fn main() -> ! {
@@ -108,11 +95,7 @@ fn main() -> ! {
     let woke = lp_sys.lp_store8.read_bits() & 1 != 0;
     lp_sys.lp_store8.modify_bits(|v| v & !1);
 
-    let ran = peek(RECORD + 4) == STUB_RAN;
-    if !ran {
-        // LP SRAM has no initialiser: a record that was never written is noise.
-        poke(RECORD, 0);
-    }
+    let ran = wake_stub::ran();
     let _ = writeln!(
         serial,
         "reset {:?}, wake cause {:#x} (woke {woke}), armed {}",
@@ -122,9 +105,9 @@ fn main() -> ! {
     );
     let _ = writeln!(
         serial,
-        "the stub {}: {} boot(s) went through it",
+        "the stub {}: {} wake(s) went through it before this boot",
         if ran { "ran" } else { "did not run" },
-        peek(RECORD)
+        wake_stub::wake_count()
     );
 
     // The stub already cleared the vector so that its own jump into the ROM
@@ -132,16 +115,13 @@ fn main() -> ! {
     // again before sleeping.
     pmu.wakeup_timer(SLEEP_US);
     arm_rtc_watchdog(pmu.slow_hz() * 5);
-    // Start the record from a known state, so the count that comes back is this
-    // sleep's and not whatever the previous image left in LP SRAM.
-    poke(RECORD, 0);
-    poke(RECORD + 4, 0);
-    // SAFETY: the LP SRAM clock gate is open above, the image is linked at
-    // `wake_stub::IMAGE_BASE`, and nothing else uses that area in this example.
-    unsafe { wake_stub::install(&STUB) };
+    // Two stub sleeps of half a second each, then the boot.
+    // SAFETY: the LP SRAM clock gate is open above and nothing else in this
+    // example uses the area the stub is installed in.
+    unsafe { wake_stub::install_sleeping(SLEEP_AGAIN_US, SLEEP_AGAIN_COUNT, pmu.slow_hz()) };
     let _ = writeln!(
         serial,
-        "deep sleeping; the stub at {:#x} runs first on the wake",
+        "deep sleeping; the stub at {:#x} re-sleeps {SLEEP_AGAIN_COUNT} times first",
         wake_stub::IMAGE_BASE
     );
     delay::delay_ms(300);

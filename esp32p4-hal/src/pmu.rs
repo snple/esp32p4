@@ -1404,7 +1404,7 @@ fn encode_analog_wait(cycles: u32) -> (u32, u32) {
 const SLEEP_PROTECT_BOTH: u32 = 2;
 /// `LP_FAST_CLK` mux value for `RC_FAST_CLK`.
 const LP_FAST_RC_FAST: u32 = 0;
-const HP_ACTIVE_DBIAS: u32 = 24;
+pub(crate) const HP_ACTIVE_DBIAS: u32 = 24;
 /// Bias with the crystal off, from the reference manual's preset.
 const HP_SLEEP_DBIAS: u32 = 1;
 /// DC-DC output voltage code during sleep, for the converter the reference
@@ -1430,8 +1430,8 @@ const DEEP_SLEEP_LP_DBIAS: u32 = 23;
 const DEEP_SLEEP_ATTEN: u32 = 12;
 /// Bias the HP regulator runs at while it takes the domain over from the
 /// converter, and the converter code it is handed over from.
-const HP_LDO_TAKEOVER_DBIAS: u32 = 30;
-const DCDC_TAKEOVER_VSET: u32 = 24;
+pub(crate) const HP_LDO_TAKEOVER_DBIAS: u32 = 30;
+pub(crate) const DCDC_TAKEOVER_VSET: u32 = 24;
 /// How long the regulator is given to settle before the converter is cut, from
 /// ESP-IDF (`LDO_POWER_TAKEOVER_PREPARATION_TIME_US`).
 const LDO_TAKEOVER_US: u32 = 185;
@@ -1439,8 +1439,8 @@ const LDO_TAKEOVER_US: u32 = 185;
 /// manual's register chapter does not cover it, so the PAC has no field for it.
 const PMU_DCM_CTRL_OFFSET: usize = 0x204;
 /// `PMU_DCDC_OFF_REQ` and `PMU_DCDC_DONE_FORCE`, from the vendor header.
-const DCDC_OFF_REQ: u32 = 1 << 1;
-const DCDC_DONE_FORCE: u32 = 1 << 7;
+pub(crate) const DCDC_OFF_REQ: u32 = 1 << 1;
+pub(crate) const DCDC_DONE_FORCE: u32 = 1 << 7;
 /// The converter's write triggers share the register's low nibble.
 const DCDC_REQ_MASK: u32 = 0xf;
 const DCDC_ON_REQ: u32 = 1 << 0;

@@ -24,7 +24,7 @@ USB、网络、DMA、PWM 和定时器。
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
-| `wake_stub` | 唤醒桩：把复位向量指向 LP SRAM，唤醒后先跑一段桩代码（记录、再决定），然后跳回 ROM 启动应用 |
+| `wake_stub` | 唤醒桩：把复位向量指向 LP SRAM，唤醒后先跑桩代码——数唤醒次数、未到上限就当场再睡（不做启动），到上限才跳回 ROM 启动应用 |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |

@@ -45,7 +45,11 @@
 //! contents with the HP domain. A stub can therefore record and inspect, and
 //! then either boot or park.
 
-use esp32p4_pac::LP_AON_CLKRST;
+use esp32p4_pac::{LP_AON_CLKRST, lp_timer, pmu};
+
+use crate::pmu::{
+    DCDC_DONE_FORCE, DCDC_OFF_REQ, DCDC_TAKEOVER_VSET, HP_ACTIVE_DBIAS, HP_LDO_TAKEOVER_DBIAS,
+};
 
 /// Where the HP core starts when [`RESET_CTRL0`]'s vector select is clear.
 pub const IMAGE_BASE: usize = 0x5010_8000;
@@ -105,3 +109,190 @@ pub fn is_armed() -> bool {
     let ctrl = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_hpcpu_reset_ctrl0;
     ctrl.read_bits() & STAT_VECTOR_SEL == 0
 }
+
+/// Where the stub keeps its parameters, below the LP core's shared window.
+const PARAMS: usize = 0x5010_e000;
+/// The parameters block, in words.
+const PARAM_WORDS: usize = 0x44 / 4;
+/// Where the stub image ends and its operation table starts.
+const TABLE_BASE: usize = IMAGE_BASE + STUB_LEN;
+
+const PMU_BASE: usize = 0x5011_5000;
+const LP_TIMER_BASE: usize = 0x5011_2000;
+
+const OP_WRITE: u32 = 0;
+const OP_OR: u32 = 1;
+const OP_AND_NOT: u32 = 2;
+const OP_SPIN: u32 = 3;
+
+/// The stub program.
+///
+/// It counts the wake it was entered for, records it, and then either hands the
+/// boot to the ROM (the count reached the limit) or starts another deep sleep:
+/// re-arms the RTC timer one period further, hands the HP domain to the on-chip
+/// regulator, cuts the converter, and raises the request. It ends parked — the
+/// state machine powers the domain down under it.
+///
+/// The per-board part of that is the [`table`] the caller writes after the code:
+/// `(op, address, value)` triples the program walks, so the sequence lives in
+/// Rust (and in the PAC's field names) rather than in this listing.
+const STUB: [u8; 324] = [
+    0x37, 0xf1, 0x10, 0x50, 0x37, 0xe4, 0x10, 0x50, 0x83, 0x22, 0x04, 0x00, 0x93, 0x82, 0x12, 0x00,
+    0x23, 0x20, 0x54, 0x00, 0x37, 0x53, 0x54, 0x53, 0x13, 0x03, 0x23, 0x54, 0x23, 0x22, 0x64, 0x00,
+    0x03, 0x23, 0x84, 0x00, 0x63, 0xf0, 0x62, 0x10, 0x83, 0x23, 0xc4, 0x02, 0x13, 0x0e, 0x10, 0x00,
+    0x23, 0xa0, 0xc3, 0x01, 0x83, 0x23, 0x44, 0x02, 0x03, 0xae, 0x03, 0x00, 0x83, 0x23, 0x84, 0x02,
+    0x83, 0xae, 0x03, 0x00, 0x03, 0x2f, 0xc4, 0x00, 0x33, 0x0e, 0xee, 0x01, 0xb3, 0x3f, 0xee, 0x01,
+    0x03, 0x2f, 0x04, 0x01, 0xb3, 0x8e, 0xee, 0x01, 0xb3, 0x8e, 0xfe, 0x01, 0x83, 0x23, 0x04, 0x02,
+    0x03, 0xaf, 0x03, 0x00, 0x83, 0x2f, 0x44, 0x03, 0x93, 0xcf, 0xff, 0xff, 0x33, 0x7f, 0xff, 0x01,
+    0x23, 0xa0, 0xe3, 0x01, 0x83, 0x23, 0xc4, 0x01, 0x23, 0xa0, 0xc3, 0x01, 0x83, 0x23, 0x04, 0x02,
+    0xb3, 0xfe, 0xfe, 0x01, 0x23, 0xa0, 0xd3, 0x01, 0x83, 0x23, 0xc4, 0x02, 0x13, 0x0e, 0x10, 0x00,
+    0x23, 0xa0, 0xc3, 0x01, 0x83, 0x23, 0x04, 0x02, 0x83, 0x2f, 0x44, 0x03, 0xb3, 0xee, 0xfe, 0x01,
+    0x23, 0xa0, 0xd3, 0x01, 0x83, 0x23, 0x04, 0x03, 0x13, 0x0e, 0xf0, 0xff, 0x23, 0xa0, 0xc3, 0x01,
+    0x83, 0x24, 0x44, 0x01, 0x03, 0x29, 0x84, 0x01, 0x63, 0x04, 0x09, 0x06, 0x83, 0xa2, 0x04, 0x00,
+    0x03, 0xa3, 0x44, 0x00, 0x83, 0xa3, 0x84, 0x00, 0x93, 0x84, 0xc4, 0x00, 0x13, 0x09, 0xf9, 0xff,
+    0x63, 0x82, 0x02, 0x02, 0x13, 0x0e, 0x10, 0x00, 0x63, 0x82, 0xc2, 0x03, 0x13, 0x0e, 0x20, 0x00,
+    0x63, 0x86, 0xc2, 0x03, 0x13, 0x8e, 0x03, 0x00, 0x13, 0x0e, 0xfe, 0xff, 0xe3, 0x1e, 0x0e, 0xfe,
+    0x6f, 0xf0, 0x9f, 0xfc, 0x23, 0x20, 0x73, 0x00, 0x6f, 0xf0, 0x1f, 0xfc, 0x03, 0x2e, 0x03, 0x00,
+    0x33, 0x6e, 0x7e, 0x00, 0x23, 0x20, 0xc3, 0x01, 0x6f, 0xf0, 0x1f, 0xfb, 0x03, 0x2e, 0x03, 0x00,
+    0x93, 0xc3, 0xf3, 0xff, 0x33, 0x7e, 0x7e, 0x00, 0x23, 0x20, 0xc3, 0x01, 0x6f, 0xf0, 0xdf, 0xf9,
+    0x6f, 0x00, 0x00, 0x00, 0x83, 0x22, 0x84, 0x03, 0x03, 0xa3, 0x02, 0x00, 0x83, 0x23, 0xc4, 0x03,
+    0x93, 0xc3, 0xf3, 0xff, 0x33, 0x73, 0x73, 0x00, 0x23, 0xa0, 0x62, 0x00, 0x03, 0x2e, 0x04, 0x04,
+    0x67, 0x00, 0x0e, 0x00,
+];
+const STUB_LEN: usize = STUB.len();
+
+/// Writes the stub that sleeps again, instead of the one that only records.
+///
+/// The stub counts each wake it is entered for. Until the count reaches
+/// `wakes` it starts another deep sleep `period_us` after the previous one
+/// expired; at `wakes` it clears the vector select and jumps to the ROM, so the
+/// boot continues with the count left behind for the application to read.
+///
+/// The sleep it starts mirrors [`Pmu::deep_sleep`](crate::pmu::Pmu::deep_sleep)
+/// for the parts that matter from `HP_ACTIVE`: the RTC timer is re-armed one
+/// period further, the HP regulator takes the domain at a raised bias, the
+/// converter's target is lowered and the converter is switched off, the PSRAM
+/// channel is cut, the pads go to their sleep state and the request goes out.
+/// What it does not do is stop the crystal or flush the cache: the cache holds
+/// nothing (the domain was just powered back up and no code has run from flash),
+/// and leaving the clock tree alone is the safer half of that trade.
+///
+/// # Safety
+///
+/// Same rules as [`install`], plus: `slow_hz` must be the LP slow clock the RTC
+/// timer counts, and the caller must have opened the LP SRAM clock gate.
+pub unsafe fn install_sleeping(period_us: u64, wakes: u32, slow_hz: u32) {
+    let mut table = [0u32; 96];
+    let mut len = 0;
+    let mut push = |op: u32, address: usize, value: u32| {
+        table[len] = op;
+        table[len + 1] = address as u32;
+        table[len + 2] = value;
+        len += 3;
+    };
+
+    let regulator = PMU_BASE + 0x28;
+    let bias = PMU_BASE + 0x18;
+    let converter = PMU_BASE + 0x204;
+    let psram = PMU_BASE + 0x1d0;
+
+    // The regulator takes the domain at a raised bias, the converter is asked
+    // for a lower target, and only then is the converter switched off: see
+    // `Pmu::switch_to_hp_ldo` and `Pmu::shutdown_dcdc`.
+    push(
+        OP_AND_NOT,
+        regulator,
+        pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_MASK,
+    );
+    push(
+        OP_OR,
+        regulator,
+        (HP_LDO_TAKEOVER_DBIAS << pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_OFFSET)
+            | pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_XPD,
+    );
+    push(OP_AND_NOT, bias, pmu::HpActiveBias::HP_ACTIVE_DCM_VSET_MASK);
+    push(
+        OP_OR,
+        bias,
+        DCDC_TAKEOVER_VSET << pmu::HpActiveBias::HP_ACTIVE_DCM_VSET_OFFSET,
+    );
+    // The regulator needs its settling time before the converter goes away.
+    push(OP_SPIN, 0, 40_000);
+    push(OP_WRITE, converter, DCDC_OFF_REQ | DCDC_DONE_FORCE);
+    push(
+        OP_AND_NOT,
+        regulator,
+        pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_MASK,
+    );
+    push(
+        OP_OR,
+        regulator,
+        HP_ACTIVE_DBIAS << pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_DBIAS_OFFSET,
+    );
+    // The PSRAM's channel is not needed while the domains are down.
+    push(OP_AND_NOT, psram, PSRAM_RAIL_XPD);
+    // An armed reject mask and the timer as the only wake-up source.
+    push(OP_OR, PMU_BASE + 0x124, pmu::SlpWakeupCntl1::SLP_REJECT_EN);
+    push(
+        OP_WRITE,
+        PMU_BASE + 0x128,
+        crate::pmu::Wakeup::TIMER0.bits(),
+    );
+    // Pads to their sleep state, then the request.
+    push(
+        OP_OR,
+        PMU_BASE + 0xe4,
+        pmu::ImmPadHoldAll::TIE_HIGH_PAD_SLP_SEL,
+    );
+    push(OP_OR, PMU_BASE + 0x120, pmu::SlpWakeupCntl0::SLEEP_REQ);
+
+    let ticks = period_us.saturating_mul(u64::from(slow_hz)) / 1_000_000;
+    let params: [u32; PARAM_WORDS] = [
+        0,                             // counter
+        0,                             // magic, written by the stub
+        wakes,                         // wake limit
+        ticks as u32,                  // period, low
+        (ticks >> 32) as u32,          // period, high
+        TABLE_BASE as u32,             // table
+        (len / 3) as u32,              // entries
+        (LP_TIMER_BASE) as u32,        // TAR0 low
+        (LP_TIMER_BASE + 0x4) as u32,  // TAR0 high
+        (LP_TIMER_BASE + 0x14) as u32, // BUF0 low
+        (LP_TIMER_BASE + 0x18) as u32, // BUF0 high
+        (LP_TIMER_BASE + 0x10) as u32, // UPDATE
+        (LP_TIMER_BASE + 0x34) as u32, // INT_CLR
+        lp_timer::Tar0High::MAIN_TIMER_TAR_EN0,
+        RESET_CTRL0 as u32,
+        STAT_VECTOR_SEL,
+        ROM_ENTRY as u32,
+    ];
+
+    // SAFETY: the caller guarantees the LP SRAM area is free and clocked.
+    unsafe { install(&STUB) };
+    for (index, word) in table[..len].iter().enumerate() {
+        unsafe { ((TABLE_BASE + index * 4) as *mut u32).write_volatile(*word) };
+    }
+    for (index, word) in params.iter().enumerate() {
+        unsafe { ((PARAMS + index * 4) as *mut u32).write_volatile(*word) };
+    }
+}
+
+/// The count of wakes the stub has been entered for.
+///
+/// Read after a boot: it is the stub's own record, and it stays in LP SRAM.
+pub fn wake_count() -> u32 {
+    // SAFETY: a fixed LP SRAM word; the caller opened its clock gate.
+    unsafe { (PARAMS as *const u32).read_volatile() }
+}
+
+/// Whether the stub was the last thing to touch the record.
+pub fn ran() -> bool {
+    // SAFETY: as above.
+    let word = unsafe { ((PARAMS + 4) as *const u32).read_volatile() };
+    word == STUB_MAGIC
+}
+
+/// The value the stub writes next to the wake count.
+const STUB_MAGIC: u32 = 0x5354_5542;
+/// `PMU_EXT_LDO_P1_0P1A.XPD`: the in-package PSRAM's supply.
+const PSRAM_RAIL_XPD: u32 = 1 << 8;
