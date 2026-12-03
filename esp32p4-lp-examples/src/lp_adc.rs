@@ -72,7 +72,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let adc = LpAdc::new();
+    let adc = LpAdc::init();
     shared.set_slot(12, adc.clock_hz());
 
     shared.set_slot(

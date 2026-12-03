@@ -76,7 +76,7 @@ fn on_timer() {
 }
 
 fn on_wdt() {
-    let wdt = LpWdt::new(1);
+    let wdt = LpWdt::init(1);
     wdt.clear_interrupt();
     WDT_FIRES.fetch_add(1, Ordering::Relaxed);
 }
@@ -206,7 +206,7 @@ fn check_gpio_interrupt() -> (u32, u32) {
 ///   GPIO7;
 /// - `flags` is `INT_RAW`, so a frame or overflow error is visible.
 fn check_uart() -> (u32, u32, u32, u32) {
-    let mut uart = LpUart::new(UART_TX_PIN, UART_RX_PIN);
+    let mut uart = LpUart::init(UART_TX_PIN, UART_RX_PIN);
     // 1200 baud: one bit is 33k LP cycles, so a spin loop can watch the line.
     uart.set_baudrate(1_200);
 
@@ -270,7 +270,7 @@ fn check_uart() -> (u32, u32, u32, u32) {
 
 /// Loops the UART back through GPIO14/GPIO15 on the IO MUX direct route.
 fn check_uart_direct() -> u32 {
-    let mut uart = LpUart::new_direct(UART_DIRECT_TX_PIN, UART_DIRECT_RX_PIN);
+    let mut uart = LpUart::init_direct(UART_DIRECT_TX_PIN, UART_DIRECT_RX_PIN);
     uart.write(&[0x3c]);
     uart.flush();
     let mut received = [0u8; 1];
@@ -293,7 +293,7 @@ fn i2c_idle_level() -> u32 {
 ///
 /// `(result, raw interrupt flags, idle levels, CONF_UPGATE, nack seen, byte)`.
 fn check_i2c() -> (u32, u32, u32, u32, u32, u32) {
-    let mut i2c = LpI2c::new(I2C_SCL_PIN, I2C_SDA_PIN, 100_000);
+    let mut i2c = LpI2c::init(I2C_SCL_PIN, I2C_SDA_PIN, 100_000);
     // After `new`, so the pads and the pull-ups are in place.
     let idle = i2c_idle_level();
     let upgate = i2c.conf_upgate();
@@ -328,7 +328,7 @@ fn check_i2c() -> (u32, u32, u32, u32, u32, u32) {
 /// itself is not running.
 fn check_timer() -> (u32, u32, u32) {
     interrupt::register(TIMER_IRQ, on_timer);
-    let timer = LpTimer::new();
+    let timer = LpTimer::init();
     let before = timer.now();
     timer.alarm_in(TIMER_PERIOD);
     interrupt::enable(TIMER_IRQ);
@@ -355,7 +355,7 @@ fn check_timer() -> (u32, u32, u32) {
 /// Feeds the watchdog twice, then lets stage 0 fire.
 fn check_wdt() -> u32 {
     interrupt::register(WDT_IRQ, on_wdt);
-    let wdt = LpWdt::new(64);
+    let wdt = LpWdt::init(64);
     interrupt::enable(WDT_IRQ);
     interrupt::enable_global();
 

@@ -6,7 +6,7 @@
 //! |--------|---------|------|
 //! | `riscv32imafc-unknown-none-elf` (HP) | `hp` | load, start, stop and supervise the LP core; talk to it over the mailbox |
 //! | `riscv32imac-unknown-none-elf` (LP) | `lp` | startup, vector table, trap entry, LP GPIO/mailbox/delay drivers |
-//! | both | [`abi`], [`regs`] | shared-memory layout and the raw register views |
+//! | both | [`abi`] | shared-memory layout |
 //!
 //! The crate carries no prebuilt firmware: an application embeds its own LP
 //! image and hands the ELF or raw binary to [`LpCore`]:

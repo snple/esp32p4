@@ -23,7 +23,7 @@
 //! ```ignore
 //! use esp32p4_lp::lp::adc::{Attenuation, LpAdc, Monitor, Unit};
 //!
-//! let adc = LpAdc::new();
+//! let adc = LpAdc::init();
 //! let code = adc.read_raw(Unit::Adc1, 0, Attenuation::_12dB);
 //!
 //! adc.start_monitor(Unit::Adc1, 0, Attenuation::_12dB, Monitor::absolute(500, 2_500));
@@ -39,7 +39,7 @@
 //! The controllers run off `LP_DYN_FAST_CLK`, not `LP_PERI_CLK` (TRM table
 //! 11.2-7). Two cascaded dividers set the rates: `LP_PERI.ADC_CTRL` produces
 //! `LPADC_CLK`, and `LPADC_READERn_CTRL.SARn_CLK_DIV` produces
-//! `LPADC_SARCLK`. [`LpAdc::new`] writes the reset values of the first stage
+//! `LPADC_SARCLK`. [`LpAdc::init`] writes the reset values of the first stage
 //! (`LPADC_CLK = LP_DYN_FAST_CLK / 5`, 8 MHz with the 40 MHz crystal) and
 //! ESP-IDF's one-shot value of the second, which keeps `LPADC_SARCLK` far
 //! below the 5 MHz accuracy limit at every LP fast-clock source.
@@ -298,7 +298,7 @@ impl LpAdc {
     /// eFuse and the analogue I2C master are brought up as well: without the
     /// per-attenuation initial code from the eFuse the SAR starts from the
     /// wrong comparator code and every reading carries a large offset.
-    pub fn new() -> Self {
+    pub fn init() -> Self {
         clock::enable();
         // SAFETY: a fixed MMIO block.
         let peri = unsafe { &*LP_PERI::PTR };
@@ -738,7 +738,7 @@ const fn bits(value: u32, msb: u32, lsb: u32) -> u32 {
 
 impl Default for LpAdc {
     fn default() -> Self {
-        Self::new()
+        Self::init()
     }
 }
 

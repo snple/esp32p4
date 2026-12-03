@@ -32,7 +32,7 @@ pub struct LpTimer;
 
 impl LpTimer {
     /// Resets the block and leaves it counting.
-    pub fn new() -> Self {
+    pub fn init() -> Self {
         clock::enable();
         // SAFETY: a fixed MMIO block.
         let rst = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_rst_en;
@@ -118,6 +118,6 @@ impl LpTimer {
 
 impl Default for LpTimer {
     fn default() -> Self {
-        Self::new()
+        Self::init()
     }
 }

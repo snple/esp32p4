@@ -15,7 +15,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let mailbox = Mailbox::new();
+    let mailbox = Mailbox::init();
     mailbox.enable_clock();
     mailbox.enable_lp(1 << mailbox::MSG_CMD);
     mailbox.clear_lp(u16::MAX);

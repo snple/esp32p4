@@ -8,7 +8,7 @@
 //!
 //! # What is configured
 //!
-//! [`LpI2s::slave`] sets the block up as a TDM receiver in slave mode: BCK and WS
+//! [`LpI2s::init`] sets the block up as a TDM receiver in slave mode: BCK and WS
 //! come from the master, one 16-bit sample per slot, two slots per frame. The
 //! [`Standard`] picks where the word-select edge sits relative to the most
 //! significant bit. That is what a digital microphone or a codec driving the bus looks
@@ -75,8 +75,8 @@ impl LpI2s {
     ///
     /// `bck`, `ws` and `sd` are LP GPIO numbers (0-15). The pads are put on the
     /// LP matrix as inputs; the master drives them.
-    pub fn slave(bck: u8, ws: u8, sd: u8, standard: Standard) -> Self {
-        let this = Self::configure(standard);
+    pub fn init(bck: u8, ws: u8, sd: u8, standard: Standard) -> Self {
+        let this = Self::init_with_routed_pads(standard);
         crate::lp::gpio::route_input_pad(bck, crate::lp::gpio::Pull::Floating);
         crate::lp::gpio::route_input_pad(ws, crate::lp::gpio::Pull::Floating);
         crate::lp::gpio::route_input_pad(sd, crate::lp::gpio::Pull::Floating);
@@ -90,7 +90,7 @@ impl LpI2s {
     ///
     /// Useful when the pads were already routed (or when the pads are not the
     /// thing under test).
-    pub fn configure(standard: Standard) -> Self {
+    pub fn init_with_routed_pads(standard: Standard) -> Self {
         // SAFETY: fixed MMIO blocks.
         let peri = unsafe { &*LP_PERI::PTR };
         peri.clk_en.set_ck_en_lp_i2s();

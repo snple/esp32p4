@@ -20,7 +20,7 @@
 //! use esp32p4_lp::lp::interrupt::{self, TSENS};
 //! use esp32p4_lp::lp::tsens::{LpTsens, Range};
 //!
-//! let mut sensor = LpTsens::new();
+//! let mut sensor = LpTsens::init();
 //! sensor.set_range(Range::Normal);
 //! let millidegrees = sensor.millidegrees();
 //!
@@ -50,7 +50,7 @@
 //! # Pads
 //!
 //! None: the sensor is on-die. It shares the SAR ADC's analogue I2C bus, so
-//! [`LpTsens::new`] powers that bus; doing so next to [`super::adc::LpAdc`] is
+//! [`LpTsens::init`] powers that bus; doing so next to [`super::adc::LpAdc`] is
 //! harmless.
 
 use esp32p4_pac::{
@@ -160,7 +160,7 @@ pub struct LpTsens {
 impl LpTsens {
     /// Gates the clock, pulses the reset, powers the sensor and waits for the
     /// output to settle.
-    pub fn new() -> Self {
+    pub fn init() -> Self {
         clock::enable();
         // SAFETY: a fixed MMIO block.
         let peri = unsafe { &*LP_PERI::PTR };
@@ -356,6 +356,6 @@ impl LpTsens {
 
 impl Default for LpTsens {
     fn default() -> Self {
-        Self::new()
+        Self::init()
     }
 }

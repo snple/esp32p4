@@ -30,7 +30,7 @@ pub struct LpWdt;
 impl LpWdt {
     /// Starts the watchdog with stage 0 firing an interrupt after
     /// `stage0_ticks` LP slow-clock ticks.
-    pub fn new(stage0_ticks: u32) -> Self {
+    pub fn init(stage0_ticks: u32) -> Self {
         clock::enable();
         // SAFETY: a fixed MMIO block.
         let rst = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_rst_en;

@@ -45,7 +45,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let mut i2s = LpI2s::slave(BCK_PIN, WS_PIN, SD_PIN, Standard::MsbAligned);
+    let mut i2s = LpI2s::init(BCK_PIN, WS_PIN, SD_PIN, Standard::MsbAligned);
     i2s.set_clock(ClockSource::LpPeri, 2);
     shared.set_slot(0, i2s.version());
     shared.set_heartbeat(1);
@@ -56,7 +56,7 @@ pub extern "C" fn main() -> ! {
 
     // Re-arm for the second burst: the receiver keeps its pads, only the
     // word-select timing changes.
-    i2s = LpI2s::slave(BCK_PIN, WS_PIN, SD_PIN, Standard::Philips);
+    i2s = LpI2s::init(BCK_PIN, WS_PIN, SD_PIN, Standard::Philips);
     i2s.set_clock(ClockSource::LpPeri, 2);
     collect(&i2s, shared, 8);
     i2s.stop();

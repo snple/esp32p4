@@ -27,7 +27,7 @@
 //! ```ignore
 //! use esp32p4_lp::lp::touch::{Config, Data, Touch};
 //!
-//! let touch = Touch::new(Config::default());
+//! let touch = Touch::init(Config::default());
 //! touch.enable(1 << channel);
 //! let baseline = touch.measure(channel);
 //! touch.set_threshold(channel, (baseline / 20).max(1));
@@ -74,7 +74,7 @@
 //! # Clocking
 //!
 //! The FSM counts on `LP_DYN_FAST_CLK` and the measure interval on
-//! `LP_DYN_SLOW_CLK`. [`Touch::new`] converts the microsecond constants in
+//! `LP_DYN_SLOW_CLK`. [`Touch::init`] converts the microsecond constants in
 //! [`Config`] with [`clock::fast_hz`] and [`clock::slow_hz`], so the numbers in
 //! the registers stay proportions rather than absolute times.
 //!
@@ -211,7 +211,7 @@ impl Touch {
     ///
     /// Nothing is measured until [`Touch::enable`] names the channels and
     /// something starts the FSM.
-    pub fn new(config: Config) -> Self {
+    pub fn init(config: Config) -> Self {
         assert!(config.clock_div > 0, "the output divider cannot be zero");
         assert!(config.filter_res < 4, "the RC resistance is two bits");
         assert!(config.filter_cap < 128, "the RC capacitance is seven bits");

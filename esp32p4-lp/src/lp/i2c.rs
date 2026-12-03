@@ -64,7 +64,7 @@ impl LpI2c {
     /// # Panics
     ///
     /// Panics when `scl_hz` cannot be produced from `LP_PERI_CLK`.
-    pub fn new(scl_pin: u8, sda_pin: u8, scl_hz: u32) -> Self {
+    pub fn init(scl_pin: u8, sda_pin: u8, scl_hz: u32) -> Self {
         clock::enable();
         // SAFETY: fixed MMIO blocks.
         let peri = unsafe { &*LP_PERI::PTR };

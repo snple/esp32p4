@@ -1698,7 +1698,7 @@ loop {
 `monitoring_reason()` 读越界方向、`clear_interrupt()` 清标志。
 
 ```rust
-let mut sensor = LpTsens::new();
+let mut sensor = LpTsens::init();
 sensor.set_range(Range::Normal);
 interrupt::register(interrupt::TSENS, on_limit);
 interrupt::enable(interrupt::TSENS);
@@ -2979,7 +2979,7 @@ always-on 慢时钟）、外设自己的门控（`LP_UART_CONF1.CLK_EN`、
 
 UART 矩阵路径曾经一直不通，根因是**漏了 `SIGn_IN_SEL`**：TRM 10.4.7.1 的第一步就
 要求置位它，外设才会从矩阵取输入；不清零它时外设读的是自己的 IO MUX 直连输入，
-所以直连路径能通、矩阵路径永远收不到。两者互斥——`LpUart::new_direct` 会显式清掉
+所以直连路径能通、矩阵路径永远收不到。两者互斥——`LpUart::init_direct` 会显式清掉
 `SIG_IN_SEL`。
 
 `LP_UART_CONF1.CLK_EN`（bit 21）不是必需的：名字像是"打开时钟"，但置 1 会让端口
@@ -3023,7 +3023,7 @@ bit19（`WAKEUP`）**从头到尾没置位**，每次都是 `TIMER0` 兜底。�
   `WAKEUP_SEL` 选中的那一个单元能把唤醒信号送出去，所以两个单元不能同时当唤醒源。
 
 ```rust
-let adc = LpAdc::new();
+let adc = LpAdc::init();
 let code = adc.read_raw(Unit::Adc1, 0, Attenuation::_12dB);
 
 interrupt::register(interrupt::ADC, on_threshold);
@@ -3069,7 +3069,7 @@ LP 侧 12 dB 下读回 `2–3 / 3425 / 8–20` 与 `3418 / 1–3`；随后在 GP
 实测出来的，不是猜的），所以 256 字的内存装 256 帧。
 
 ```rust
-let i2s = LpI2s::slave(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
+let i2s = LpI2s::init(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
 i2s.set_clock(ClockSource::LpPeri, 2);   // LP_I2S_RX_CLK >= 8 × BCK
 i2s.start();
 let mut words = [0u32; 8];
@@ -3109,9 +3109,9 @@ WS 时序各发 320 帧：
 它就一段接一段地跑能量门、FFT、长时频谱散度，并推动内部状态机。
 
 ```rust
-let i2s = LpI2s::slave(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
+let i2s = LpI2s::init(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
 i2s.set_clock(ClockSource::LpPeri, 2);
-let vad = Vad::new(Config::default());
+let vad = Vad::init(Config::default());
 vad.enable();
 i2s.start();
 
@@ -3162,7 +3162,7 @@ verdict: ok
 都能用。
 
 ```rust
-let mut touch = Touch::new(Config::default());   // 时钟门控、模拟参数、滤波器
+let mut touch = Touch::init(Config::default());   // 时钟门控、模拟参数、滤波器
 touch.enable(1 << 5);                            // 通道 5 = GPIO6
 let baseline = touch.measure(5);                 // 单次测量，返回滤波后的值
 touch.set_threshold(5, (baseline / 20).max(1));  // 硬件自己判"按下"

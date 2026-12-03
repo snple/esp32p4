@@ -59,7 +59,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let mut sensor = LpTsens::new();
+    let mut sensor = LpTsens::init();
     sensor.set_range(Range::Normal);
     shared.set_slot(0, u32::from(sensor.raw()));
     shared.set_slot(1, sensor.millidegrees() as u32);

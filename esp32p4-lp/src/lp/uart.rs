@@ -38,7 +38,7 @@ impl LpUart {
     /// `rx_pin` through the matrix.
     ///
     /// Passing the same pin for both loops the port back through that pad.
-    pub fn new(tx_pin: u8, rx_pin: u8) -> Self {
+    pub fn init(tx_pin: u8, rx_pin: u8) -> Self {
         let mut uart = Self::enable();
         gpio::route_output_pad(tx_pin);
         gpio::route_input_pad(rx_pin, Pull::Up);
@@ -56,7 +56,7 @@ impl LpUart {
     /// takes; passing anything else panics. This is the path ESP-IDF uses by
     /// default, and comparing it against [`new`](Self::new) tells a matrix
     /// problem apart from a UART one.
-    pub fn new_direct(tx_pin: u8, rx_pin: u8) -> Self {
+    pub fn init_direct(tx_pin: u8, rx_pin: u8) -> Self {
         assert_eq!(
             (tx_pin, rx_pin),
             (14, 15),

@@ -51,7 +51,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let i2s = LpI2s::slave(BCK_PIN, WS_PIN, SD_PIN, Standard::MsbAligned);
+    let i2s = LpI2s::init(BCK_PIN, WS_PIN, SD_PIN, Standard::MsbAligned);
     i2s.set_clock(ClockSource::LpPeri, 2);
     // One "memory full" per ring instead of four. It does not change how often
     // the detector is handed a window (that is fixed at 64 words), it only
@@ -61,7 +61,7 @@ pub extern "C" fn main() -> ! {
     // Shorter than the manual's 100-200 initial frames on purpose: the test
     // wants the detector judging quickly, and the hangovers are tightened so
     // the state machine moves inside the frames each phase has.
-    let vad = Vad::new(Config {
+    let vad = Vad::init(Config {
         init_frames: 4,
         min_energy: 40,
         skip_band_energy: true,

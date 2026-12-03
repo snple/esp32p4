@@ -25,9 +25,9 @@
 //! use esp32p4_lp::lp::i2s::{ClockSource, LpI2s, Standard};
 //! use esp32p4_lp::lp::vad::{Config, Vad};
 //!
-//! let i2s = LpI2s::slave(5, 8, 15, Standard::MsbAligned);
+//! let i2s = LpI2s::init(5, 8, 15, Standard::MsbAligned);
 //! i2s.set_clock(ClockSource::LpPeri, 2);
-//! let vad = Vad::new(Config::default());
+//! let vad = Vad::init(Config::default());
 //! vad.enable();
 //! i2s.start();
 //!
@@ -168,7 +168,7 @@ impl Vad {
     ///
     /// The LP I2S clocks have to be running first — [`LpI2s`](super::i2s)
     /// opens them, and the detector shares the block.
-    pub fn new(config: Config) -> Self {
+    pub fn init(config: Config) -> Self {
         assert!(
             config.init_frames <= INIT_FRAMES_MAX,
             "the initial-frame count is 9 bits"

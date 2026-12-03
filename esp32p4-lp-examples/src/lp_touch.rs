@@ -52,7 +52,7 @@ pub extern "C" fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     shared.publish_running();
 
-    let mut touch = Touch::new(Config::default());
+    let mut touch = Touch::init(Config::default());
     let mask = CHANNELS
         .iter()
         .fold(0u16, |acc, channel| acc | 1 << channel);

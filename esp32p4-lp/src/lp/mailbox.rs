@@ -29,7 +29,7 @@ pub struct Mailbox {
 
 impl Mailbox {
     /// Take the mailbox view.
-    pub fn new() -> Self {
+    pub fn init() -> Self {
         Self { regs: mailbox() }
     }
 
