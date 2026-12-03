@@ -190,6 +190,11 @@ path = "src/uart.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "uart_wake"
+path = "src/uart_wake.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "uart_dma"
 path = "src/uart_dma.rs"
 required-features = ["defmt"]
