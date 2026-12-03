@@ -60,11 +60,30 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P2 | 按域保电「保住了什么」 | 掩码已上板验证（回读 `PMU_HP_SLEEP_DIG_POWER`：`PD_HP_MEM`→`0xe0000000`、`NONE`→`0xe0a00000`、`ALL`→`0x0`，三种都能被 `TIMER0` 唤醒），但**没有任何手段独立观测单个域的内容是否真的留在里面**：RAM 写标记不成立（`0x4FFA0000`、`0x4FFADDC0` 连软复位都留不住，`.persist` 被引导器按 `memsz-filesz` 清零），USB 是否枚举也不成立（功能时钟被 `hp_sleep_icg_hp_func=0` 统一门控，与域是否掉电无关）。下一步只能靠 LP 镜像在睡眠中采样 PMU 电源状态，或上电流表 |
-| P2 | RTC 看门狗在深睡里从不触发 | 两处编程错误已修正（stage0 动作应为 3 = `RESET_SYSTEM`，4 是 `RESET_RTC`；hold 值要 `>> (1 + EFUSE_WDT_DELAY_SEL)`，本 die sel=0），**修好后仍从未观察到触发**：3 s 超时、只 arm 看门狗不 arm 任何唤醒源，8 s 后芯片仍未复位（对照组 `TIMER0` 6 s 内必回）。所以深睡兜底一律用 `Wakeup::TIMER0`。下一步查 LP WDT 在深睡里靠哪个时钟、`LP_SLEEP_LP_DIG_POWER`/`lp_sleep_lp_ck_power` 是否把它连带关掉 |
 | P3 | PVT 自动 DBIAS 的收敛 | 接管序列（`Pvt::enable_auto_dbias`）已实现并上板跑通，但本板 HP 域由外部 DC-DC 供电、**内部稳压器是关的**（`HP_ACTIVE_HP_REGULATOR0` 的 `XPD`=0），环路调不到任何东西（`HP_DBIAS_VOL` 从 24 爬到 31 卡住，供电轨没变），所以带检查的入口按设计返回 `InternalRegulatorOff`。要验证收敛只能在内部 LDO 供电下测（不做 `switch_to_dcdc`），并确认 `HP_DBIAS_VOL` 稳定在 24~30 |
 | P3 | 状态机等待周期能否改用实测时钟 | 定时器换算已校准（`timer_hz()` = 113.7 kHz，2 s 的睡眠实测 2.00–2.02 s），但 `SLP_WAKEUP_CNTL3/5/7` 里的等待仍用标称 `slow_hz()`：换成实测值（-16 %）会让浅睡挂住。bisect 已洗清 `program_wait_cycles` 本身（四个单变量、三组两两组合、三者同时都 5/5 返回），剩下的差异只有那次实验动过的 `HP_SLEEP_LP_CK_POWER.XPD_FOSC_CLK` —— 它是 `HP_SLEEP` 状态预设寄存器，运行期改它等于改预设。要用实测值就得先避开写它 |
 | — | 独立模块 | `PAU`（REGDMA 备份恢复、深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
+
+**两条已闭合的结论**
+
+- **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
+  逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
+  `DeepSleep::keeping` 写的是 `HP_SLEEP_DIG_POWER` —— 那只是途中经过的 `HP_SLEEP`
+  状态，状态机随后进 `LP_SLEEP` 时 HP 域照样断电，没有任何寄存器能让它在 `LP_SLEEP`
+  里留着。所以 HP 的几个 `Keep` 位只影响“切换过程”，要保 HP 的内容只能用浅睡。
+  **`LP_PERIPHERALS` 是例外**：它写 `LP_SLEEP_LP_DIG_POWER`，直接作用于落点状态。
+  **两个测量坑**（都踩过）：①RAM 里写标记必须过一遍 `cache::writeback` ——
+  普通 store 只落在 L1 D-cache，而 cache 在 `PD_TOP` 里，连“保了 RAM”的睡眠都会丢；
+  ②`_stack_start + 0x100` 看着是空闲区，其实引导链会写它（一次普通复位就能把它换掉），
+  可用的空闲区在镜像之上、`0x4FFAB2C0`（二阶段 bootloader 的暂存区）之下，如
+  `0x4FF60000`。
+- **RTC 看门狗在深睡里能触发，前提是保住 LP 外设域**（示例 `wdt_sleep`，一轮 A/B 出结果）。
+  它属于 `PD_LP_PERI`，普通深睡把这个域断了，看门狗自然一起停摆 —— 这才是“修好两处
+  编程错误后仍不触发”的真正原因。留着域时：1 s 超时、stage0 = `RESET_SYSTEM`、hold 值
+  `>> (1 + EFUSE_WDT_DELAY_SEL)`，实测 **1 s 后复位**（`rst:0x9`
+  `HP_SYS_LP_WDT_RESET` → `ResetReason::CoreRwdg`）；不留域时同一配置睡到 3 s 被
+  `Wakeup::TIMER0` 叫醒。深睡兜底现在是“arm 看门狗 + `with_lp_peripherals()`”，
+  `TIMER0` 仍可并用。
 
 **已排除（结论明确，不要再试）**
 
@@ -88,8 +107,14 @@
 - **上板一律 `--release`**：`-O0` 会出现未定位的野跳转（详见 `usage.md` 的构建一节）。
 - **控制台**：USB Serial/JTAG 跨深睡会重连，没打开时 `write` 丢数据，而主机打开端口本身就以
   `rst:0x17` 复位芯片。报告前留 300 ms~1.5 s，量电流必须先拔掉控制台。
+- **复位后那一版可能整个失联**：`wdt_sleep` 的唤醒启动就是这种情况 —— 应用在跑（halt 看 PC 停在
+  自己的延时循环里）、每 2 s 写一次，主机（`--no-reset` 附加）也收不到任何字节，只有再次复位
+  （重新枚举）才恢复。所以“能证明复位发生过”的可靠证据是 ROM 自己打的 `rst:0x9` 那行。
+  写进 FIFO 却没被收走的包大概率是根因（`usb_serial_jtag` 的注释里记过这一类），尚未修。
 - **跨复位取证只能放 LP SRAM 或常电域寄存器**：`0x4FFA0000`、`0x4FFADDC0` 连软复位都留不住，
-  `.persist`（NOLOAD）会被引导器清零。
+  `.persist`（NOLOAD）会被引导器清零。要在 HP RAM 里放标记，地址得选在镜像之上、
+  `0x4FFAB2C0` 之下（`0x4FF60000` 实测可用），而且**必须 `cache::writeback`**：
+  普通 store 只落在 L1 D-cache 里，睡眠/复位后读回的是 L2 里的旧内容。
 
 ### 2.2 完全没有驱动
 

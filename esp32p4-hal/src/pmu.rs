@@ -451,6 +451,9 @@ impl Keep {
     pub const NONE: Self = Self(0);
     /// `PD_TOP`: the top peripheral domain — USB Serial/JTAG, the UARTs, SPI,
     /// and the L1 caches.
+    ///
+    /// One of the bits that only shapes the `HP_SLEEP` leg of a deep sleep; see
+    /// [`DeepSleep::keeping`].
     pub const PD_TOP: Self = Self(1 << 0);
     /// `PD_CNNT`: the connectivity domain (SDIO, GPSPI slave, ...).
     pub const PD_CNNT: Self = Self(1 << 1);
@@ -458,7 +461,11 @@ impl Keep {
     pub const PD_HP_MEM: Self = Self(1 << 2);
     /// `PD_HP_CPU`: the high-performance core itself.
     pub const PD_HP_CPU: Self = Self(1 << 3);
-    /// The LP peripheral domain: LP UART, LP I2C, touch, LP ADC.
+    /// The LP peripheral domain: LP CPU, LP UART, LP I2C, touch, LP ADC — and
+    /// the RTC watchdog.
+    ///
+    /// The one bit that reaches the state a deep sleep ends in, so it is the one
+    /// that changes what the sleep does.
     pub const LP_PERIPHERALS: Self = Self(1 << 4);
     /// Every HP domain, without the LP peripherals.
     pub const HP: Self = Self(0b0_1111);
@@ -513,16 +520,15 @@ pub struct DeepSleep {
     ///
     /// Deep sleep is the one mode the core never comes back from, so the idea is
     /// that a sleep which never wakes ends in a reset instead of a stopped chip.
-    /// It only helps if the watchdog is armed before the call, and the
-    /// watchdog's own "pause in sleep" bit has to be clear as well.
-    ///
-    /// **It has never been seen to work on this board**: deep sleeps that armed
-    /// the RTC watchdog and then had no wake source of their own stayed down
-    /// until the host reset the chip over USB — even after the two programming
-    /// mistakes in the usual sequence were fixed (stage 0 must be
-    /// `RESET_SYSTEM` = 3, not 4 = `RESET_RTC`, and the hold value is scaled by
-    /// `2^(1 + EFUSE_WDT_DELAY_SEL)`). Use [`Pmu::wakeup_timer`] as the escape
-    /// hatch for a deep sleep instead; a timer wake is verified.
+    /// It only helps if the watchdog is armed before the call (stage 0 =
+    /// `RESET_SYSTEM` and the hold value scaled by
+    /// `2^(1 + EFUSE_WDT_DELAY_SEL)`), this bit is set, **and** the LP
+    /// peripheral domain is kept (see [`with_lp_peripherals`](Self::with_lp_peripherals)):
+    /// the RTC watchdog lives in `PD_LP_PERI`, so a plain deep sleep takes it
+    /// down with the domain. Measured both ways — with the domain kept it resets
+    /// the chip in 1 s (`ResetReason::CoreRwdg`, ROM banner
+    /// `HP_SYS_LP_WDT_RESET`), without it a 3 s sleep had to be ended by
+    /// [`Pmu::wakeup_timer`]. `wdt_sleep` is the working recipe.
     pub keep_watchdog_running: bool,
 }
 
@@ -545,10 +551,17 @@ impl DeepSleep {
 
     /// Keeps exactly the domains in `keep` powered, and the rest off.
     ///
-    /// The bits are independent: keeping `PD_TOP` is what leaves the USB
-    /// Serial/JTAG peripheral, the UARTs and the L1 caches alive, keeping
-    /// `PD_HP_MEM` holds the L2 memory's contents, and so on. Anything kept
-    /// costs current for as long as the sleep lasts.
+    /// The bits are independent, but they do not mean the same thing:
+    ///
+    /// - `LP_PERIPHERALS` reaches `LP_SLEEP_LP_DIG_POWER`, the state the sleep
+    ///   ends in, so it keeps the LP peripherals (and the RTC watchdog inside
+    ///   that domain) up for the whole sleep.
+    /// - the HP bits reach `HP_SLEEP_DIG_POWER`, which describes the *transient*
+    ///   `HP_SLEEP` state: a deep sleep's destination is `LP_SLEEP`, where the
+    ///   HP domains are off. Measured (`keep_domains`, all five masks): neither a
+    ///   marker in L2MEM nor an `MCPWM0` register survives, `Keep::ALL`
+    ///   included, so the HP bits shape the switch rather than the sleep. Use a
+    ///   light sleep ([`LightSleep`]) to keep HP state.
     #[inline]
     pub const fn keeping(mut self, keep: Keep) -> Self {
         self.keep = keep;
@@ -562,15 +575,13 @@ impl DeepSleep {
         self
     }
 
-    /// Keeps every power domain powered through the sleep.
+    /// Sets every domain bit at once.
     ///
-    /// The sleep then only gates clocks and stalls the core: it comes back with
-    /// everything in place, at the cost of the leakage the powered domains draw.
-    /// Without it the domains go down and the wake is a restart of the chip,
-    /// which is what makes deep sleep's few microamps possible.
-    ///
-    /// It implies [`with_lp_peripherals`](Self::with_lp_peripherals): the LP
-    /// peripheral domain is a domain like any other.
+    /// [`Keep::ALL`] includes [`with_lp_peripherals`](Self::with_lp_peripherals),
+    /// which is the part that has an effect on a deep sleep: the HP domains are
+    /// off in `LP_SLEEP` whatever this says (see [`keeping`](Self::keeping)).
+    /// Measured: with `Keep::ALL` the wake is still a full boot and the HP
+    /// domains' contents are gone.
     #[inline]
     pub const fn keep_hp_domains(mut self) -> Self {
         self.keep = Keep::ALL;

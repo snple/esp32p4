@@ -364,6 +364,16 @@ path = "src/gpio_wake.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "wdt_sleep"
+path = "src/wdt_sleep.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "keep_domains"
+path = "src/keep_domains.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "deep_sleep_lp_wake"
 path = "src/deep_sleep_lp_wake.rs"
 required-features = ["defmt"]

@@ -30,6 +30,8 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_pin_wake` | 深睡被**真实的 LP 引脚电平**唤醒：HP 把 LP GPIO8 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x100`（不需要跳线；用 8 号脚是为了同时证明位图是 `u16`） |
 | `lp_gpio_wake` | 深睡被 **LP GPIO 自己的边沿检测器**唤醒（`Wakeup::LP_GPIO`）：`wakeup_lp_gpio(1<<8, PositiveEdge)` + `DeepSleep::with_lp_peripherals()`，LP 镜像拉高 LP GPIO8，唤醒原因 `0x200`、`lp_gpio::wakeup_status()==0x100` |
 | `gpio_wake` | **浅睡**被 **HP GPIO 的逐脚电平检测器**唤醒（`Wakeup::HP_GPIO`）：LP 核驱动 GPIO4、板上 GPIO4–GPIO5 短接，GPIO5 作普通 HP 输入，`wakeup_gpio(1<<5, 1<<5)` 后原因 `0x4`、`GPIO_STATUS` 的 bit5 置位 |
+| `wdt_sleep` | 深睡兜底 **A/B**：同一份配置跑两轮，看 RTC 看门狗能不能把芯片叫回来。保住 LP 外设域（`with_lp_peripherals()`）时 1 s 就复位（`rst:0x9` / `ResetReason::CoreRwdg`），普通深睡时同一配置睡到 3 s 被 `TIMER0` 叫醒 —— 看门狗在 `PD_LP_PERI` 里，域断了它就不数了 |
+| `keep_domains` | 按域保电到底保住了什么：五种掩码各睡一轮，两个见证者（L2MEM 里的标记 + `MCPWM0.TIMER0_CFG0`），结果全部是复位值，`Keep::ALL` 也不例外 —— 并记录了“RAM 标记必须 `cache::writeback`”这个坑 |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
@@ -2441,16 +2443,19 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 
 深睡期间有三件事要记住：
 
-- **兜底用 RTC 定时器，不要用 RWDT。** `DeepSleep::keep_watchdog_running` 只是"不要暂停它"，
-  但在这块板上 RWDT **从未观察到能在深睡里触发**（连编程错误都修好之后也不行，详见 roadmap）。
-  做法是同时 arm 一个较长的 `Wakeup::TIMER0`：真正的唤醒源没来，定时器也会把芯片带回来，
-  程序照样能打印"是谁没来"。
-- **按域保电用 `keeping(Keep::…)`**：`Keep::PD_TOP`/`PD_CNNT`/`PD_HP_MEM`/`PD_HP_CPU`/
-  `Keep::LP_PERIPHERALS` 可任意组合，`Keep::NONE`（默认）全关；`keep_hp_domains()` 等价于
-  `keeping(Keep::ALL)`，`with_lp_peripherals()` 等价于加上 `Keep::LP_PERIPHERALS`。
-  保住的域内容（RAM、寄存器、PSRAM 控制器配置）还在，唤醒延迟更短、初始化更少，代价是
-  睡眠电流高得多。**注意：各个域单独生效与否还没有独立测量过**，只有"全保"和"全关"两档
-  上过板。
+- **兜底可以用 RTC 看门狗，但必须同时保住 LP 外设域。** RWDT 在 `PD_LP_PERI` 里，普通深睡
+  会把这个域断掉，看门狗就一起停摆 —— 这是它以前"怎么都不触发"的真正原因。可用的组合是
+  `DeepSleep::new().with_lp_peripherals().keep_watchdog_running()` 加上先 arm 好看门狗
+  （stage0 = `RESET_SYSTEM`、hold 值 `>> (1 + EFUSE_WDT_DELAY_SEL)`），实测 1 s 后复位
+  （`rst:0x9`、`ResetReason::CoreRwdg`）。更省事的做法是 arm 一个较长的 `Wakeup::TIMER0`：
+  真正的唤醒源没来，定时器也会把芯片带回来，程序照样能打印"是谁没来"，而且不需要多供电一个域。
+- **`keeping(Keep::…)` 里只有 `LP_PERIPHERALS` 真正改变了深睡**。深睡的目的状态是
+  `LP_SLEEP`：`Keep::LP_PERIPHERALS` 写的是 `LP_SLEEP_LP_DIG_POWER`（落点状态），所以
+  LP 外设域能整段保住（RTC 看门狗就在里面）；而 `PD_TOP`/`PD_CNNT`/`PD_HP_MEM`/`PD_HP_CPU`
+  写的是 `HP_SLEEP_DIG_POWER` —— 那只是途中经过的 `HP_SLEEP` 状态，状态机进 `LP_SLEEP`
+  时 HP 域照样断电。**实测（`keep_domains`，五种掩码）：RAM 里的标记和 `MCPWM0` 的寄存器
+  全都没留住，`Keep::ALL` 也不例外**，所以别指望用 `Keep` 在深睡里保 HP 的内容 ——
+  要保 HP 只能用浅睡。多保一个域的唯一代价是睡眠电流。
 - **唤醒仍然是核复位**：`deep_sleep` 不返回到调用点，保域只是让内容留下来。
 
 **引脚唤醒有两条路，别混用**（TRM 第 11 章「GPIO 唤醒」）：
