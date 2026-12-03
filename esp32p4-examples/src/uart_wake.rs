@@ -31,10 +31,10 @@
 //! the LP block's `OUT_W1TC` is at `LP_GPIO + 0x10`, not next to `OUT_W1TS` at
 //! `+0x0c` — `+0x08` is the plain output register.
 //!
-//! The pair matters: this board's GPIO2–GPIO3 short does not behave like a wire
-//! (GPIO3 reads high whatever GPIO2 drives, and GPIO2 cannot be pulled low by
-//! its own driver), so the example uses GPIO4–GPIO5. GPIO7–GPIO8 is equally
-//! good; GPIO14–GPIO15 works too but those are the LP UART's default pads.
+//! The pair matters: this board's GPIO2–GPIO3 short is held high by the I2C
+//! pull-ups on those two pads, so a driven low never reads back low; the example
+//! uses GPIO4–GPIO5 instead. GPIO7–GPIO8 is equally good, and GPIO14–GPIO15
+//! works too but those are the LP UART's default pads.
 
 #![no_std]
 #![no_main]
