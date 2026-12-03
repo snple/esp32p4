@@ -53,6 +53,10 @@ name = "lp_pin_wake"
 path = "src/lp_pin_wake.rs"
 
 [[bin]]
+name = "lp_self_sleep"
+path = "src/lp_self_sleep.rs"
+
+[[bin]]
 name = "lp_uart_wake"
 path = "src/lp_uart_wake.rs"
 

@@ -15,6 +15,10 @@ const PMU: usize = 0x5011_5000;
 const HP_LP_CPU_COMM: usize = PMU + 0x19c;
 /// `PMU_LP_TRIGGER_HP`, write 1 to trigger.
 const LP_TRIGGER_HP: u32 = 1 << 30;
+/// `PMU_LP_CPU_PWR1`: the LP core's own power control.
+const LP_CPU_PWR1: usize = PMU + 0x188;
+/// `PMU_LP_CPU_SLEEP_REQ`, write 1 to ask the PMU to stop this core.
+const LP_CPU_SLEEP_REQ: u32 = 1 << 31;
 
 /// Asks the HP core to wake up.
 ///
@@ -25,6 +29,21 @@ const LP_TRIGGER_HP: u32 = 1 << 30;
 pub fn trigger_hp() {
     // SAFETY: a fixed register in the always-on block, write-triggered.
     unsafe { (HP_LP_CPU_COMM as *mut u32).write_volatile(LP_TRIGGER_HP) };
+}
+
+/// Puts the LP core to sleep from its own code.
+///
+/// The PMU stops the core after the write retires; execution resumes on the
+/// instruction after it once a wake source fires, so a call to this function is
+/// where an image can tell "I slept and came back" from "I never slept" — the
+/// line after it runs only after a wake.
+///
+/// Which sources may wake the core is the HP side's business: `LpCore::start`
+/// enables the HP-trigger bit, and `Pmu::wakeup_lp_core` can add others (the RTC
+/// timer, a GPIO, ...). A core that sleeps with no source enabled never wakes.
+pub fn sleep_lp() {
+    // SAFETY: a fixed register in the always-on block, write-triggered.
+    unsafe { (LP_CPU_PWR1 as *mut u32).write_volatile(LP_CPU_SLEEP_REQ) };
 }
 
 /// Reads back the hand-shake register, for an image that wants to report what it

@@ -1406,6 +1406,17 @@ impl<'d> Pmu<'d> {
             .modify_bits(|v| v | pmu::SlpWakeupCntl4::SLP_REJECT_CAUSE_CLR);
     }
 
+    /// Wakes the LP core that is sleeping on its own request.
+    ///
+    /// The companion of `esp32p4_lp::lp::pmu::sleep_lp`: that writes
+    /// `LP_CPU_PWR1.SLEEP_REQ`, this writes `HP_LP_CPU_COMM.HP_TRIGGER_LP`. The
+    /// core's wake-up enable has to include the HP-trigger bit, which
+    /// `LpCore::start` sets, so a core started through the driver accepts this
+    /// out of the box.
+    pub fn trigger_lp_core(&self) {
+        self.pmu.hp_lp_cpu_comm.trigger_hp_trigger_lp();
+    }
+
     /// Lets the LP core be woken by the same sources the HP core sleeps on.
     ///
     /// The LP core is the one part of the chip that keeps running while the HP

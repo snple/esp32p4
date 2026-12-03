@@ -359,6 +359,10 @@ path = "src/deep_sleep_lp.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "lp_self_sleep"
+path = "src/lp_self_sleep.rs"
+
+[[bin]]
 name = "lp_core"
 path = "src/lp_core.rs"
 required-features = ["defmt"]
