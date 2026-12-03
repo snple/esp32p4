@@ -43,19 +43,31 @@
 //!
 //! # The 16 MiB ceiling
 //!
-//! Every command carries a 24-bit address, so only the first 16 MiB of this
-//! 32 MiB part is reachable; [`Flash::check`] refuses anything past it. The ROM's
-//! own driver has the same ceiling (an operation at `0x1FFF000` lands at
-//! `0xFFF000`).
+//! Every command here carries a 24-bit address, so only the first 16 MiB of this
+//! 32 MiB part is reachable and [`Flash::check`] refuses anything past it.
 //!
-//! ESP-IDF gets past it with the dedicated four-byte-address commands (`0x12`
-//! program, `0x21` sector erase, `0xDC` block erase, `0x13` read) and a 32-bit
-//! address phase. Doing that here erased the bootloader instead: a 64 KiB block
-//! erase aimed at `0x1FE0000` wiped `0x0`-`0x10000`, i.e. the chip took the
-//! address as three bytes and aligned the result down — `0x1FE00` → `0x10000`.
-//! So this part either does not know those opcodes or needs to be enrolled
-//! first, and until that is settled with the datasheet in hand the driver stays
-//! below the ceiling rather than risk another wrong-region erase.
+//! Three measurements say why the ceiling is the *controller*, not the chip:
+//!
+//! - Asking for a 32-bit address phase (`usr_addr_bitlen = 31`) does not put 32
+//!   bits on the wire. A read of `0xFFF000` returns the same bytes as the 24-bit
+//!   read of `0xFFF000`, shifted by one: `5a 5b 58 59…` becomes `5b 58 59 5e…`.
+//!   The low 24 bits of `SPI_MEM_ADDR` are the address, and the eight extra
+//!   address clocks only delay the data phase.
+//! - The same `0x0B` fast read with the "32-bit" setting returns the data
+//!   *correctly*, because its eight dummy cycles absorb exactly those eight
+//!   surplus clocks. That is the same eight-clock shift seen from the other side.
+//! - `0x13` (read with a four-byte address) is not answered at all: all ones,
+//!   i.e. nobody driving the data line. So the dedicated four-byte opcodes are not
+//!   an option either, and neither is `0xB7` "enter four-byte address mode", which
+//!   needs four address bytes as well.
+//!
+//! Feeding `0x21`/`0xDC` (sector and block erase with a four-byte address) through
+//! that 24-bit address phase is how the bootloader at `0x0`-`0x10000` was erased
+//! once: the chip got three of the four address bytes it expected. That is why the
+//! four-byte path is gone rather than merely unused. Lifting the ceiling means
+//! finding how this controller is supposed to emit 32 address bits — ESP-IDF's
+//! `memspi_host_erase_sector` asserts `start_address < 0x1000000` just like this
+//! driver, and the ROM's flash driver has the same limit.
 //!
 //! # Running with the cache stopped
 //!

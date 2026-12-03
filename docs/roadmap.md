@@ -62,7 +62,7 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 | I3C | `I3C_MST` / `I3C_SLV` | — |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
-| Flash 的 4 字节地址 | `SPI1` | `flash` 驱动只有 24 位地址，32 MiB 芯片只能用前 16 MiB。IDF 的 4 字节命令（`0x12`/`0x21`/`0xDC`/`0x13` + 32 位地址相）试过但误擦除了 bootloader（芯片按 3 字节读地址），要先按手册确认是否得先发 `0xB7` 进入 4 字节模式，再补 |
+| Flash 的 32 位地址 | `SPI1` | 实测 `usr_addr_bitlen = 31` 并不会发 32 位地址（只多发 8 个空拍、数据相后移一字节），`0x13` 4 字节读命令芯片也不响应，所以 32 MiB 芯片只能用前 16 MiB。要突破，先得找到这套 MSPI 发 32 位地址相的办法（IDF 的 `memspi_host_erase_sector` 同样 assert < 16 MiB，ROM 也一样） |
 | eFuse 编程 | `EFUSE` | 现在只读 |
 
 **调试与监测**：
