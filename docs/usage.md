@@ -72,6 +72,8 @@ USB、网络、DMA、PWM 和定时器。
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
 | `pau_backup` | PAU/REGDMA 备份寄存器：连续块与地址位图两种描述符、软件触发（entry 3）的备份与恢复，再把同一份清单交给 PMU，验证浅睡时状态机自动备份、唤醒后自动恢复 |
 | `pd_top_sleep` | `PD_TOP` 下电的浅睡（三组保留清单逐一实测）：RTC 看门狗留在跑 + LP SRAM 轮次记录，睡死能被下一次启动认出来并跳过；结论见「寄存器保留」一节 |
+| `rng` | TRNG：`LP_TRNG` 取 4096 个字（1 µs 一个），做每 bit 平衡、每半字节分布、相邻重复与采样计数四项检查，之后每秒打印一个随机数 |
+| `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
 | `tsens_etm` | 温度传感器的 ETM：`SYSTIMER` 发 `StartSample` 取一次样、`OverLimit` 事件把 GPIO2 拉高 |
@@ -2612,6 +2614,59 @@ unsafe { clocks.set_cpu_frequency(360) };     // 时钟恢复
 
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
 （深睡按域选择、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
+
+## 随机数（TRNG）
+
+[`rng::Rng`](../esp32p4-hal/src/rng.rs) 是 rev3 上那个独立的 `LP_TRNG` 块
+（`0x5012_6000`），不是手册旧版写的 `LP_SYS.RNG_DATA`（那是 rev<3 的通路，IDF 的
+`rng_ll.h` 也按芯片版本分叉）：
+
+```rust
+let mut rng = Rng::init(dp.LP_TRNG);      // 开时钟、解复位、起环形振荡器
+let seed = rng.next_u32();                // 每个数之间隔 1 µs
+let mut bytes = [0u8; 16];
+rng.fill(&mut bytes);                     // 长度不必是 4 的倍数
+```
+
+- **读得比 1 MHz 快没有意义**：手册说每个 `RC_FAST_CLK` 周期才进 1 bit 熵，所以
+  `next_u32()` 自带 1 µs 间隔；要自己控制节奏就用 `data()`（不节流）。
+- **熵源**：环形振荡器（`RNG_SAMPLE_ENABLE`）+ 内部定时器（`RNG_TIMER_EN`，
+  分频 255）。手册推荐再让 SAR ADC 工作以提高熵，本驱动不依赖它。
+- **`sample_count()` 是"它到底在不在跑"的判据**：振荡器停了寄存器照样返回数字，
+  单看平衡性要很多字才看得出来。
+- 块在 `PD_LP_PERI` 里：浅睡不掉配置，切了 LP 外设域的深睡回来后要重新 `init`。
+
+实测（`rng` 示例，4096 字 @1 MHz）：`LP_TRNG version 0x250103`、采样计数在涨、
+每 bit 的 1 个数 1969–2075（期望 2048 ± 192）、每半字节 239–284（期望 256 ± 93）、
+相邻重复 0，两次运行都是这个量级。
+
+## 模拟电压比较器（ANACOM）
+
+[`comparator::Comparator`](../esp32p4-hal/src/comparator.rs) 管 `LP_SYS.PAD_COMPn`：
+两路比较器各看一对固定焊盘（`Comparator::ZERO` = GPIO51/52，`ONE` = GPIO53/54），
+主电压高于参考时 `COMP_OUT` 为高。
+
+```rust
+let comparator = Comparator::ZERO;
+comparator.set_internal_reference(5);   // 0.5 × VDD_IO（8 级，0.1 × VDD_IO 一档）
+comparator.enable();
+let edges = comparator.edges();         // 上一次 clear 之后有没有升/降
+comparator.clear();
+```
+
+要点：
+
+- 比较结果**不在寄存器里**，能读的是**边沿锁存**：`GPIO.INT_RAW` 的
+  `COMPn_POS/NEG/ALL`。方向不重要时读 `changed()`（`ALL`），它可以同时作为
+  `GPIO_PAD_COMP_INT` 的中断源（`set_interrupt_enabled(true)`）。
+- 用内部参考时参考焊盘可以不管；用**外部参考**时参考焊盘必须交给模拟通路
+  （`Pin::init_pad()` 清 IE/OE/上下拉），手册要求模拟焊盘浮空。
+- **实测到的限制**：本板 GPIO51–54 四根全接在以太网 PHY 上（51 是 PHY 复位，其余是
+  PHY 数据线），唯一能造的激励是用 GPIO 输出驱动焊盘，而这既不是手册要的浮空，也会
+  和 PHY 打架。这样试出来的"边沿"时有时无、每次运行还不一样。所以**配置已回读验证**
+  （`PAD_COMP0` 每个字段、8 级阶梯 0→7 全部写读一致，见 `comparator` 示例），
+  **比较本身还没有可信的验证**；要验就在 GPIO51 上分压或外接一个电压，参考取中间档，
+  然后看示例结尾那行实时打印。
 
 ## 定时器
 

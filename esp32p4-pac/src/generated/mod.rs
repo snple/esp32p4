@@ -753,6 +753,18 @@ peripheral!(LEDC, ledc::RegisterBlock, 0x500d3000);
 /// LED Control PWM (Pulse Width Modulation)
 pub mod ledc;
 
+/// Low-power True Random Number Generator
+pub struct LP_TRNG {
+    _marker: PhantomData<*const ()>,
+}
+
+unsafe impl Send for LP_TRNG {}
+
+peripheral!(LP_TRNG, lp_trng::RegisterBlock, 0x50126000);
+
+/// Low-power True Random Number Generator
+pub mod lp_trng;
+
 /// Low-power Interrupt Controller
 pub struct LP_INTR {
     _marker: PhantomData<*const ()>,
@@ -1471,6 +1483,8 @@ pub struct Peripherals {
     pub LCD_CAM: LCD_CAM,
     /// LED Control PWM (Pulse Width Modulation)
     pub LEDC: LEDC,
+    /// Low-power True Random Number Generator
+    pub LP_TRNG: LP_TRNG,
     /// Low-power Interrupt Controller
     pub LP_INTR: LP_INTR,
     /// LP_PERI Peripheral
@@ -1638,6 +1652,7 @@ impl Peripherals {
                 JPEG: JPEG::steal(),
                 LCD_CAM: LCD_CAM::steal(),
                 LEDC: LEDC::steal(),
+                LP_TRNG: LP_TRNG::steal(),
                 LP_INTR: LP_INTR::steal(),
                 LP_PERI: LP_PERI::steal(),
                 LP_SYS: LP_SYS::steal(),

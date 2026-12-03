@@ -61,7 +61,7 @@
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
 | P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | **上板结论：单靠寄存器保留清单做不到，先搁置**。做法与实测见示例 `pd_top_sleep`：RTC 看门狗留着跑 + LP SRAM 里的轮次记录，每一轮失败都能被下一次启动认出来并跳过。三组保留清单（只 cache／只外设／全量）配上 `HP_SLEEP_PD_TOP_PD_EN` 的 200 ms 浅睡**全部没回来**，每次都靠 RTC 看门狗复位救回（`done=0`、`failed=0x7`），不用再按 BOOT+RST。已经排除的两条：①清单里的外设部分（中断矩阵、`HP_SYS`、pads、两个 flash 控制器）在**不下电**的浅睡里是纯拷贝，实测原样返回——区间与位图没写错；②cache 那半（配置回写 + L1 invalidate）在**不下电**的浅睡里会直接把程序打死，因为 invalidate 丢掉了栈所在的 L1 脏行——所以清单只能配"真下电"，不能随手挂上。剩下的是硅片层面的：IDF 在 rev3 上根本不让这条路只关 `PD_TOP`——`CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP` 会**强制** `PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`，醒来先跑一段留在 RTC 内存里的 `sleep_flash_p4_rev3_workaround`（两次 dummy 读、补一条 MMU 表项、复位 MSPI AXI/APB），然后**跳回 HP ROM**（`jr 0x4fc00000`），再靠软件 CPU 保留帧把上下文接回来；而且 v3 + PSRAM 时这个选项直接被 Kconfig 禁掉。也就是说 `PD_TOP` 下电在这颗 die 上等价于"CPU 复位后重启"，要做得先搬 IDF 那套 CPU 保留（`rvsleep-frames`）与 MSPI 修补，不是补几个节点能完成的。 |
-| — | 独立模块 | `LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
+| — | 独立模块 | `LP_ANA_PERI`（brownout / PSDET）、`LP_I2S` VAD 仍缺；`LP_TRNG` 已做完并验证，模拟比较器的驱动与配置验证已做、比较本身缺外部电压，见 2.2 |
 
 **已闭合的结论**
 
@@ -196,12 +196,13 @@
 | ~~LP 引脚模型~~ | `LP_IO_MUX` / `LP_GPIO` | 已完成：`LpPin` 模式/上下拉/迟滞/保持与 14 路矩阵输入、16 路输出选择，v3.2 上回读与边沿中断通过 |
 | ~~LP UART / LP I2C / LP TIMER / LP WDT~~ | `LP_UART` / `LP_I2C0` / `LP_TIMER` / `LP_WDT` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/)）：WDT、TIMER、UART（内部环回/矩阵/直连）通过，寄存器定义取自 PAC；I2C 驱动已写但未通，见 2.1 |
 | ~~LP ADC~~ | `LP_ADC` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/adc.rs)）：one-shot 与阈值监视唤醒（绝对/变化量），eFuse 初始码经 LP 侧 `regi2c` 写入；v3.2 上双向唤醒中断与解除监视通过，见 `lp_adc` 示例 |
-| LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做 |
-| 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
+| LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做（本板无麦克风，见 2.1 的 `i2s`） |
+| 模拟电压比较器 | `LP_SYS`（`PAD_COMP0/1`）+ `GPIO`（边沿锁存） | 驱动已写（[`comparator`](../esp32p4-hal/src/comparator.rs)）：`XPD`/参考模式/8 级内部参考阶梯与边沿锁存；**配置已上板回读验证**，比较本身还缺两个外部电压（`ANACOM0/1` 的焊盘是 GPIO51–54，本板上四根都接以太网 PHY） |
+| ~~TRNG~~ | `LP_TRNG` | 已完成并在 v3.2 上验证（[`rng`](../esp32p4-hal/src/rng.rs)）：rev3 起是独立块（`0x5012_6000`），不是手册旧版写的 `LP_SYS.RNG_DATA`；4096 字统计检验（每 bit 平衡、每半字节分布、相邻重复）通过，见 `rng` 示例 |
+| 掉电检测 / PSDET | `LP_ANA_PERI` | brownout（`BOD_MODE0/1`）与 `VDDBAT` 欠/过压检测；阈值在模拟 I2C 里（IDF 的 `I2C_BOD`），验证要动电源，未做 |
 | ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
 | ~~深睡（`LP_SLEEP`）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：关掉 HP 数字域与 LP 外设域后由 RTC 定时器唤醒，`wake cause = 0x2000`、复位原因 `0x05`，ROM 重启后程序继续跑，见 `deep_sleep` 示例。根因是电源开关等待计数器要按 μs × 实际时钟频率换算（详见 2.1 的 `pmu` 条目）。注意睡眠期间不要暂停 RWDT |
 | ~~睡眠寄存器备份~~ | `PAU` | 已实现（[`pau`](../esp32p4-hal/src/pau.rs)）：描述符链、软件触发与状态机交接均上板验证（`pau_backup`）；`PD_TOP` 关电的浅睡单靠清单不成立，见 2.1 的 P2 |
-| TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
 | VAD（语音活动检测） | `LP_I2S0`（VAD 寄存器） | 属语音处理，不在图形图像排除范围内 |
 
 **安全与加密**（TLS、安全启动的前提）：
@@ -240,8 +241,9 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 补法：直接往 `esp32p4.yaml` 加外设，再跑 `cargo xtask gen-pac`。LP 信箱控制器
 （TRM 第 24 章）就是这样补上的，现在可用，见 [lp-core.md §5.2](lp-core.md#52-缺口)。
-TRNG 与 VAD 不属于此类（寄存器分别在 `LP_SYS` 与 `LP_I2S0` 内，等 LP 引脚与
-LP I2S 驱动落地即可）。
+VAD 不属于此类（寄存器在 `LP_I2S0` 内，等 LP I2S 驱动落地即可）；TRNG 例外，
+它其实是一个独立块（`LP_TRNG`，`0x5012_6000`），已按这个路径补进 PAC 并做完，
+见 2.2。
 
 ## 3. 关键依赖
 

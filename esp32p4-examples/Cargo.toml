@@ -205,6 +205,11 @@ path = "src/spi_dma.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "comparator"
+path = "src/comparator.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "dma_axi"
 path = "src/dma_axi.rs"
 required-features = ["defmt"]
@@ -296,6 +301,11 @@ required-features = ["defmt"]
 [[bin]]
 name = "ledc"
 path = "src/ledc.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "rng"
+path = "src/rng.rs"
 required-features = ["defmt"]
 
 [[bin]]

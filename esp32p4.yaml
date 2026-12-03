@@ -38069,6 +38069,53 @@ peripherals:
         dim: [16, 0x4]
         description: Gamma fade range %s of channel 7
 
+  LP_TRNG:
+    description: Low-power True Random Number Generator
+    base: 0x50126000
+    registers:
+      - name: RNG_CFG
+        offset: 0x0
+        reset: 0x3FF
+        description: configure rng register
+        fields:
+          - name: RNG_SAMPLE_ENABLE
+            bits: 0
+            description: 'enable rng RO: 1 enables the ring-oscillator noise source'
+          - name: RNG_TIMER_PSCALE
+            bits: 8:1
+            description: configure rng timer clk div
+          - name: RNG_TIMER_EN
+            bits: 9
+            description: enable rng xor async rng timer
+          - name: RNG_SAMPLE_CNT
+            bits: 31:24
+            access: ro
+            description: get rng RO sample cnt
+      - name: RNG_DATA
+        offset: 0x4
+        access: ro
+        description: rng result register
+        fields:
+          - name: RNG_DATA
+            bits: 31:0
+            access: ro
+            description: get rng data
+      - name: RNG_RSTN
+        offset: 0x8
+        reset: 0x1
+        description: rng rstn register
+        fields:
+          - name: RNG_RSTN
+            bits: 0
+            description: 'enable rng system reset: 1 not reset, 0 reset'
+      - name: RNG_DATE
+        offset: 0xC
+        reset: 0x2504A3
+        description: rng version register
+        fields:
+          - name: RNG_DATE
+            bits: 30:0
+            description: version
   LP_INTR:
     description: Low-power Interrupt Controller
     base: 0x5012C000
