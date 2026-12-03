@@ -70,7 +70,10 @@
 //! four-byte path is gone rather than merely unused. Lifting the ceiling means
 //! finding how this controller is supposed to emit 32 address bits — ESP-IDF's
 //! `memspi_host_erase_sector` asserts `start_address < 0x1000000` just like this
-//! driver, and the ROM's flash driver has the same limit.
+//! driver, and the ROM's flash driver has the same limit. That last one is
+//! measured: calling `esp_rom_spiflash_read` directly returns the bytes of
+//! `0xFFF000` when asked for `0x1FFF000`, and what is at `0x0` when asked for
+//! `0x1000000` — both plain 24-bit truncation.
 //!
 //! The part itself is not the limit. `espflash write-bin 0x1FFF000 …` followed by
 //! `espflash read-flash 0x1FFF000 …` returns the bytes it wrote, and the chip is

@@ -3439,6 +3439,24 @@ flash.erase_chip();                       // 0xC7
   （上一次误擦 `0x0`–`0x10000` 就得重烧 bootloader 才恢复）。`check()` 会拒绝越界，
   `assert!` 在 release 下也生效，所以走公开 API 不会回绕；但 `erase_chip()`（整片擦）和
   `regs()`（直接写寄存器）是例外，用它们就要自己负责。
+- **ROM 的 flash 读也是 24 位**（实测，决定了 app 镜像的大小上限）：在 app 里直接调
+  `esp_rom_spiflash_read`（`0x4fc00158`，就是 IDF bootloader 的
+  `bootloader_flash_read_no_decrypt` 用的那个函数），读 `0x1FFF000` 得到的是 `0xFFF000` 的内容
+  （`5a 5b 58 59…`），读 `0x1000000` 得到 `0x0` 的空白（全 `0xFF`，而 `0x0` 本来就是空段）。
+  两条都是纯 24 位截断。同理，**IDF 自己的运行时 `esp_flash_read` 也就到这**。
+- **所以 app 镜像不能跨过 16 MiB**：bootloader 解析镜像时，段**负载**走 `bootloader_mmap`
+  （`esp_image_format.c: process_segment_data`，按空闲 MMU 页数分块重映射，32 位地址没问题，
+  cache 窗口是 64 MiB），但段**头**走 `bootloader_flash_read` → ROM（`process_segment`），
+  而 `next_addr` 是从镜像起点一路累加的。镜像一旦 >16 MiB，第二段的头就落在 16 MiB 之上，
+  读回来是别处的字节 → 解析失败。实际能有多大：**16 MiB − app 偏移**（当前布局约 15.99 MiB），
+  当前分区表给的是 15.7 MiB。
+- **工具链也画了同一条线**：`espflash`（`esp-idf-part`）直接拒绝大于 16 MB 的 app 分区 ——
+  `Partition larger than maximum supported size of 16MB`。所以即使想试，现在的烧录链路
+  也出不了这样的固件。（反过来，IDF 的 `gen_esp32part.py` 没有这条限制。）
+- **要用满 32 MiB 的正确做法不是做大 app**：把大块资源放进**数据分区**，运行时用 MMU 把对应的
+  flash 页映射进 cache 窗口（`0x4000_0000`–`0x4400_0000`，64 KiB 一页、共 1024 页，
+  整片 32 MiB 都能映射）按需读。这样 OTA 只搬应用，资源不必每次搬家校验。
+  `mmu.rs` 目前只暴露了 PSRAM 侧（`0x4800_0000`），flash 侧（`MMU_TARGET_FLASH0`）待补。
 - **4 字节命令为什么被删掉**：用那样一条命令（`0x21`/`0xDC` + "32 位"地址）曾经把
   `0x0`–`0x10000` 的 bootloader 擦了——芯片按 4 字节地址取数，而控制器只给了 3 个地址字节，
   剩下的相位错位。现在这条路径是删掉而不是闲置。
