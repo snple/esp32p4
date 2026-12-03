@@ -897,16 +897,16 @@ peripheral!(MCPWM1, mcpwm1::RegisterBlock, 0x500c1000);
 /// Motor Control Pulse-Width Modulation 1
 pub mod mcpwm1;
 
-/// PAU Peripheral
+/// PAU Peripheral (the register DMA, in the HP peripheral window)
 pub struct PAU {
     _marker: PhantomData<*const ()>,
 }
 
 unsafe impl Send for PAU {}
 
-peripheral!(PAU, pau::RegisterBlock, 0x60093000);
+peripheral!(PAU, pau::RegisterBlock, 0x50082000);
 
-/// PAU Peripheral
+/// PAU Peripheral (the register DMA, in the HP peripheral window)
 pub mod pau;
 
 /// Pulse Count Controller
@@ -1495,7 +1495,7 @@ pub struct Peripherals {
     pub MCPWM0: MCPWM0,
     /// Motor Control Pulse-Width Modulation 1
     pub MCPWM1: MCPWM1,
-    /// PAU Peripheral
+    /// PAU Peripheral (the register DMA, in the HP peripheral window)
     pub PAU: PAU,
     /// Pulse Count Controller
     pub PCNT: PCNT,

@@ -1,9 +1,9 @@
 //! PAU
-//! PAU Peripheral
+//! PAU Peripheral (the register DMA, in the HP peripheral window)
 
 #![allow(dead_code)]
 
-pub const BASE: u32 = 0x60093000;
+pub const BASE: u32 = 0x50082000;
 
 /// REGDMA_CONF Register
 ///

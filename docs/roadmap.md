@@ -60,9 +60,10 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| — | 独立模块 | `PAU`（REGDMA 备份恢复、深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
+| P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | **机制已打通、域下电未做**。`pau` 模块（描述符、软件触发、状态机交接）已实现并在板上验证：`pau_backup` 的手动备份/恢复、以及交给 PMU 后"入睡时自动备份、唤醒时自动恢复"都对。真正把 `PD_TOP` 断掉还差**系统级保留清单**：域回来是复位的，清单里必须带上 cache 配置与失效序列、flash 控制器时序、HP_SYS 与两个中断矩阵、pads，否则唤醒后第一条取指就没了。IDF 的清单在 `components/esp_sleep/port/esp32p4/system_periph_retention.c`（cache/intmtx/hp_sys/iomux/spi_mem/uart 六组），照抄进 `Retention` 即可；另需唤醒后重新初始化 USB Serial/JTAG 控制台（它在 `PD_TOP` 里）。没有这份清单就**不要**打开 `HP_SLEEP_PD_TOP_PD_EN` |
+| — | 独立模块 | `LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
-**五条已闭合的结论**
+**六条已闭合的结论**
 
 - **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
   逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
@@ -82,6 +83,18 @@
   `HP_SYS_LP_WDT_RESET` → `ResetReason::CoreRwdg`）；不留域时同一配置睡到 3 s 被
   `Wakeup::TIMER0` 叫醒。深睡兜底现在是“arm 看门狗 + `with_lp_peripherals()`”，
   `TIMER0` 仍可并用。
+- **PAU/REGDMA 的描述符格式与两个触发路径都已上板验证**（示例 `pau_backup`、模块
+  [`pau`](../esp32p4-hal/src/pau.rs)）。四条实测出来的规则：①硬件把指针当作 **`head`**
+  字的地址（vendor 代码返回的是 `&link->head`，不是结构体首地址），`stat` 那一个字在
+  `head` 之前、只有软件用；②最后一节的 `eof` 位（bit31）必须置位，而且**构造节点时
+  要先置位再 OR 进 length/mode**，整字覆盖会把它抹掉（这一条让第一版每个节点都被当成
+  非结尾，`flow_err=5`）；③`LP_SYS.BACKUP_DMA_CFG1.AON_BYPASS`=1 时状态机只认常电域里
+  那份 link 地址、完全不看 `PAU_REGDMA_LINK3_ADDR`，所以**软件触发必须临时清掉它**，
+  IDF 的 `sleep_retention_do_extra_retention` 正是这么做的；④描述符和缓冲区要先过
+  `cache::writeback`（DMA 看不见 L1 D-cache），触发完再 `invalidate`。
+  另外 PAC 里 `PAU` 的基址原来是错的（`0x6009_3000`，那个地址在本芯片上没有东西，
+  一读就 load access fault），已按 IDF 的 `DR_REG_REGDMA_BASE` 改成 **`0x5008_2000`**
+  并重新生成 PAC。
 - **rev3 的模拟初始化已按 IDF `pmu_init` 补全**（三处，均为 `Pmu::init` 之外的静默缺口）。
   ①`LP_SYS.HP_MEM_AUX_CTRL` / `LP_MEM_AUX_CTRL` 的 `[2:0]`：复位是 0，IDF 在 v3 上写
   `MEM_AUX_DEEPSLEEP`(4) 并从此不再改，现在 `Pmu::init` 写同样值（板上读回 `0x2074`）。
@@ -174,7 +187,7 @@
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
 | ~~深睡（`LP_SLEEP`）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：关掉 HP 数字域与 LP 外设域后由 RTC 定时器唤醒，`wake cause = 0x2000`、复位原因 `0x05`，ROM 重启后程序继续跑，见 `deep_sleep` 示例。根因是电源开关等待计数器要按 μs × 实际时钟频率换算（详见 2.1 的 `pmu` 条目）。注意睡眠期间不要暂停 RWDT |
-| 睡眠寄存器备份 | `PAU` | 深睡若要“原地恢复”而不是复位，需要它 |
+| ~~睡眠寄存器备份~~ | `PAU` | 已实现（[`pau`](../esp32p4-hal/src/pau.rs)）：描述符链、软件触发与状态机交接均上板验证（`pau_backup`）；`PD_TOP` 关电仍需系统级保留清单，见 2.1 的 P2 |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
 | VAD（语音活动检测） | `LP_I2S0`（VAD 寄存器） | 属语音处理，不在图形图像排除范围内 |
 

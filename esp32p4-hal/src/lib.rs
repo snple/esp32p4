@@ -203,6 +203,7 @@ pub mod multicore;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod parlio;
+pub mod pau;
 pub mod pcnt;
 pub mod pmu;
 pub mod psram;

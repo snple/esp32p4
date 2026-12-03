@@ -70,6 +70,7 @@ USB、网络、DMA、PWM 和定时器。
 | `sd` | SDHOST 上的 SD 卡：识别、读 CID/CSD 与容量、读第 0 块、双块写入后回读比对、CMD6 高速模式与 25/40 MHz 吞吐对比 |
 | `adc_scan` | ADC1 样式表扫描：两个通道经 GDMA-AHB 交替采样 32 个样本，打印样本数与读数 |
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
+| `pau_backup` | PAU/REGDMA 备份寄存器：连续块与地址位图两种描述符、软件触发（entry 3）的备份与恢复，再把同一份清单交给 PMU，验证浅睡时状态机自动备份、唤醒后自动恢复 |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
 | `tsens_etm` | 温度传感器的 ETM：`SYSTIMER` 发 `StartSample` 取一次样、`OverLimit` 事件把 GPIO2 拉高 |
@@ -2518,6 +2519,47 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 `HP_SLEEP_LP_CK_POWER` 这类状态预设寄存器**：状态机在入睡/唤醒时按它配置振荡器，改它等于
 改预设；曾经为了测 RC_FAST 写过它的 `XPD_FOSC_CLK`，那之后浅睡就挂住（同一轮里的等待周期
 已被 bisect 洗清），要碰这类寄存器得先读回原值、用完写回。
+
+### 寄存器保留（PAU / REGDMA）
+
+浅睡如果要把 `PD_TOP` 断电，域里的外设回来就是复位的，得有人先把寄存器搬出去再搬回来。
+干这件事的是 PAU 里的寄存器 DMA：它走一条描述符链，CPU 停着也能跑。描述符用
+[`pau::Retention`](../esp32p4-hal/src/pau.rs) 在一段调用方提供的 RAM 里搭出来：
+
+```rust
+static mut SCRATCH: [u32; 64] = [0; 64];
+
+let scratch = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
+let mut retention = Retention::new(scratch);
+retention.continuous(MCPWM0_BASE + 0x04, 2);   // 两个连续寄存器
+// retention.addr_map(base, [0b11, 0, 0, 0], 2);  // 或按位图挑
+// retention.write(reg, value, mask);            // 或恢复时写一个定值
+// retention.wait(reg, value, mask);             // 或等某个位稳定
+
+pmu.wakeup_timer(200_000);
+let cause = pmu.light_sleep_retaining(Wakeup::TIMER0, LightSleep::new(), &mut retention);
+```
+
+交给 `light_sleep_retaining` 之后，备份和恢复都由状态机做（入睡时拷到内存、唤醒时拷回），
+不需要软件触发。也可以自己驱动：`retention.backup()` / `retention.restore()` 走 entry 3
+（vendor 代码留给软件测试的那一路）。
+
+上板实测（`pau_backup`）与四个必须知道的点：
+
+- 硬件拿到的指针是 **`head`** 字的地址，不是节点结构体首地址；`stat` 那个字在 `head`
+  之前，只有软件用，本驱动不写它。
+- 最后一节的 `eof`（bit31）必须置位，而且**先置位再 OR length/mode**：整字赋值会把它
+  抹掉，结果是每个节点都被当成"后面还有"，传输以 `flow_err=5` 报错。
+- `LP_SYS.BACKUP_DMA_CFG1.AON_BYPASS`=1 时，状态机只认常电域里存的那份 link 地址、
+  完全不看 `PAU_REGDMA_LINK3_ADDR`；所以**软件触发必须临时清掉它**再恢复（IDF
+  `sleep_retention_do_extra_retention` 同款）。
+- 描述符与缓冲区要先 `cache::writeback`（DMA 看不见 L1 D-cache），触发完 `invalidate`；
+  `Retention` 的 `backup()`/`restore()` 和睡眠路径都替你做。
+
+**`PD_TOP` 断电还不行**：机制通了，但那份清单必须覆盖 cache 配置与失效序列、flash
+控制器时序、`HP_SYS` 与两个中断矩阵、pads，否则唤醒后第一条取指就没了；此外 USB
+Serial/JTAG 控制台也在 `PD_TOP` 里，唤醒后要重新初始化。IDF 的完整清单在
+`components/esp_sleep/port/esp32p4/system_periph_retention.c`，见路线图 2.1 的 P2 项。
 
 ### PVT 自动偏置（DBIAS）
 

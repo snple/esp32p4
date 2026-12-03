@@ -45441,8 +45441,8 @@ peripherals:
       PWM1: 39
 
   PAU:
-    description: PAU Peripheral
-    base: 0x60093000
+    description: PAU Peripheral (the register DMA, in the HP peripheral window)
+    base: 0x50082000
     interrupts:
       PAU: 112
     registers:

@@ -1047,14 +1047,56 @@ impl<'d> Pmu<'d> {
     /// taken the moment the core starts again, before the pad sleep select is
     /// back to "active".
     pub fn light_sleep(&self, sources: Wakeup, config: LightSleep) -> Wakeup {
+        self.light_sleep_inner(sources, config, None)
+    }
+
+    /// A light sleep that saves and restores registers.
+    ///
+    /// `retention` is run by the hardware: the state machine copies the blocks
+    /// it names to memory as it enters the sleep and back as it leaves, so a
+    /// wake brings the peripherals back configured without the CPU doing
+    /// anything. Measured on the board: the backup buffer holds the registers'
+    /// values after the wake, and a sleep of 200 ms returns on its timer with
+    /// `wake cause 0x2000`.
+    ///
+    /// **This is the mechanism, not the power saving.** Powering `PD_TOP` down
+    /// is what the list is *for*, and it needs more than this driver has today:
+    /// the state machine brings that domain back reset, so the list has to carry
+    /// everything the core needs to keep running — the cache configuration and
+    /// its invalidate sequence, the flash controller's timing, the HP system and
+    /// interrupt-matrix registers, the pads — before the first instruction after
+    /// the wake can even be fetched. ESP-IDF builds that set in
+    /// `system_periph_retention.c`; the description format and the state-machine
+    /// hand-over here are what it needs to be ported onto.
+    ///
+    /// The list lives in HP RAM and has to stay there: the block reads it with
+    /// the CPU stopped, so the buffers are written back through the cache before
+    /// the sleep and invalidated after it.
+    pub fn light_sleep_retaining(
+        &self,
+        sources: Wakeup,
+        config: LightSleep,
+        retention: &mut crate::pau::Retention<'_>,
+    ) -> Wakeup {
+        self.light_sleep_inner(sources, config, Some(retention))
+    }
+
+    fn light_sleep_inner(
+        &self,
+        sources: Wakeup,
+        config: LightSleep,
+        mut retention: Option<&mut crate::pau::Retention<'_>>,
+    ) -> Wakeup {
         let root = self.clocks.root_source();
         let dividers = self.clocks.dividers();
+        self.setup_retention(retention.as_deref_mut());
         self.setup_sleep(sources, config);
         self.cpu_to_xtal();
         let (cause, interrupt) = crate::interrupt::free(|_| enter_sleep(&self.pmu));
         self.last_sleep_interrupt.set(interrupt);
         self.cpu_restore(root, dividers);
         self.teardown_sleep(config);
+        self.teardown_retention(retention);
         if interrupt & pmu::IntRaw::SOC_SLEEP_REJECT_INT_RAW != 0 {
             Wakeup::NONE
         } else {
@@ -1118,6 +1160,64 @@ impl<'d> Pmu<'d> {
         }
         self.prepare_light_sleep(config);
         self.arm(sources, config.reject);
+    }
+
+    /// Wires the list to the state machine, which runs it in both directions.
+    ///
+    /// The backup happens on the way into the sleep and the restore on the way
+    /// out, both without the CPU: `HP_SLEEP_BACKUP` says "copy to memory as you
+    /// go", `HP_ACTIVE_BACKUP` says "copy back as you come back", and the mode
+    /// fields pick the transfer direction and the entry the address lives in.
+    /// `backup_clk` is the functional-clock gate the block uses while it walks
+    /// the list, and both states need it open.
+    fn setup_retention(&self, retention: Option<&mut crate::pau::Retention<'_>>) {
+        let Some(retention) = retention else {
+            // A later plain sleep must not try to run a list that is no longer
+            // there.
+            self.clear_retention_bits();
+            return;
+        };
+        let pmu = &self.pmu;
+        crate::pau::configure_for_sleep(retention.head());
+        retention.writeback();
+
+        let backup_to_memory = 1 << REGDMA_BACKUP_TO_MEMORY;
+        pmu.hp_sleep_backup.modify_bits(|v| {
+            (v & !(pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_MASK
+                | pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_EN))
+                | (backup_to_memory
+                    << pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_OFFSET)
+                | pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_EN
+        });
+        // Restore: the entry the always-on copy names, in the other direction.
+        pmu.hp_active_backup.modify_bits(|v| {
+            (v & !(pmu::HpActiveBackup::HP_SLEEP2ACTIVE_BACKUP_MODE_MASK
+                | pmu::HpActiveBackup::HP_SLEEP2ACTIVE_BACKUP_EN))
+                | pmu::HpActiveBackup::HP_SLEEP2ACTIVE_BACKUP_EN
+        });
+        pmu.hp_sleep_backup_clk.write_bits(u32::MAX);
+        pmu.hp_active_backup_clk.write_bits(u32::MAX);
+    }
+
+    /// Lets go of the list once the wake is done.
+    fn teardown_retention(&self, retention: Option<&mut crate::pau::Retention<'_>>) {
+        self.clear_retention_bits();
+        if let Some(retention) = retention {
+            // The block wrote the buffers while the cache was off; whatever the
+            // CPU still has cached from before is stale.
+            retention.invalidate();
+        }
+    }
+
+    fn clear_retention_bits(&self) {
+        self.pmu.hp_sleep_backup.modify_bits(|v| {
+            v & !(pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_MASK
+                | pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_EN)
+        });
+        self.pmu.hp_active_backup.modify_bits(|v| {
+            v & !(pmu::HpActiveBackup::HP_SLEEP2ACTIVE_BACKUP_MODE_MASK
+                | pmu::HpActiveBackup::HP_SLEEP2ACTIVE_BACKUP_EN)
+        });
     }
 
     fn teardown_sleep(&self, config: LightSleep) {
@@ -1780,6 +1880,9 @@ const LP_FIB_SEL_SWITCH: u32 = 0xef;
 /// the v3 dies added, and the PAC's register map predates it, so it is reached
 /// by offset like `PMU_DCM_CTRL` above.
 const PMU_POWER_PD_HP_CPU_CNTL_OFFSET: usize = 0x218;
+/// Bit 2 of the state machine's backup-mode fields: the transfer direction.
+/// The low two bits pick which `PAU_LINK_ADDR_n` the address comes from.
+const REGDMA_BACKUP_TO_MEMORY: u32 = 2;
 /// `GPIO_PIN0` is at `0x74` in the HP GPIO block, one word per pad.
 const GPIO_PIN_BASE: usize = 0x74;
 /// `LP_SYS.HP_MEM_AUX_CTRL`/`LP_MEM_AUX_CTRL` bits `[2:0]`: the mode the memory

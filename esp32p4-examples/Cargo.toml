@@ -324,6 +324,11 @@ path = "src/pvt_dbias.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "pau_backup"
+path = "src/pau_backup.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "tsens"
 path = "src/tsens.rs"
 required-features = ["defmt"]
