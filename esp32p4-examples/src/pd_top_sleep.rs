@@ -45,6 +45,11 @@
 //! port open is dropped, so attach `espflash monitor` once the run is over — the
 //! table is reprinted every two seconds.
 //!
+//! The record outlives a flash (it is in LP SRAM, and a reset does not clear
+//! it), which is what makes a half-finished run resumable — and what means a
+//! round that already killed a boot is never retried. Bump [`RECORD_MAGIC`] to
+//! start the table from round 0 again.
+//!
 //! ```text
 //! cargo build --release --bin pd_top_sleep
 //! ```
