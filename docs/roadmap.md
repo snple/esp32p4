@@ -62,7 +62,7 @@ brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、
 | I3C | `I3C_MST` / `I3C_SLV` | — |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
-| 运行时 Flash 读写 | `SPI0` / `SPI1` | 现在烧录完全依赖 `espflash` |
+| 运行时 Flash 读写 | `SPI0` / `SPI1` | 现在烧录完全依赖 `espflash`。**已经摸到的边界**（实测，见 usage.md 的「MSPI 与 flash 写」）：`FLASH_RDID`/`FLASH_RDSR`/`FLASH_SE` 三个原生操作可用（芯片 `c8 40 19`、32 MiB、扇区擦除 13–18 ms），但**数据相完全不通**——用户模式读写、`FLASH_READ`、加 dummy 周期、`DATA_IE_ALWAYS_ON` 都拿不到数据，`FLASH_PP` 触发后一个字节也写不进（读回只有擦除生效）。下一步要么把 MSPI 数据相搞清，要么改用 ROM 的 flash 例程。另外原生操作只有 24 位地址，32 MiB 的芯片只能到 16 MiB 以下 |
 | eFuse 编程 | `EFUSE` | 现在只读 |
 
 **调试与监测**：

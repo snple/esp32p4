@@ -3383,6 +3383,34 @@ lp.load_elf(include_bytes!("../my-lp.elf"))?;  // 复制 SHF_ALLOC 段
 
 `LpCore::load` 也接受已经拍平的二进制，二者选一即可。库本身不含任何预编译固件。
 
+## MSPI 与 flash 写（未打通）
+
+运行时读写 flash 在本仓库还**没有**驱动，但边界已经量清楚，下一次不必重走：
+
+- **原生 `FLASH_*` 操作只有三个能用**：`SPI_MEM_CMD.FLASH_RDID`（返回 `c8 40 19`，32 MiB
+  GigaDevice）、`FLASH_RDSR`（状态在 `W0` 的最低字节）、`FLASH_SE`（扇区擦除，13–18 ms，
+  用 `espflash read-flash` 从主机侧确认整扇区变 `0xFF`）。
+- **数据相完全不通**：用户模式读（`USR`/`USER`/`USER2` + `USR_MISO`）、原生 `FLASH_READ`、
+  带 dummy 周期的变体、`SPI_MEM_CTRL.DATA_IE_ALWAYS_ON`，拿回来的都是与时钟分频和采样沿
+  无关的固定花样（`0x55`、`f5 d5 75`）；而同一时刻 `FLASH_RDID` 能读回正确字节，说明片选、
+  时钟、命令相都没问题。
+- **`FLASH_PP` 一个字节也写不进**：触发成功、`WEL` 置位后不被清除（说明编程根本没执行），
+  主机侧 dump 扇区只有擦除生效。`W0..W15` 的填充、`MOSI_DLEN`、`FLASH_PE` 标志都试过。
+- **原生操作只有 24 位地址**：32 MiB 的芯片上 `0x1FFF000` 会绕回 `0xFFF000`（擦除确实落在了
+  绕回后的地址上），所以现在能用的只有 16 MiB 以下。
+- **用户模式的命令相是好的**：用用户模式发 `0x06`/`0x04`（WREN/WRDI）能让 `RDSR` 的 `WEL`
+  位跟着置位、清零——坏的是数据相，不是命令相。
+- **下一步**要么把 MSPI 的数据相（`DIN`/`DQS`/缓冲区的取数路径）弄清楚，要么直接用 ROM 的
+  flash 例程（`esp_rom_spiflash_*`，bootloader 已经把 legacy 结构准备好了）。
+
+### `cache::suspend` 只停 L2
+
+以前这对方程把 L1 I/D 与 L2 全停掉，**在 `esp32p4-eco7-20260109` 的 ROM 上会在
+`Cache_Disable_L1_CORE0_ICache` 里卡死**（实测：`probe-rs read` 读到阶段标记停在"刚进
+suspend"，只能复位）。现在只停 L2——flash 与 PSRAM 都走 L2，这正是 IDF 应用侧
+`esp_cache_suspend_ext_mem_cache` 的做法。停掉期间代码必须从 RAM 跑（`#[ramfunc]`），
+方括号里的寄存器访问都是 `#[inline(always)]` 才会一起进 RAM。
+
 ## 板级调试须知
 
 这一节是"板子上才看得出来"的东西，与具体外设无关。构建与日志的注意事项见

@@ -65,22 +65,10 @@ unsafe extern "C" {
     fn Cache_WriteBack_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
     /// ROM: invalidate every line covering the range.
     fn Cache_Invalidate_Addr(map: u32, addr: u32, size: u32) -> i32;
-    /// ROM: stop L1 instruction cache 0.
-    fn Cache_Suspend_L1_CORE0_ICache() -> u32;
-    /// ROM: resume L1 instruction cache 0.
-    fn Cache_Resume_L1_CORE0_ICache(autoload: u32);
-    /// ROM: stop L1 instruction cache 1.
-    fn Cache_Suspend_L1_CORE1_ICache() -> u32;
-    /// ROM: resume L1 instruction cache 1.
-    fn Cache_Resume_L1_CORE1_ICache(autoload: u32);
-    /// ROM: stop the L1 data cache.
-    fn Cache_Suspend_L1_DCache() -> u32;
-    /// ROM: resume the L1 data cache.
-    fn Cache_Resume_L1_DCache(autoload: u32);
-    /// ROM: stop the L2 cache.
-    fn Cache_Suspend_L2_Cache() -> u32;
-    /// ROM: resume the L2 cache.
-    fn Cache_Resume_L2_Cache(autoload: u32);
+    /// ROM: stop the L2 cache and return its autoload state.
+    fn Cache_Disable_L2_Cache() -> u32;
+    /// ROM: restart the L2 cache.
+    fn Cache_Enable_L2_Cache(autoload: u32);
 }
 
 /// Align `addr`/`len` to whole cache lines.
@@ -139,51 +127,39 @@ pub fn invalidate(addr: *const c_void, len: usize) {
 /// Saved autoload state for [`suspend`]/[`resume`].
 #[derive(Clone, Copy, Debug)]
 pub struct Suspended {
-    core0_icache: u32,
-    core1_icache: u32,
-    dcache: u32,
     l2: u32,
 }
 
-/// Stop L1 instruction/data caches and the L2 cache.
+/// Stops the cache that serves external memory: the L2 cache.
+///
+/// Everything on the MSPI — flash and PSRAM — is reached through L2 on this
+/// chip, so stopping it is what frees the pads for a flash command or a bus
+/// retune. The L1 caches stay running: they serve internal memory only, and
+/// turning off the L1 instruction cache of the running core is not something
+/// this ROM supports cleanly — `Cache_Disable_L1_CORE0_ICache` never returns on
+/// the `esp32p4-eco7-20260109` ROM (measured; the core has to be reset).
 ///
 /// # Safety
 ///
-/// While the caches are stopped the core must not fetch instructions or data
-/// from flash or PSRAM. Call this (and [`resume`]) from a `#[ramfunc]` function
-/// and keep the whole critical section in RAM.
+/// While the cache is stopped the core must not fetch instructions or data from
+/// flash or PSRAM. Call this (and [`resume`]) from a `#[ramfunc]` function and
+/// keep the whole critical section in RAM.
 #[esp32p4_macro::ramfunc]
 pub unsafe fn suspend() -> Suspended {
     // SAFETY: the caller guarantees the cache is not needed until `resume`.
-    unsafe {
-        let core0_icache = Cache_Suspend_L1_CORE0_ICache();
-        let core1_icache = Cache_Suspend_L1_CORE1_ICache();
-        let dcache = Cache_Suspend_L1_DCache();
-        let l2 = Cache_Suspend_L2_Cache();
-        Suspended {
-            core0_icache,
-            core1_icache,
-            dcache,
-            l2,
-        }
-    }
+    let l2 = unsafe { Cache_Disable_L2_Cache() };
+    Suspended { l2 }
 }
 
-/// Resume the caches stopped by [`suspend`].
+/// Resumes the cache stopped by [`suspend`].
 ///
 /// # Safety
 ///
 /// See [`suspend`]: the caller must still be running from RAM.
 #[esp32p4_macro::ramfunc]
 pub unsafe fn resume(state: Suspended) {
-    // Resume in reverse order, so L2 is back before the L1s that fill from it.
     // SAFETY: the state came from `suspend`, and the caller is still in RAM.
-    unsafe {
-        Cache_Resume_L2_Cache(state.l2);
-        Cache_Resume_L1_DCache(state.dcache);
-        Cache_Resume_L1_CORE1_ICache(state.core1_icache);
-        Cache_Resume_L1_CORE0_ICache(state.core0_icache);
-    }
+    unsafe { Cache_Enable_L2_Cache(state.l2) };
 }
 
 // ============================================================================
