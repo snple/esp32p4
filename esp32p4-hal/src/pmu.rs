@@ -248,6 +248,12 @@ impl Wakeup {
     /// the verified path.
     pub const LP_GPIO: Self = Self(1 << 9);
     /// LP UART.
+    ///
+    /// Only a bit definition: on this board the LP UART's edge counter never
+    /// raised a wake request, with the threshold, the pad routing and a slow
+    /// edge train all verified — see the roadmap's `pmu` notes. The sources that
+    /// do work are [`EXT_IO`](Self::EXT_IO), [`LP_CORE_WAKEUP`](Self::LP_CORE_WAKEUP)
+    /// and [`TIMER0`](Self::TIMER0).
     pub const LP_UART: Self = Self(1 << 10);
     /// The LP touch sensor.
     pub const TOUCH: Self = Self(1 << 11);
