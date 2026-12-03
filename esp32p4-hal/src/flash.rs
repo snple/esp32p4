@@ -69,6 +69,15 @@
 //! `memspi_host_erase_sector` asserts `start_address < 0x1000000` just like this
 //! driver, and the ROM's flash driver has the same limit.
 //!
+//! The part itself is not the limit. `espflash write-bin 0x1FFF000 …` followed by
+//! `espflash read-flash 0x1FFF000 …` returns the bytes it wrote, and the chip is
+//! still in three-byte address mode afterwards, so its flasher stub reaches the
+//! top of the 32 MiB part by some other route — most likely a general-purpose SPI
+//! controller, where software shapes the address phase instead of inheriting the
+//! MSPI's fixed one. The upper half also *reads* fine through the cache once it
+//! is MMU-mapped. What is missing here is only the runtime program/erase path
+//! above 16 MiB.
+//!
 //! # Running with the cache stopped
 //!
 //! The chip shares its pads with the cache, so every operation stops the L2 cache
