@@ -76,6 +76,10 @@ struct Report {
 fn main() -> ! {
     let dp = Peripherals::take().unwrap();
     let mut serial = UsbSerialJtag::init(dp.USB_DEVICE, &dp.HP_SYS_CLKRST, &dp.LP_AON_CLKRST);
+    // Give the host time to attach before the first write: the console drops
+    // whatever it sends while nobody is reading, and without this delay the
+    // whole report is lost.
+    delay::delay_ms(1_500);
     let pins = Pins::init(dp.GPIO, dp.IO_MUX, &dp.HP_SYS_CLKRST);
 
     // The LP ADC's bus clock, the eFuse clock the trim lookup needs, and the
