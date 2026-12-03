@@ -426,3 +426,8 @@ required-features = ["defmt"]
 name = "lp_tsens"
 path = "src/lp_tsens.rs"
 required-features = ["defmt"]
+
+[[bin]]
+name = "lp_i2s"
+path = "src/lp_i2s.rs"
+required-features = ["defmt"]

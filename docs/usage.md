@@ -20,6 +20,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_core` | LP 核：加载内嵌固件、心跳、信箱 ping-pong、停止 |
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
+| `lp_i2s` | LP I2S 从机接收：HP 侧 bit-bang 出 BCK/WS/SD（三对短接焊盘），`MsbAligned` 与 `Philips` 两种 WS 时序各发 320 帧，逐字检查半字互补与左右交替 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `light_sleep_reject` | 拒绝睡眠的 A/B：LP pad 配成低电平输出并 arm `EXT_IO` 低电平，同一个条件分别“不拒绝”（立即唤醒）与 `rejecting(EXT_IO)`（空掩码 + `reject_cause()`），最后把 pad 拉高证明拒绝掩码对正常睡眠无副作用；睡眠时长用 `Pmu::timer_ticks()` 量 |
@@ -3046,6 +3047,48 @@ LP 侧 12 dB 下读回 `2–3 / 3425 / 8–20` 与 `3418 / 1–3`；随后在 GP
 注意焊盘归属：ADC 通道是 HP 焊盘，LP 镜像不能配置它们；示例由 HP 侧先把
 `LP_PERI.CLK_EN` 的 `CK_EN_LP_ADC`/`CK_EN_LP_EFUSE` 打开（LP 侧写这些门控不生效，
 和 LP UART/I2C 的结论一致），再把焊盘配成普通 GPIO 输出给电平。
+
+### LP I2S（只收）
+
+[`i2s`](../esp32p4-lp/src/lp/i2s.rs) 驱动低功耗 I2S 的**接收**侧：没有发送、没有 DMA，
+采样落进块自己的 256×32 位内存，软件一次读一个字（读 `LP_I2S + 0xc00`，硬件读指针自动
+前进，永远读到最老的那个；满了就覆写最老的，慢读者丢样本而不是卡住接收）。
+**一个字就是一帧**：两个 16 位声道挤在同一个 32 位字里（左声道在高半、右声道在低半，
+实测出来的，不是猜的），所以 256 字的内存装 256 帧。
+
+```rust
+let i2s = LpI2s::slave(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
+i2s.set_clock(ClockSource::LpPeri, 2);   // LP_I2S_RX_CLK >= 8 × BCK
+i2s.start();
+let mut words = [0u32; 8];
+let n = i2s.read(&mut words);
+```
+
+上板实测（`lp_i2s` 示例）：HP 侧用三对短接焊盘（4/5、7/8、14/15）bit-bang 出
+BCK/WS/SD，LP 侧作从机，16 位双声道、左右交替 `0xaaaa`/`0x5555` 与它的反码。两种
+WS 时序各发 320 帧：
+
+| `Standard` | 结果 |
+|---|---|
+| `MsbAligned`（WS 与最高位同时变） | 320/320 帧，319 个半字互补、319 个保持交替，无坏字 |
+| `Philips`（WS 比最高位早一个 BCK） | 同上 |
+
+五个上板才清楚的细节：
+
+- **`Standard` 不是纸面选项**：先用 `Philips` 配一支"WS 与最高位同时变"的主机，
+  收到的每个字只有最低位错（右声道的 LSB 被换成下一个声道的第一位）——正是漏掉
+  那一个 BCK 延迟的样子。换成 `MsbAligned` 一次全对。
+- **Philips 主机要多发一帧**：数据比 WS 晚一个 bit 单元，最后一帧的最后一位没有
+  clock 出去，接收侧就少一个完整字。
+- **`CLK_GATE` 是块能不能动的前提**：`LP_I2S.CLK_GATE`（`0x0f8`）的 `CLK_EN` 与两个
+  `CG_FORCE_ON` 不开，寄存器读得到、数据一个也不进内存。
+- **`LP_SYS.LP_MEM_AUX_CTRL` 不要照抄 IDF**（这条是读代码得出的，没上板验）：v3 的
+  这颗寄存器整字算一个字段（`bitpos: [31:0]`），IDF 的 `lp_i2s_ll_enable_mem()` 直接
+  `LP_SYS.lp_mem_aux_ctrl = !en`，等于把整字写成 `0`，连带抹掉 `Pmu::init` 在 bits[2:0]
+  写的 `MEM_AUX_DEEPSLEEP`(4)。本驱动不碰这个寄存器。
+
+版本寄存器 `LP_I2S.DATE`（`0x0fc`）读回 `0x2305040`，是"块活着、时钟到了"的最快判据。
+示例里 LP 侧边收边读，才装得下 320 帧（256 字的环形内存装不下全部）。
 
 ### 编译 LP 固件
 

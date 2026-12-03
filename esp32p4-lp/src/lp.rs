@@ -39,6 +39,7 @@ pub mod clock;
 pub mod delay;
 pub mod gpio;
 pub mod i2c;
+pub mod i2s;
 pub mod interrupt;
 pub mod panic;
 pub mod pmu;

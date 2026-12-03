@@ -41,6 +41,10 @@ name = "lp_tsens"
 path = "src/lp_tsens.rs"
 
 [[bin]]
+name = "lp_i2s"
+path = "src/lp_i2s.rs"
+
+[[bin]]
 name = "lp_sleep_watch"
 path = "src/lp_sleep_watch.rs"
 
