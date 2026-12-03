@@ -62,7 +62,7 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 | I3C | `I3C_MST` / `I3C_SLV` | — |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
-| Flash 的 4 字节地址 | `SPI1` | 现在的 `flash` 驱动走 ROM 的 flash 例程，只有 24 位地址，32 MiB 的芯片只能用前 16 MiB（实测 `0x1FFF000` 绕回 `0xFFF000`）。补法：抄 IDF 的 `spi_flash_chip_generic` 用 `0x12`/`0x21`/`0x13` 这套 4 字节命令（在 `SPI_MEM_ADDR` 之上把地址相扩到 32 位），或自己把 MSPI 数据相弄通（见 usage.md 的「为什么不是自己写 MSPI 驱动」） |
+| Flash 的 4 字节地址 | `SPI1` | `flash` 驱动只有 24 位地址，32 MiB 芯片只能用前 16 MiB。IDF 的 4 字节命令（`0x12`/`0x21`/`0xDC`/`0x13` + 32 位地址相）试过但误擦除了 bootloader（芯片按 3 字节读地址），要先按手册确认是否得先发 `0xB7` 进入 4 字节模式，再补 |
 | eFuse 编程 | `EFUSE` | 现在只读 |
 
 **调试与监测**：
@@ -96,7 +96,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | eFuse 编程、Flash 上的 4 字节地址与分区表 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
+| 2 | eFuse 编程、Flash 的 4 字节地址与分区表 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |

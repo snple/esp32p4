@@ -78,7 +78,7 @@ USB、网络、DMA、PWM 和定时器。
 | `rng` | TRNG：`LP_TRNG` 取 4096 个字（1 µs 一个），做每 bit 平衡、每半字节分布、相邻重复与采样计数四项检查，之后每秒打印一个随机数 |
 | `aes` | AES 加速器：FIPS-197 单块、SP 800-38A 的 ECB/CBC/CFB128/OFB/CTR（128/256 位密钥）共 14 项对上 `openssl` 生成的期望值，再量 1000 块的吞吐 |
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
-| `flash` | Flash 读写：擦除、300 字节跨页写、整 4 KiB 扇区写、读回比对、再擦除回 `0xFF`，并用主机侧 `espflash read-flash` 复核同一份数据 |
+| `flash` | Flash 读写：探测 id/容量、扇区与块擦除、300 字节跨页写、整 4 KiB 扇区往返、读 app 镜像头，并用主机侧 `espflash read-flash` 复核同一份数据 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
@@ -3384,48 +3384,52 @@ lp.load_elf(include_bytes!("../my-lp.elf"))?;  // 复制 SHF_ALLOC 段
 
 `LpCore::load` 也接受已经拍平的二进制，二者选一即可。库本身不含任何预编译固件。
 
-## Flash 读写（`SPI1` + ROM 的 flash 例程）
+## Flash 读写（`SPI1`）
 
-[`flash::Flash`](../esp32p4-hal/src/flash.rs) 提供运行时的读、擦、写：
+[`flash::Flash`](../esp32p4-hal/src/flash.rs) 是 IDF 那套 flash 栈的移植，分层与 IDF 一一对应：
+
+| 层 | IDF | 这里 |
+|---|---|---|
+| 请求切分、边界、cache 处理 | `esp_flash_api.c` | `Flash::read/write/erase_region/erase_chip` |
+| 芯片语义（写使能、页编程、擦除、轮询状态） | `spi_flash_chip_generic.c` | 文件末尾的 `read_status`/`program_page`/`erase`/`wait_ready` |
+| 一条线上命令 | `spi_flash_hal_common_command` | `command()` |
+| pads、时钟、探测 | `esp_flash_spi_init.c` | `Flash::init` |
 
 ```rust
-let flash = Flash::init(dp.SPI1);       // 只读回 bootloader 探测到的信息，不配置寄存器
-flash.info();                            // id / chip_size / block / sector / page / status_mask
-flash.erase_sector(0xFFF000);            // 4 KiB 扇区
-flash.write(0xFFF000, &data);            // 不擦除；可以跨页
-flash.read(0xFFF000, &mut buffer);       // 走芯片，不依赖 MMU 映射
+let flash = Flash::init(dp.SPI1);        // 探测：RDID → 容量 → 需要时清写保护
+flash.info();                             // id / size / page / sector / block
+flash.read(0xFFF000, &mut buffer);        // 24 位地址、单线读（0x03）
+flash.write(0xFFF000, &data);             // 按页切分，每页前发 WREN，写完等 WIP
+flash.erase_sector(0xFFF000);             // 4 KiB（0x20）
+flash.erase_region(0xE00000, 0x10000);    // 对齐到块时用 64 KiB 块擦除（0xD8）
+flash.erase_chip();                       // 0xC7
 ```
 
-- **底层用的是 ROM 里的 flash 驱动**（`esp_rom_spiflash_erase_sector/write/read/wait_idle`），
-  也就是 2nd-stage bootloader 自己用的那一套，以及 IDF 打开 `CONFIG_SPI_FLASH_ROM_IMPL`
-  时用的那一套。bootloader 已经填好 ROM 的 `rom_spiflash_legacy_data`（`0x4FFF_BFE8`
-  指向它），`Flash::init` 只做校验：指针非空、`device_id` 合理、扇区是 4 KiB。
-- **每次操作都停 L2 cache 并从 RAM 执行**（`cache::suspend` + `#[ramfunc]`），因为 flash 与
-  cache 共用 pads。数据经 64 字节的栈缓冲区中转，所以调用者可以传 `include_bytes!` 或任何
-  落在 flash 里的切片。
-- **只能寻址前 16 MiB**：ROM 的命令是 24 位地址，实测在这颗 32 MiB 的芯片上 `0x1FFF000`
-  会绕回 `0xFFF000`。所以驱动对越过 16 MiB 的范围直接 assert，而不是悄悄写错地方；IDF 自
-  己的驱动在这一段会换成 4 字节地址的命令（`0x12`/`0x21`/`0x13`），本驱动没做。
-- **不做的事**：分区表、写保护位的清除、OTA、加密、擦除中途的 suspend/resume。
+- **`SPI_MEM_CTRL` 是整件事的关键**：复位值里 `fdummy_rin`/`fdummy_wout`（bit 2/3）为 1，含义是
+  “dummy/数据相由 MSPI 控制器**驱动**总线”。留着它们，数据相一个字节也动不了：用户模式
+  `RDID` 在任何分频和采样沿下都返回 `f5 d5 75`、`FLASH_PP` 写不进任何字节、`FLASH_READ` 连
+  缓冲区都不碰。每条命令前把 CTRL 写成 `仅 WP 高`（也就是 IDF 的
+  `bootloader_flash_execute_command_common` 里 `ctrl.val = 0` 再加 WP），实测立刻变成
+  `c8 40 19`；命令结束后把原值写回，控制器恢复 bootloader 留下的样子。
+- **只做到 16 MiB**：24 位地址是硬限制，越界直接 assert（ROM 的驱动同样只到 16 MiB）。
+  IDF 用 4 字节地址命令（`0x12`/`0x21`/`0xDC`/`0x13` + 32 位地址相）越过这条线，本仓库试过但
+  **误擦除了 bootloader**：目标是 `0x1FE0000` 的 64 KiB 块擦除把 `0x0`–`0x10000` 擦了，说明
+  芯片把那 4 个地址字节当成 3 个用（`0x1FE00` → 对齐到 `0x10000`）。在拿数据手册确认
+  “要不要先发 0xB7 进入 4 字节模式”之前，驱动停在 16 MiB 以内，不再冒误擦的风险。
+- **每次操作都停 L2 cache 并从 RAM 执行**（`cache::suspend` + `#[ramfunc]`）；数据经 64 字节
+  栈缓冲区中转，所以可以传 `include_bytes!` 之类的 flash 内数据。
+- **不做**：分区表、OTA、加密、擦除中途的 suspend/resume、四线/双线读（QE 协商）。
+- **写保护**：`Flash::init` 只在状态寄存器里真有 BP 位时才调 `unlock()`（`WREN` + `WRSR 0`），
+  与 `bootloader_flash_unlock` 同形。
 
-实测（`flash` 示例，扇区 `0xFFF000`）：擦除后整扇区 `0xFF`；300 字节跨页写入 795 µs，
-读回逐字节相同、其后仍为 `0xFF`；整 4 KiB 写入 10.0 ms，读回完全相同；再擦除后全部回到
-`0xFF`。**同一份数据用主机侧 `espflash read-flash 0xFFF000 0x180` 复核也一致**，即两个方向
-都不是自证。
+实测（`flash` 示例，7 项全过）：`id 0xc84019`、32 MiB、page 256 / sector 4096 / block 65536；
+扇区擦除后全 `0xFF`；300 字节跨页写 553 µs 读回逐字节相同、其后仍 `0xFF`；整 4 KiB 写
+6.9 ms 读回完全相同；64 KiB 块擦除后读回全 `0xFF`；读 `0x10000` 拿到 app 镜像头
+`e9 04 02 50`。**同一份数据用主机侧 `espflash read-flash 0xFFF000 0x180` 复核一致**。
 
-### 为什么不是自己写 MSPI 驱动
-
-先按 IDF 的 `spi_flash_ll` 思路自己驱动过一遍（用户模式命令 + 原生 `FLASH_*` 操作），结论是
-**数据相完全不工作**，记录下来免得重走：
-
-- **能用的**：`FLASH_RDID`（`c8 40 19`，32 MiB GigaDevice）、`FLASH_RDSR`（状态在 `W0` 最低
-  字节）、`FLASH_SE`（扇区擦除 13–18 ms，主机 dump 确认整扇区变 `0xFF`），以及用户模式命令相
-  （用它发 `0x06`/`0x04` 能让 `RDSR` 的 `WEL` 位跟着置位/清零）。
-- **不通的**：用户模式读（`USR`/`USER`/`USER2` + `USR_MISO`）、原生 `FLASH_READ`、加 dummy 周期、
-  打开 `SPI_MEM_CTRL.DATA_IE_ALWAYS_ON`，拿回来的都是与时钟分频、采样沿无关的固定花样
-  （`0x55`、`f5 d5 75`）；`FLASH_PP` 触发后 `WEL` 置位却不被清除，一个字节也写不进。
-- **两个坑已确认**：原生操作与 ROM 一样只有 24 位地址（32 MiB 上会绕回）；`SPI1` 的寄存器在
-  复位值附近，说明 bootloader 用的是 ROM 的按次配置而不是留一套静态配置给我们继承。
+> 历史：`1feae90` 里先用 ROM 的 `esp_rom_spiflash_*` 打通读写（那份实现已删除），它证明芯片、
+> pads、时钟、命令相都是好的，只差上面那个 CTRL 位；`403cb14` 是 ROM 版本，`1feae90` 之前则是
+> 自己驱动 MSPI 失败的一轮（`FLASH_RDID`/`FLASH_RDSR`/`FLASH_SE` 可用、数据相全废）。
 
 ## 板级调试须知
 

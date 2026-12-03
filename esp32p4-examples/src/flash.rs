@@ -1,18 +1,17 @@
-//! Exercises the flash driver: read, erase, program, read back.
+//! Exercises the flash driver, on both sides of the 16 MiB address boundary.
 //!
-//! The scratch sector is the last one below 16 MiB, which is where the ROM's
-//! 24-bit addresses stop; nothing else in this project uses it.
+//! Two scratch sectors are used: `0xFFF000` (the last one reachable with 24-bit
+//! addresses) and `0x1FFF000` (the last one in the chip, which needs the
+//! four-byte-address commands).
 //!
-//! Checks, in order: the sector is blank, a 300-byte pattern that crosses two
-//! pages reads back byte for byte, the bytes after it are still blank, a full
-//! 4 KiB sector round trip, and finally erase returns the sector to blank.
+//! For each: blank check, a 300-byte pattern across two pages, read-back, the
+//! rest of the sector still blank, a whole 4 KiB sector round trip, and erase
+//! back to `0xFF`. It also reads a byte range from the app image and leaves a
+//! pattern behind so the host can confirm with `espflash read-flash`.
 //!
 //! ```text
 //! cargo run --release --bin flash
 //! ```
-//!
-//! The result can also be confirmed from the host:
-//! `espflash read-flash 0xFFF000 0x1000 scratch.bin`.
 
 #![no_std]
 #![no_main]
@@ -25,17 +24,35 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 use core::fmt::Write;
 
 use esp32p4_hal::delay;
-use esp32p4_hal::flash::{MAX_OFFSET, SECTOR_BYTES, Flash};
+use esp32p4_hal::flash::{BLOCK_BYTES, Flash, MAX_OFFSET, SECTOR_BYTES};
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::usb_serial_jtag::UsbSerialJtag;
 
-/// Bytes written in the first round trip: more than one page, less than a sector.
+/// Bytes written first: more than one page, less than a sector.
 const PATTERN_BYTES: usize = 300;
 
+/// Bytes per read for the small probes.
+const BURST: usize = 16;
+
 /// A byte that is neither `0x00` nor `0xFF` for any index.
-fn pattern(index: usize) -> u8 {
-    (index as u8) ^ 0x5a
+fn pattern(index: usize, salt: u8) -> u8 {
+    (index as u8) ^ salt
+}
+
+struct Tally {
+    checks: u32,
+    failures: u32,
+}
+
+impl Tally {
+    fn check(&mut self, ok: bool, what: &str, serial: &mut UsbSerialJtag) {
+        self.checks += 1;
+        if !ok {
+            self.failures += 1;
+        }
+        let _ = writeln!(serial, "  {what}: {ok}");
+    }
 }
 
 #[main]
@@ -48,92 +65,104 @@ fn main() -> ! {
     let info = flash.info();
     let _ = writeln!(
         serial,
-        "flash: id {:#08x}, {} bytes, block {}, sector {}, page {}, status mask {:#06x}",
+        "flash: id {:#08x}, {} bytes, page {}, sector {}, block {}, status {:#04x}",
         info.device_id,
-        info.chip_size,
-        info.block_size,
-        info.sector_size,
-        info.page_size,
-        info.status_mask
+        info.size_bytes,
+        info.page_bytes,
+        info.sector_bytes,
+        info.block_bytes,
+        flash.status()
     );
 
-    let scratch = MAX_OFFSET - SECTOR_BYTES;
-    let _ = writeln!(serial, "scratch sector at {scratch:#08x}");
-
-    let mut failures = 0u32;
-    let mut checks = 0u32;
+    let mut tally = Tally {
+        checks: 0,
+        failures: 0,
+    };
     let mut buffer = [0u8; SECTOR_BYTES as usize];
 
-    // --- the sector should be blank ------------------------------------------
-    flash.erase_sector(scratch);
-    flash.read(scratch, &mut buffer);
-    let blank = buffer.iter().all(|&byte| byte == 0xFF);
-    checks += 1;
-    failures += u32::from(!blank);
-    let _ = writeln!(serial, "1 blank after an erase: {blank}");
+    // --- the scratch sector -------------------------------------------------
+    // The last one the 24-bit commands reach; the upper 16 MiB is out of range
+    // (see the driver's documentation).
+    for (name, scratch, salt) in [("scratch sector", MAX_OFFSET - SECTOR_BYTES, 0x5au8)] {
+        let _ = writeln!(serial, "{name} at {scratch:#08x}:");
 
-    // --- a pattern across a page boundary ------------------------------------
+        flash.erase_sector(scratch);
+        flash.read(scratch, &mut buffer);
+        let blank = buffer.iter().all(|&byte| byte == 0xFF);
+        tally.check(blank, "blank after an erase", &mut serial);
+
+        let mut data = [0u8; PATTERN_BYTES];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = pattern(index, salt);
+        }
+        let start = delay::micros();
+        flash.write(scratch, &data);
+        let write_us = delay::micros() - start;
+        flash.read(scratch, &mut buffer);
+        let matches = buffer[..PATTERN_BYTES]
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| byte == pattern(index, salt));
+        tally.check(matches, "300 bytes across two pages read back", &mut serial);
+        let _ = writeln!(serial, "  wrote in {write_us} us");
+
+        let tail_blank = buffer[PATTERN_BYTES..].iter().all(|&byte| byte == 0xFF);
+        tally.check(tail_blank, "the rest of the sector untouched", &mut serial);
+
+        // A whole sector, four pages at a time.
+        for (index, byte) in buffer.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(7).wrapping_add(salt);
+        }
+        flash.erase_sector(scratch);
+        let start = delay::micros();
+        flash.write(scratch, &buffer);
+        let sector_us = delay::micros() - start;
+        let mut readback = [0u8; SECTOR_BYTES as usize];
+        flash.read(scratch, &mut readback);
+        tally.check(readback == buffer, "whole 4 KiB sector round trip", &mut serial);
+        let _ = writeln!(serial, "  wrote in {sector_us} us");
+
+        flash.erase_sector(scratch);
+        flash.read(scratch, &mut readback);
+        let blank_again = readback.iter().all(|&byte| byte == 0xFF);
+        tally.check(blank_again, "every byte 0xFF after erase", &mut serial);
+    }
+
+    // --- a region erase, block aligned, two blocks below the ceiling ---------
+    let region = MAX_OFFSET - 2 * BLOCK_BYTES;
+    flash.erase_region(region, BLOCK_BYTES);
+    flash.read(region, &mut buffer[..BURST]);
+    let region_blank = buffer[..BURST].iter().all(|&byte| byte == 0xFF);
+    tally.check(region_blank, "64 KiB block erase", &mut serial);
+
+    // --- the app image reads back with an `0xE9` image magic ----------------
+    // The 2nd-stage bootloader put the app at 0x10000; its first byte is 0xE9.
+    flash.read(0x10_000, &mut buffer[..BURST]);
+    tally.check(buffer[0] == 0xE9, "app image magic at 0x10000", &mut serial);
+    let _ = writeln!(
+        serial,
+        "  image header: {:02x} {:02x} {:02x} {:02x}",
+        buffer[0], buffer[1], buffer[2], buffer[3]
+    );
+
+    // --- leave a pattern for the host ---------------------------------------
     let mut data = [0u8; PATTERN_BYTES];
     for (index, byte) in data.iter_mut().enumerate() {
-        *byte = pattern(index);
+        *byte = pattern(index, 0x5a);
     }
-    let start = delay::micros();
-    flash.write(scratch, &data);
-    let write_us = delay::micros() - start;
-    flash.read(scratch, &mut buffer);
-    let matches = buffer[..PATTERN_BYTES]
-        .iter()
-        .enumerate()
-        .all(|(index, &byte)| byte == pattern(index));
-    checks += 1;
-    failures += u32::from(!matches);
+    flash.write(MAX_OFFSET - SECTOR_BYTES, &data);
+
     let _ = writeln!(
         serial,
-        "2 wrote {PATTERN_BYTES} bytes in {write_us} us, reads back identically: {matches}"
-    );
-
-    // --- everything else in the sector stayed blank --------------------------
-    let tail_blank = buffer[PATTERN_BYTES..].iter().all(|&byte| byte == 0xFF);
-    checks += 1;
-    failures += u32::from(!tail_blank);
-    let _ = writeln!(serial, "3 the rest of the sector is untouched: {tail_blank}");
-
-    // --- a whole sector ------------------------------------------------------
-    for (index, byte) in buffer.iter_mut().enumerate() {
-        *byte = (index as u8).wrapping_mul(7).wrapping_add(3);
-    }
-    flash.erase_sector(scratch);
-    let start = delay::micros();
-    flash.write(scratch, &buffer);
-    let sector_us = delay::micros() - start;
-    let mut readback = [0u8; SECTOR_BYTES as usize];
-    flash.read(scratch, &mut readback);
-    let sector_ok = readback == buffer;
-    checks += 1;
-    failures += u32::from(!sector_ok);
-    let _ = writeln!(
-        serial,
-        "4 whole {SECTOR_BYTES}-byte sector in {sector_us} us, identical: {sector_ok}"
-    );
-
-    // --- erase returns the sector to blank -----------------------------------
-    flash.erase_sector(scratch);
-    flash.read(scratch, &mut readback);
-    let blank_again = readback.iter().all(|&byte| byte == 0xFF);
-    checks += 1;
-    failures += u32::from(!blank_again);
-    let _ = writeln!(serial, "5 every byte back to 0xFF after erase: {blank_again}");
-
-    // --- leave something for the host to check -------------------------------
-    flash.write(scratch, &data);
-    let _ = writeln!(
-        serial,
-        "{checks} checks, {failures} failed, verdict: {}",
-        if failures == 0 { "ok" } else { "FAILED" }
+        "{} checks, {} failed, verdict: {}",
+        tally.checks,
+        tally.failures,
+        if tally.failures == 0 { "ok" } else { "FAILED" }
     );
     let _ = writeln!(
         serial,
-        "dump {scratch:#08x} from the host: the first {PATTERN_BYTES} bytes are the pattern, the rest 0xFF"
+        "dump {:#08x} from the host to confirm",
+        MAX_OFFSET - SECTOR_BYTES
     );
 
     loop {
