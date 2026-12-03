@@ -194,12 +194,12 @@
 |------|--------|------|
 | ~~LP 核（ULP RISC-V）~~ | `LP_SYS` / `LP_PERI` / `LP_INTR` | 已完成并在 v3.2 上验证（[`esp32p4-lp`](../esp32p4-lp/)）：加载、启动/停止、共享内存、信箱、LP GPIO |
 | ~~LP 引脚模型~~ | `LP_IO_MUX` / `LP_GPIO` | 已完成：`LpPin` 模式/上下拉/迟滞/保持与 14 路矩阵输入、16 路输出选择，v3.2 上回读与边沿中断通过 |
-| ~~LP UART / LP I2C / LP TIMER / LP WDT~~ | `LP_UART` / `LP_I2C0` / `LP_TIMER` / `LP_WDT` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/)）：WDT、TIMER、UART（内部环回/矩阵/直连）通过，寄存器定义取自 PAC；I2C 驱动已写但未通，见 2.1 |
+| ~~LP UART / LP I2C / LP TIMER / LP WDT~~ | `LP_UART` / `LP_I2C0` / `LP_TIMER` / `LP_WDT` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/)）：WDT、TIMER 周期中断、UART（内部环回/矩阵/直连）、I2C（命令列表与 HP 从机对通）全部在 v3.2 上通过，见 `lp_peripherals` 示例与 usage.md 的验证状态。**LP UART 不能当深睡唤醒源**，见 2.1「已排除」 |
 | ~~LP ADC~~ | `LP_ADC` | 已完成（[`esp32p4-lp`](../esp32p4-lp/src/lp/adc.rs)）：one-shot 与阈值监视唤醒（绝对/变化量），eFuse 初始码经 LP 侧 `regi2c` 写入；v3.2 上双向唤醒中断与解除监视通过，见 `lp_adc` 示例 |
 | LP 语音与模拟前端 | `LP_I2S0` / `LP_TOUCH` | 尚无驱动；VAD 与 LP I2S 一起做（本板无麦克风，见 2.1 的 `i2s`） |
 | 模拟电压比较器 | `LP_SYS`（`PAD_COMP0/1`）+ `GPIO`（边沿锁存） | 驱动已写（[`comparator`](../esp32p4-hal/src/comparator.rs)）：`XPD`/参考模式/8 级内部参考阶梯与边沿锁存；**配置已上板回读验证**，比较本身还缺两个外部电压（`ANACOM0/1` 的焊盘是 GPIO51–54，本板上四根都接以太网 PHY） |
 | ~~TRNG~~ | `LP_TRNG` | 已完成并在 v3.2 上验证（[`rng`](../esp32p4-hal/src/rng.rs)）：rev3 起是独立块（`0x5012_6000`），不是手册旧版写的 `LP_SYS.RNG_DATA`；4096 字统计检验（每 bit 平衡、每半字节分布、相邻重复）通过，见 `rng` 示例 |
-| 掉电检测 / PSDET | `LP_ANA_PERI` | brownout（`BOD_MODE0/1`）与 `VDDBAT` 欠/过压检测；阈值在模拟 I2C 里（IDF 的 `I2C_BOD`），验证要动电源，未做 |
+| 掉电检测 / VBAT | `LP_ANA_PERI` | brownout（`BOD_MODE0/1`）与 `VDDBAT` 欠/过压 + 充电控制（IDF 的 `brownout`/`vbat`）；阈值与参考在模拟 I2C 里（`I2C_BOD` = 0x6a、`I2C_BIAS_OR_DREF_VBAT`），验证要真的让电源跌落，未做。**PSDET 不需要驱动**：它靠 eFuse（`PVT_GLITCH_EN`/`MODE`）开启、无需任何寄存器配置，复位源 0x1b 已由 `ResetReason::SysPsdet` 解码 |
 | ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
 | ~~深睡（`LP_SLEEP`）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：关掉 HP 数字域与 LP 外设域后由 RTC 定时器唤醒，`wake cause = 0x2000`、复位原因 `0x05`，ROM 重启后程序继续跑，见 `deep_sleep` 示例。根因是电源开关等待计数器要按 μs × 实际时钟频率换算（详见 2.1 的 `pmu` 条目）。注意睡眠期间不要暂停 RWDT |
 | ~~睡眠寄存器备份~~ | `PAU` | 已实现（[`pau`](../esp32p4-hal/src/pau.rs)）：描述符链、软件触发与状态机交接均上板验证（`pau_backup`）；`PD_TOP` 关电的浅睡单靠清单不成立，见 2.1 的 P2 |
