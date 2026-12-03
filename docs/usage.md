@@ -71,6 +71,7 @@ USB、网络、DMA、PWM 和定时器。
 | `adc_scan` | ADC1 样式表扫描：两个通道经 GDMA-AHB 交替采样 32 个样本，打印样本数与读数 |
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
 | `pau_backup` | PAU/REGDMA 备份寄存器：连续块与地址位图两种描述符、软件触发（entry 3）的备份与恢复，再把同一份清单交给 PMU，验证浅睡时状态机自动备份、唤醒后自动恢复 |
+| `pd_top_sleep` | `PD_TOP` 下电的浅睡（三组保留清单逐一实测）：RTC 看门狗留在跑 + LP SRAM 轮次记录，睡死能被下一次启动认出来并跳过；结论见「寄存器保留」一节 |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
 | `tsens_etm` | 温度传感器的 ETM：`SYSTIMER` 发 `StartSample` 取一次样、`OverLimit` 事件把 GPIO2 拉高 |
@@ -2556,11 +2557,24 @@ let cause = pmu.light_sleep_retaining(Wakeup::TIMER0, LightSleep::new(), &mut re
 - 描述符与缓冲区要先 `cache::writeback`（DMA 看不见 L1 D-cache），触发完 `invalidate`；
   `Retention` 的 `backup()`/`restore()` 和睡眠路径都替你做。
 
-**`PD_TOP` 断电还不行**：机制通了，但把 IDF 那套清单（`pau::retain_system()`：cache、
-flash 控制器、`HP_SYS`、两个中断矩阵、pads）交给一次 200 ms 的浅睡之后，芯片**没有回来**
-——USB 设备还在总线上，CDC 与 JTAG 都不应答，只能 BOOT+RST。浅睡里 RTC 看门狗默认是暂停的，
-所以没人自救。路线图 2.1 的 P2 项记了可疑顺序与下一次实验要做的两件事（留着看门狗、在
-LP SRAM 记轮次）。**在它被 bisect 清楚之前，不要在应用里打开 `HP_SLEEP_PD_TOP_PD_EN`。**
+清单本身还多一条：**`write` / `wait` 节点只做恢复方向**（`head.skip_b`，IDF 的宏末两个
+参数就是 `(1, 0)`）。它们描述"恢复时把某个寄存器摆成什么样"，在备份方向跑一遍会把刚拷下来
+的状态当场改掉。
+
+**`PD_TOP` 断电还不行，而且不是清单的问题**（示例 `pd_top_sleep`，三组清单逐一实测）：
+`pau::retain_system()` 的两半分开验证过——外设那半（中断矩阵、`HP_SYS`、pads、两个 flash
+控制器）在不给域下电的浅睡里是纯拷贝、原样返回；cache 那半在不给域下电的浅睡里会把程序
+打死（invalidate 丢掉了栈所在的 L1 脏行）。给了域下电之后，只 cache、只外设、全量三种组合
+**都没回来**。rev3 上 IDF 的路子也不只是寄存器清单：那个选项会强制连带关 CPU，醒来先跑一段
+留在 RTC 内存里的 MSPI 修补（dummy 读、补 MMU 表项、复位 MSPI AXI/APB）再跳回 HP ROM，
+然后用软件 CPU 保留帧接回上下文；v3 + PSRAM 时 Kconfig 直接禁掉这个选项。细节见路线图 2.1
+的 P2 项。**在把 CPU 保留搬过来之前，不要在应用里打开 `HP_SLEEP_PD_TOP_PD_EN`。**
+
+试这条路时用得上现成的自救姿势（`pd_top_sleep` 就是这么写的）：`LightSleep::keep_watchdog_running()`
+让 RTC 看门狗在睡眠里继续数，外加 LP SRAM（`0x5010_f800`，magic + 轮次 + 结果位图）记一份
+"这一轮正在跑"——睡死之后 3 s 自己复位，下一次启动认出是哪一轮、记下来、跳过，全程不用
+按 BOOT+RST。注意**看门狗要在醒来后的活儿干完之后才 disarm**：恢复把栈搞坏时，程序是在
+「函数返回之后」才死的，提前 disarm 就没人救了。
 
 ### PVT 自动偏置（DBIAS）
 

@@ -359,6 +359,14 @@ pub struct LightSleep {
     /// Its registers and memory are lost, so nothing may touch USB or SDIO
     /// after the wake without initialising them again.
     pub power_down_cnnt: bool,
+    /// Turn the top domain (the HP peripherals, the ROM and the L1 caches) off
+    /// as well.
+    ///
+    /// The reference manual's `Light-sleep2`: everything in `PD_TOP` — the
+    /// console, SPI, the UARTs, the cache controllers — comes back reset. Set it
+    /// through [`LightSleep::without_top`], whose documentation says what is
+    /// measured about it: the sleep does not come back yet.
+    pub power_down_top: bool,
     /// Keep the main crystal running while the chip sleeps.
     ///
     /// The reference manual's light-sleep preset powers it down and runs the
@@ -396,6 +404,7 @@ impl LightSleep {
         Self {
             supply: HpSupply::Dcdc,
             power_down_cnnt: false,
+            power_down_top: false,
             keep_xtal: false,
             pause_watchdog: true,
             reject: Wakeup::empty(),
@@ -420,6 +429,26 @@ impl LightSleep {
     #[inline]
     pub const fn without_cnnt(mut self) -> Self {
         self.power_down_cnnt = true;
+        self
+    }
+
+    /// Turns the top peripheral domain off for the duration of the sleep.
+    ///
+    /// **This does not work on this die yet, and the sleep it produces never
+    /// returns.** Measured (example `pd_top_sleep`): with `HP_SLEEP_PD_TOP_PD_EN`
+    /// set, a 200 ms sleep ends in a reset whether the retention list carries the
+    /// cache, the peripheral ranges or both. ESP-IDF's own support for the same
+    /// mode on a rev3 die also powers the CPU down and comes back through the HP
+    /// ROM with an MSPI repair kept in RTC memory; none of that machinery is here
+    /// yet. See [`pau::retain_system`](crate::pau::retain_system) and the
+    /// roadmap's `pmu` backlog.
+    ///
+    /// Leave the RTC watchdog counting
+    /// ([`LightSleep::keep_watchdog_running`]) when trying it: the reset is what
+    /// keeps the board usable.
+    #[inline]
+    pub const fn without_top(mut self) -> Self {
+        self.power_down_top = true;
         self
     }
 
@@ -1550,11 +1579,17 @@ impl<'d> Pmu<'d> {
         // HP power: nothing is switched off unless asked, and the DC-DC switch
         // stays closed.
         pmu.hp_sleep_dig_power
-            .write_bits(if config.power_down_cnnt {
-                pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
-            } else {
-                0
-            });
+            .write_bits(
+                if config.power_down_cnnt {
+                    pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
+                } else {
+                    0
+                } | if config.power_down_top {
+                    pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
+                } else {
+                    0
+                },
+            );
         // Every functional clock stops; the root clock is gated through
         // `sysclk` below. The diagnostic mode keeps all of them instead.
         pmu.hp_sleep_icg_hp_func.write_bits(0);

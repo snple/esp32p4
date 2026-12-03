@@ -60,10 +60,10 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | 机制已通、**第一次下电尝试失败**。`pau` 模块与 `pau_backup` 验证了描述符与两条触发路径；`pau::retain_system()` 按 IDF 的清单填好了 cache、flash 控制器、`HP_SYS`、两个中断矩阵与 pads。但把它交给 `HP_SLEEP_PD_TOP_PD_EN` 的一次 200 ms 浅睡**没有回来**：USB 设备还在总线上，但 CDC 与 JTAG 都不应答（`espflash` 卡在 Connecting、`probe-rs read` 超时），浅睡里 RTC 看门狗是暂停的所以无人自救，只能 BOOT+RST。**下一步是逐组 bisect**，可疑顺序：①cache 的 `wait` 节点（`CACHE_SYNC_CTRL == DONE`）——若 sync 引擎在域上电时不跑，恢复会永远等在这里，状态机走不完；②L2 sync 复位脉冲、`SPI_MEM_C_TIMING_CALI` 的 write 节点、以及 312 字的 GPIO func 区间（计数错一个就会写到块外）。**实验前先做两件事**：把 RTC 看门狗留着跑（不 `pause_watchdog`），卡住时自己复位并留下原因；入睡前在 LP SRAM 写轮次计数，下一次启动就能分清“没醒”还是“醒了但死在恢复路上”。 |
+| P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | **上板结论：单靠寄存器保留清单做不到，先搁置**。做法与实测见示例 `pd_top_sleep`：RTC 看门狗留着跑 + LP SRAM 里的轮次记录，每一轮失败都能被下一次启动认出来并跳过。三组保留清单（只 cache／只外设／全量）配上 `HP_SLEEP_PD_TOP_PD_EN` 的 200 ms 浅睡**全部没回来**，每次都靠 RTC 看门狗复位救回（`done=0`、`failed=0x7`），不用再按 BOOT+RST。已经排除的两条：①清单里的外设部分（中断矩阵、`HP_SYS`、pads、两个 flash 控制器）在**不下电**的浅睡里是纯拷贝，实测原样返回——区间与位图没写错；②cache 那半（配置回写 + L1 invalidate）在**不下电**的浅睡里会直接把程序打死，因为 invalidate 丢掉了栈所在的 L1 脏行——所以清单只能配"真下电"，不能随手挂上。剩下的是硅片层面的：IDF 在 rev3 上根本不让这条路只关 `PD_TOP`——`CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP` 会**强制** `PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`，醒来先跑一段留在 RTC 内存里的 `sleep_flash_p4_rev3_workaround`（两次 dummy 读、补一条 MMU 表项、复位 MSPI AXI/APB），然后**跳回 HP ROM**（`jr 0x4fc00000`），再靠软件 CPU 保留帧把上下文接回来；而且 v3 + PSRAM 时这个选项直接被 Kconfig 禁掉。也就是说 `PD_TOP` 下电在这颗 die 上等价于"CPU 复位后重启"，要做得先搬 IDF 那套 CPU 保留（`rvsleep-frames`）与 MSPI 修补，不是补几个节点能完成的。 |
 | — | 独立模块 | `LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
-**六条已闭合的结论**
+**已闭合的结论**
 
 - **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
   逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
@@ -91,10 +91,23 @@
   非结尾，`flow_err=5`）；③`LP_SYS.BACKUP_DMA_CFG1.AON_BYPASS`=1 时状态机只认常电域里
   那份 link 地址、完全不看 `PAU_REGDMA_LINK3_ADDR`，所以**软件触发必须临时清掉它**，
   IDF 的 `sleep_retention_do_extra_retention` 正是这么做的；④描述符和缓冲区要先过
-  `cache::writeback`（DMA 看不见 L1 D-cache），触发完再 `invalidate`。
+  `cache::writeback`（DMA 看不见 L1 D-cache），触发完再 `invalidate`；⑤`write` /
+  `wait` 节点**必须在备份方向跳过**（`head.skip_b`，IDF 的 `REGDMA_LINK_WRITE_INIT`
+  宏末两个参数就是 `(1, 0)`）——它们描述的是"恢复时把某个寄存器摆成什么样"，在备份方向
+  跑一遍会把刚拷下来的状态当场改掉（一次 cache invalidate 请求跑在备份里，后果是挂死）。
   另外 PAC 里 `PAU` 的基址原来是错的（`0x6009_3000`，那个地址在本芯片上没有东西，
   一读就 load access fault），已按 IDF 的 `DR_REG_REGDMA_BASE` 改成 **`0x5008_2000`**
   并重新生成 PAC。
+- **`PD_TOP` 下电后的浅睡不是"补一份保留清单"能解决的**（示例 `pd_top_sleep`，三组清单
+  逐一实测）。保留清单的两半分开验证过：外设那半在不给域下电的浅睡里是纯拷贝、原样返回
+  （区间与位图正确）；cache 那半在不给域下电的浅睡里直接把程序打死——invalidate 丢掉了栈
+  所在的 L1 脏行。给了域下电之后，只 cache、只外设、全量三种组合**都没回来**。原因不在
+  清单，在硅片：rev3 上 IDF 让这条路强制连带关 CPU（`select PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP`），
+  醒来先跑一段留在 RTC 内存里的 `sleep_flash_p4_rev3_workaround`（dummy 读、补 MMU 表项、
+  复位 MSPI AXI/APB），然后跳回 HP ROM，再用软件 CPU 保留帧接回上下文；v3 + PSRAM 时这个
+  选项被 Kconfig 直接禁掉。**附带得到一条可复用的自救办法**：`LightSleep::keep_watchdog_running()`
+  + LP SRAM 里的轮次记录，能让"睡死"变成 3 s 后自己复位、下一次启动认出是哪一轮死并把
+  它标记掉，全程不需要按 BOOT+RST。
 - **rev3 的模拟初始化已按 IDF `pmu_init` 补全**（三处，均为 `Pmu::init` 之外的静默缺口）。
   ①`LP_SYS.HP_MEM_AUX_CTRL` / `LP_MEM_AUX_CTRL` 的 `[2:0]`：复位是 0，IDF 在 v3 上写
   `MEM_AUX_DEEPSLEEP`(4) 并从此不再改，现在 `Pmu::init` 写同样值（板上读回 `0x2074`）。

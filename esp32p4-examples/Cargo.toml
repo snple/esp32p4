@@ -329,6 +329,11 @@ path = "src/pau_backup.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "pd_top_sleep"
+path = "src/pd_top_sleep.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "tsens"
 path = "src/tsens.rs"
 required-features = ["defmt"]

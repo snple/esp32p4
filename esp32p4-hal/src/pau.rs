@@ -169,9 +169,15 @@ impl<'a> Retention<'a> {
     /// Nothing is saved: this is for registers that have to be put into a known
     /// state rather than returned to the state they had — clearing an interrupt
     /// after a domain came back reset, for instance.
+    ///
+    /// The node is skipped when backing up. A written register is one whose
+    /// state is *replaced* on the way back, and the same write on the way in
+    /// would land on state the list has not copied yet (the clear of an
+    /// access-fail flag would be harmless, a cache sync request would not).
+    /// ESP-IDF's `REGDMA_LINK_WRITE_INIT` sets `skip_b` for the same reason.
     pub fn write(&mut self, regs: u32, value: u32, mask: u32) -> &mut Self {
         let node = self.reserve(NODE_WORDS);
-        self.words[node + HEAD] |= MODE_WRITE << HEAD_MODE_SHIFT;
+        self.words[node + HEAD] |= MODE_WRITE << HEAD_MODE_SHIFT | HEAD_SKIP_B;
         self.words[node + BACKUP] = regs;
         self.words[node + RESTORE] = value;
         self.words[node + MEM] = mask;
@@ -181,10 +187,12 @@ impl<'a> Retention<'a> {
     /// Waits during a restore until `regs & mask == value & mask`.
     ///
     /// A restore that starts a block (an invalidate, a calibration) and returns
-    /// before it settles needs one of these before the CPU is let go.
+    /// before it settles needs one of these before the CPU is let go. Like
+    /// [`write`](Self::write) the node is skipped when backing up: it waits for
+    /// something only the restore started.
     pub fn wait(&mut self, regs: u32, value: u32, mask: u32) -> &mut Self {
         let node = self.reserve(NODE_WORDS);
-        self.words[node + HEAD] |= MODE_WAIT << HEAD_MODE_SHIFT;
+        self.words[node + HEAD] |= MODE_WAIT << HEAD_MODE_SHIFT | HEAD_SKIP_B;
         self.words[node + BACKUP] = regs;
         self.words[node + RESTORE] = value;
         self.words[node + MEM] = mask;
@@ -339,11 +347,22 @@ impl<'a> Retention<'a> {
 
 /// Adds the entries a `PD_TOP` power-down is expected to need.
 ///
-/// **Not verified yet**: handing this list (plus the program's own registers) to
-/// a sleep that switches `PD_TOP` off was tried once and the chip did not come
-/// back — no console, no debug unit, only a BOOT+RST got it back. The list is
-/// kept as the starting point for the bisection the roadmap describes, not as
-/// something to switch a domain off with.
+/// # Measured: this list does not make a `PD_TOP` light sleep come back
+///
+/// Three lists — [`retain_cache`] alone, [`retain_peripherals`] alone, and both
+/// together — were each handed to a 200 ms light sleep with
+/// `HP_SLEEP_PD_TOP_PD_EN` set (example `pd_top_sleep`, with the RTC watchdog
+/// left counting). None of them returned; every one ended in a watchdog reset
+/// and the record in LP SRAM shows no round ever finishing.
+///
+/// The list is not the reason. It is what ESP-IDF copies, range for range, and
+/// its two halves are individually verified: the peripheral half is a pure copy
+/// that returns a sleep keeping the domain untouched, and the cache half is
+/// destructive on such a sleep for the reason in [`retain_cache`]. What the
+/// silicon needs is more than a list: on this die (rev3) ESP-IDF's option for a
+/// `PD_TOP` light sleep also powers the CPU down and comes back through the HP
+/// ROM with an MSPI repair routine it keeps in RTC memory. See the roadmap's
+/// `pmu` backlog for the details.
 ///
 /// The domain comes back reset, so the list has to cover everything the core
 /// touches before it can reach the code that would fix anything up:
@@ -370,11 +389,43 @@ impl<'a> Retention<'a> {
 /// matrix 139 words, HP system 101, IO_MUX 56, GPIO pins 57, GPIO function
 /// selects 312.
 pub fn retain_system(retention: &mut Retention<'_>) {
-    // Interrupt matrices: core 0 and core 1, in full.
-    retention.continuous(0x500d_6000, 139);
-    retention.continuous(0x500d_6800, 139);
+    // The cache comes first: it is what the first instruction after the wake
+    // runs out of, and it is the one block that has to be *working* before the
+    // flash controller restored later in the list can even be used.
+    retain_cache(retention);
+    retain_peripherals(retention);
+}
 
-    // Cache. The maps select the control words of each cache — which caches are
+/// The cache half of [`retain_system`].
+///
+/// Two things happen here. The configuration words are saved and put back —
+/// which caches are on, their sizes, their way widths, the access-fail interrupt
+/// enables — and then the L1 is invalidated: what was in it cannot be trusted
+/// after the domain it lives in has been reset, and the invalidate is what makes
+/// the first fetch after the wake a miss.
+///
+/// # This is not safe on a domain that stayed powered
+///
+/// Measured (`pd_top_sleep`): wiring these nodes to a sleep that keeps `PD_TOP`
+/// up never comes back. The L1 data cache holds dirty lines of the stack, and the
+/// invalidate drops them. A list is for a domain that went down; for one that
+/// did not, it is destruction.
+pub fn retain_cache(retention: &mut Retention<'_>) {
+    // The two clears lead because of a v3 change ESP-IDF calls out: the
+    // automatic clock gating added to the cache makes its access-fail detector
+    // fire when the block is reset, so a fail latched by the power-down would be
+    // waiting as soon as the domain comes back.
+    retention.write(
+        CACHE_L1_ACS_FAIL_INT_CLR,
+        CACHE_L1_ACS_FAIL_CLR,
+        CACHE_L1_ACS_FAIL_CLR,
+    );
+    retention.write(
+        CACHE_L2_ACS_FAIL_INT_CLR,
+        CACHE_L2_ACS_FAIL_CLR,
+        CACHE_L2_ACS_FAIL_CLR,
+    );
+    // The maps select the control words of each cache — which caches are
     // enabled, their size, their way width — plus the access-fail interrupt
     // enables, and leave the tag/data arrays to the invalidate below.
     retention.addr_map(0x3ff1_0000, [0x7, 0, 0x0c00_0000, 0], 5);
@@ -390,6 +441,18 @@ pub fn retain_system(retention: &mut Retention<'_>) {
     // The L2's sync engine has its own reset, which has to be pulsed.
     retention.write(0x3ff1_03ac, 1 << 5, 1 << 5);
     retention.write(0x3ff1_03ac, 0, 1 << 5);
+}
+
+/// The peripheral half of [`retain_system`]: everything except the cache.
+///
+/// Every node here copies registers back and nothing else, which makes a list of
+/// just these a no-op when the domain stayed powered. Measured that way (an
+/// earlier table in `pd_top_sleep`): the sleep returns with everything intact,
+/// which is what says the ranges and the two bitmaps are right.
+pub fn retain_peripherals(retention: &mut Retention<'_>) {
+    // Interrupt matrices: core 0 and core 1, in full.
+    retention.continuous(0x500d_6000, 139);
+    retention.continuous(0x500d_6800, 139);
 
     // HP system registers.
     retention.continuous(0x500e_5000, 101);
@@ -420,6 +483,15 @@ pub fn retain_system(retention: &mut Retention<'_>) {
 const CACHE_MAP_L1: u32 = 0x13;
 /// `SPI_MEM_C_TIMING_CALI_UPDATE`: re-applies the timing words just restored.
 const SPI_MEM_TIMING_CALI_UPDATE: u32 = 1 << 4;
+/// `CACHE_L1_CACHE_ACS_FAIL_INT_CLR`.
+const CACHE_L1_ACS_FAIL_INT_CLR: u32 = 0x3ff1_0170;
+/// The five `CACHE_L1_*_FAIL_INT_CLR` bits, all of them: the four instruction
+/// caches and the data cache.
+const CACHE_L1_ACS_FAIL_CLR: u32 = 0x1f;
+/// `CACHE_L2_CACHE_ACS_FAIL_INT_CLR`.
+const CACHE_L2_ACS_FAIL_INT_CLR: u32 = 0x3ff1_02f0;
+/// `CACHE_L2_CACHE_FAIL_INT_CLR`.
+const CACHE_L2_ACS_FAIL_CLR: u32 = 0x20;
 
 /// Turns the block's clock on and takes it out of reset.
 ///
