@@ -215,7 +215,13 @@ impl Wakeup {
     pub const SDIO: Self = Self(1 << 0);
     /// The LP core poked `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`.
     pub const LP_CORE_WAKEUP: Self = Self(1 << 1);
-    /// The HP GPIO peripheral; needs its own wake-up configuration.
+    /// The HP GPIO peripheral.
+    ///
+    /// Only usable while the HP system is merely clock-gated: TRM 10.4.6.1
+    /// says the wake-up is *unavailable* once the HP system is powered down, so
+    /// this bit cannot end a deep sleep however the pads are configured. The
+    /// pad-based deep-sleep wake that works on this board is
+    /// [`EXT_IO`](Self::EXT_IO) through [`Pmu::wakeup_pins`].
     pub const HP_GPIO: Self = Self(1 << 2);
     /// USB.
     pub const USB: Self = Self(1 << 3);
@@ -229,7 +235,15 @@ impl Wakeup {
     pub const HP_UART1: Self = Self(1 << 7);
     /// HP UART 0.
     pub const HP_UART0: Self = Self(1 << 8);
-    /// The LP GPIO peripheral; needs its own wake-up configuration.
+    /// The LP GPIO peripheral: a pad edge or level, watched from the always-on
+    /// domain.
+    ///
+    /// TRM 10.4.6.2 is the one place that describes a pad waking a deep sleep:
+    /// `LP_GPIO_PINn.WAKEUP_ENABLE` plus `INT_TYPE`, valid while the LP
+    /// peripheral domain is not power-gated. It is the documented source for
+    /// this, but on this board it has **not** been observed to wake a sleep
+    /// yet — see the roadmap's `pmu` notes — so [`EXT_IO`](Self::EXT_IO) stays
+    /// the verified path.
     pub const LP_GPIO: Self = Self(1 << 9);
     /// LP UART.
     pub const LP_UART: Self = Self(1 << 10);
