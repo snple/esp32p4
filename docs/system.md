@@ -218,23 +218,6 @@ cargo xtask gen-pac --check    # 仅校验生成代码是否与寄存器表一�
 以后要以新版厂商 SVD 为起点时，把新文件传给 `svd-to-yaml`，再人工核对上述
 补块是否仍然存在。
 
-## 重新生成唤醒桩镜像
-
-深睡唤醒桩是手写的 RISC-V 汇编，最终以 `const` 数组形式放在
-[`esp32p4-hal/src/wake_stub.rs`](../esp32p4-hal/src/wake_stub.rs) 里：HAL 是库，没有能跑交叉
-汇编的 build script，所以镜像不能由它自己生成。源文件是
-[`esp32p4-wake-stub.S`](../esp32p4-wake-stub.S)，和 `esp32p4.yaml` 放在仓库根目录：两者都是
-“生成已提交代码的输入”，不是某个 crate 的源码：
-
-```bash
-cargo xtask stub-image            # 汇编清单并与数组逐字节比对
-cargo xtask stub-image --write    # 不一致时重写数组
-```
-
-需要 `clang`（`--target=riscv32-unknown-elf -march=rv32ima -mabi=ilp32`）在 `PATH` 上；
-不带 `c` 扩展是为了保证每条指令四字节。参数块（计数器、唤醒上限、定时器目标、向量位等）
-的偏移在清单头部用 `.equ` 列着，`wake_stub::install_sleeping` 按同一份布局写。
-
 ## 工具链
 
 - Rust **1.100+**（`workspace.package.rust-version = "1.100"`）：用到了 1.100

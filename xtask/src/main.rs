@@ -5,11 +5,8 @@
 //! Available commands:
 //! - `gen-pac`: Generate PAC files from the YAML register map
 //! - `svd-to-yaml`: Convert a CMSIS-SVD file into the YAML register map
-//! - `stub-image`: Assemble the deep-sleep wake stub and check the bytes in
-//!   `esp32p4-hal`
 
 mod generator;
-mod stub_image;
 mod svd_parser;
 mod types;
 mod yaml;
@@ -65,31 +62,6 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-
-    /// Assemble the wake stub listing and compare it with the byte array in
-    /// `esp32p4-hal`
-    ///
-    /// The stub is hand-written RISC-V assembly that ends up as a `const`
-    /// array. This rebuilds it from the listing and reports the first byte that
-    /// differs, so the array cannot drift away from the code it came from.
-    /// Needs `clang` (or another assembler that takes the same flags) on PATH.
-    StubImage {
-        /// Assembly listing (default: esp32p4-wake-stub.S in workspace root)
-        #[arg(long)]
-        listing: Option<PathBuf>,
-
-        /// Source file holding the array (default: esp32p4-hal/src/wake_stub.rs)
-        #[arg(long)]
-        source: Option<PathBuf>,
-
-        /// Assembler to run (default: clang)
-        #[arg(long, default_value = "clang")]
-        assembler: String,
-
-        /// Rewrite the array instead of only checking it
-        #[arg(long)]
-        write: bool,
-    },
 }
 
 fn main() -> Result<()> {
@@ -103,17 +75,6 @@ fn main() -> Result<()> {
             check,
         } => gen_pac(yaml, output, no_check, check),
         Commands::SvdToYaml { svd, output } => svd_to_yaml(svd, output),
-        Commands::StubImage {
-            listing,
-            source,
-            assembler,
-            write,
-        } => {
-            let root = workspace_root();
-            let listing = listing.unwrap_or_else(|| root.join("esp32p4-wake-stub.S"));
-            let source = source.unwrap_or_else(|| root.join("esp32p4-hal/src/wake_stub.rs"));
-            stub_image::run(&listing, &source, &assembler, write)
-        }
     }
 }
 

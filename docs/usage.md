@@ -26,7 +26,6 @@ USB、网络、DMA、PWM 和定时器。
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
 | `lp_pin_wake` | 深睡被**真实的 LP 引脚边沿**唤醒：HP 把 LP GPIO0 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x1`（不需要跳线） |
-| `wake_stub` | 唤醒桩：把复位向量指向 LP SRAM，唤醒后先跑桩代码——数唤醒次数、未到上限就当场再睡（不做启动），到上限才跳回 ROM 启动应用 |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
@@ -2450,24 +2449,6 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 `wakeup_timer(2 s)` 实测睡 2.4–2.6 s，校准后 2.00–2.02 s。因此 `Pmu` 有两个频率：
 `timer_hz()`（实测，`wakeup_timer*` 与看门狗超时用它）和 `slow_hz()`（标称，状态机等待用它——
 把状态机也改成实测值会让浅睡挂住，原因未定位，别一起改）。
-
-**唤醒桩**（`wake_stub`）是"唤醒后、启动前"跑自己代码的唯一入口。P4 的 ROM **没有**
-IDF 那套 stub 钩子（`ESP_ROM_SUPPORT_DEEP_SLEEP_WAKEUP_STUB` 未定义，头文件里也没有
-`esp_rom_set_rtc_wake_addr`），但复位向量是可选的：
-`LP_AON_CLKRST.HPCPU_RESET_CTRL0`(0x5011_1014) bit 15 为 1 时 HP 核从 ROM `0x4FC00000`
-起跑，为 0 时从 LP SRAM `0x5010_8000` 起跑。`wake_stub::install(image)` 就是把镜像拷到
-LP SRAM 并清这一位。桩必须自己设栈指针（LP SRAM）、不调用应用代码（此刻 flash 还读不了）、
-并在结束时清掉这一位再跳到 `0x4FC00000`，否则下一次复位又落回桩里。注意桩和 LP 核镜像
-都从 `0x5010_8000` 起，不能共存；也**别**把它做成镜像里的 RAM 段让 bootloader 拷
-（那时 `CK_EN_LP_RAM` 还没开，会卡总线）。
-
-镜像不再靠手写字节：汇编清单在
-[`esp32p4-wake-stub.S`](../esp32p4-wake-stub.S)（仓库根目录，和 `esp32p4.yaml` 一起），参数块布局用 `.equ`
-写在文件头，`cargo xtask stub-image` 用 `clang --target=riscv32-unknown-elf -march=rv32ima`
-汇编、从 `.text` 取字节、与 [`wake_stub.rs`](../esp32p4-hal/src/wake_stub.rs) 里的 `STUB`
-数组逐字节比对；不一致时报出第一个不同的字，加 `--write` 就把数组重写回去（幂等）。改桩代码
-的流程因此是“改 `.S` → `cargo xtask stub-image --write` → 上板”，而不是手算十六进制。
-`-march=rv32ima` 不带 `c`，保证每条指令四字节，清单里的偏移和字节一一对应。
 
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
 （深睡按域选择、PVT 自动 DBIAS、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。

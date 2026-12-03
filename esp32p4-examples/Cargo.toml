@@ -334,11 +334,6 @@ path = "src/deep_sleep.rs"
 required-features = ["defmt"]
 
 [[bin]]
-name = "wake_stub"
-path = "src/wake_stub.rs"
-required-features = ["defmt"]
-
-[[bin]]
 name = "sleep_current"
 path = "src/sleep_current.rs"
 required-features = ["defmt"]

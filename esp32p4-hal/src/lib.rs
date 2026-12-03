@@ -223,4 +223,3 @@ pub mod tsens;
 pub mod twai;
 pub mod uart;
 pub mod usb_serial_jtag;
-pub mod wake_stub;
