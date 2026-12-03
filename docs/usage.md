@@ -2642,12 +2642,14 @@ rng.fill(&mut bytes);                     // 长度不必是 4 的倍数
 
 ## 模拟电压比较器（ANACOM）
 
-[`comparator::Comparator`](../esp32p4-hal/src/comparator.rs) 管 `LP_SYS.PAD_COMPn`：
-两路比较器各看一对固定焊盘（`Comparator::ZERO` = GPIO51/52，`ONE` = GPIO53/54），
-主电压高于参考时 `COMP_OUT` 为高。
+[`comparator::Comparator0`](../esp32p4-hal/src/comparator.rs) / `Comparator1` 管
+`LP_SYS.PAD_COMP0/1`：两路比较器各看一对固定焊盘（0 = GPIO51/52，1 = GPIO53/54），
+主电压高于参考时 `COMP_OUT` 为高。两个实例是两个类型（宏按实例生成，字段与锁存
+都按名字写死），构造时要借 `&Pins` —— 边沿锁存在 `GPIO` 块里，借它同时就把"GPIO
+时钟必须开着"变成了编译期前提。
 
 ```rust
-let comparator = Comparator::ZERO;
+let comparator = Comparator0::new(&pins);
 comparator.set_internal_reference(5);   // 0.5 × VDD_IO（8 级，0.1 × VDD_IO 一档）
 comparator.enable();
 let edges = comparator.edges();         // 上一次 clear 之后有没有升/降

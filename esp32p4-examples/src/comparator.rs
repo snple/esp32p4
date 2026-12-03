@@ -1,6 +1,6 @@
 //! The analogue comparators, as far as this board lets them be checked.
 //!
-//! [`Comparator`] wraps `LP_SYS.PAD_COMPn`: power (`XPD_COMPn`), the reference
+//! [`Comparator0`] wraps `LP_SYS.PAD_COMP0`: power (`XPD_COMPn`), the reference
 //! mode and the reference ladder. What this example verifies is that
 //! configuration — every field is written and read back — plus the edge latches
 //! in `GPIO.INT_RAW`, which a caller can watch live at the end.
@@ -43,7 +43,7 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 
 use core::fmt::Write;
 
-use esp32p4_hal::comparator::Comparator;
+use esp32p4_hal::comparator::Comparator0;
 use esp32p4_hal::delay;
 use esp32p4_hal::gpio::Pins;
 use esp32p4_hal::main;
@@ -60,7 +60,7 @@ fn main() -> ! {
     delay::delay_ms(1_500);
     let pins = Pins::init(dp.GPIO, dp.IO_MUX, &dp.HP_SYS_CLKRST);
 
-    let comparator = Comparator::ZERO;
+    let comparator = Comparator0::new(&pins);
     let mut ok = true;
 
     comparator.disable();
@@ -74,7 +74,7 @@ fn main() -> ! {
     let _ = writeln!(
         serial,
         "comparator 0: pads {:?}, enabled {}, reference step {:?} -> readback {}",
-        comparator.pads(),
+        Comparator0::pads(),
         comparator.is_enabled(),
         step,
         step.unwrap_or(0xff)
@@ -115,7 +115,7 @@ fn main() -> ! {
     let _ = writeln!(
         serial,
         "watching edges on pads {:?} (needs a voltage on the main pad)",
-        comparator.pads()
+        Comparator0::pads()
     );
 
     let mut rising = false;

@@ -6,36 +6,39 @@
 //!
 //! | Comparator | Main (PAD0) | Reference (PAD1) |
 //! |------------|-------------|------------------|
-//! | [`Comparator::ZERO`] | GPIO51 | GPIO52 |
-//! | [`Comparator::ONE`]  | GPIO53 | GPIO54 |
+//! | [`Comparator0`] | GPIO51 | GPIO52 |
+//! | [`Comparator1`] | GPIO53 | GPIO54 |
 //!
 //! # The reference
 //!
-//! [`set_internal_reference`](Comparator::set_internal_reference) picks a ladder
+//! [`set_internal_reference`](Comparator0::set_internal_reference) picks a ladder
 //! inside the chip: `steps × 0.1 × VDD_IO`, up to `0.7 × VDD_IO`, so at 3.3 V the
 //! eight settings are roughly 0.33 V apart. The reference pad is then unused.
-//! [`set_external_reference`](Comparator::set_external_reference) takes the
+//! [`set_external_reference`](Comparator0::set_external_reference) takes the
 //! voltage on the reference pad instead, and that pad's digital function has to
-//! be off — [`Comparator::pads`] gives the numbers, and
+//! be off — [`pads`](Comparator0::pads) gives the numbers, and
 //! [`Pin::init_pad`](crate::gpio::Pin::init_pad) puts a pad back into the
 //! floating state the analogue path wants.
 //!
 //! # Reading the result
 //!
 //! The comparison itself is not in a register: the two *edges* are, in
-//! `GPIO.INT_RAW`'s `COMP0_POS_INT_RAW` / `COMP0_NEG_INT_RAW` (and the `1`
-//! twins). They latch when `COMP_OUT` rises or falls, whatever the interrupt
-//! mask says, so polling them answers "which way did it go" without arming an
-//! interrupt. [`edges`](Comparator::edges) reads them and
-//! [`clear`](Comparator::clear) drops them; the same bits can raise
-//! `GPIO_PAD_COMP_INT` through the GPIO interrupt matrix.
+//! `GPIO.INT_RAW`'s `COMPn_POS_INT_RAW` / `COMPn_NEG_INT_RAW`. They latch when
+//! `COMP_OUT` rises or falls, whatever the interrupt mask says, so polling them
+//! answers "which way did it go" without arming an interrupt. The third bit,
+//! `COMPn_ALL_INT_RAW` ([`changed`](Comparator0::changed)), is the one that holds
+//! on either edge and is what the GPIO interrupt matrix feeds on.
+//!
+//! Those latches live in the GPIO block, which [`Pins`] owns, so the types borrow
+//! it — that is also what makes "the GPIO clock is on" a precondition the
+//! compiler checks.
 //!
 //! # Power
 //!
-//! The comparator is enabled by [`enable`](Comparator::enable)
+//! The comparator is enabled by [`enable`](Comparator0::enable)
 //! (`LP_SYS.PAD_COMPn.XPD_COMP`) and the blocks it needs are in the always-on
 //! domain, so setting it up once is enough — but an enabled comparator draws
-//! current for as long as it is up, so [`disable`](Comparator::disable) it when
+//! current for as long as it is up, so [`disable`](Comparator0::disable) it when
 //! the answer is not needed.
 //!
 //! # What is verified
@@ -47,200 +50,21 @@
 //! driving one pad from the GPIO output — is neither what the reference manual
 //! asks for nor a stable one. The example keeps a live display of the edge
 //! latches for a board that has a divider on the pad.
+//!
+//! ```ignore
+//! let comparator = Comparator0::new(&pins);
+//! comparator.set_internal_reference(5);   // 0.5 × VDD_IO
+//! comparator.enable();
+//! if comparator.changed() {
+//!     let edges = comparator.edges();
+//!     comparator.clear();
+//! }
+//! ```
 
-use esp32p4_pac::{GPIO, LP_SYS};
+use esp32p4_pac::{gpio, lp_sys, LP_SYS};
+use pastey::paste;
 
-/// Which comparator, and the two pads it watches.
-///
-/// The register block keeps the two in separate registers, so an index is the
-/// only thing the driver needs to carry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct Comparator {
-    index: usize,
-}
-
-impl Comparator {
-    /// `ANACOM0`: main voltage on GPIO51, reference on GPIO52.
-    pub const ZERO: Self = Self { index: 0 };
-    /// `ANACOM1`: main voltage on GPIO53, reference on GPIO54.
-    pub const ONE: Self = Self { index: 1 };
-
-    /// The two pads of this comparator: main first, reference second.
-    pub const fn pads(self) -> (u32, u32) {
-        match self.index {
-            0 => (51, 52),
-            _ => (53, 54),
-        }
-    }
-
-    /// Powers the comparator up.
-    pub fn enable(&self) {
-        let regs = self.regs();
-        if self.index == 0 {
-            regs.pad_comp0.set_xpd_comp0();
-        } else {
-            regs.pad_comp1.set_xpd_comp1();
-        }
-    }
-
-    /// Powers the comparator down.
-    pub fn disable(&self) {
-        let regs = self.regs();
-        if self.index == 0 {
-            regs.pad_comp0.clr_xpd_comp0();
-        } else {
-            regs.pad_comp1.clr_xpd_comp1();
-        }
-    }
-
-    /// Compares against the internal ladder instead of the reference pad.
-    ///
-    /// `steps` is `0..=7`, one step being `0.1 × VDD_IO` — at 3.3 V, 0.33 V per
-    /// step, 2.31 V at the top.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `steps > 7`; the field is three bits wide and a value that
-    /// silently wrapped would compare against a voltage nobody asked for.
-    pub fn set_internal_reference(&self, steps: u8) {
-        assert!(steps <= 7, "the comparator's reference ladder has 8 steps");
-        match self.index {
-            0 => {
-                self.regs().pad_comp0.clr_mode_comp0();
-                self.regs().pad_comp0.write_dref_comp0(steps as u32);
-            }
-            _ => {
-                self.regs().pad_comp1.clr_mode_comp1();
-                self.regs().pad_comp1.write_dref_comp1(steps as u32);
-            }
-        }
-    }
-
-    /// Compares against the voltage on the reference pad.
-    ///
-    /// The pad has to be left to the analogue path — no input buffer, no
-    /// output driver, no pulls.
-    pub fn set_external_reference(&self) {
-        match self.index {
-            0 => self.regs().pad_comp0.set_mode_comp0(),
-            _ => self.regs().pad_comp1.set_mode_comp1(),
-        }
-    }
-
-    /// The internal reference the comparator is set to, if it is in that mode.
-    pub fn internal_reference(&self) -> Option<u8> {
-        let (external, steps) = match self.index {
-            0 => (
-                self.regs().pad_comp0.mode_comp0(),
-                self.regs().pad_comp0.dref_comp0(),
-            ),
-            _ => (
-                self.regs().pad_comp1.mode_comp1(),
-                self.regs().pad_comp1.dref_comp1(),
-            ),
-        };
-        if external { None } else { Some(steps as u8) }
-    }
-
-    /// Whether the comparator is powered.
-    pub fn is_enabled(&self) -> bool {
-        match self.index {
-            0 => self.regs().pad_comp0.xpd_comp0(),
-            _ => self.regs().pad_comp1.xpd_comp1(),
-        }
-    }
-
-    /// The edges `COMP_OUT` has taken since the last [`clear`](Self::clear).
-    pub fn edges(&self) -> Edges {
-        let gpio = self.gpio();
-        let (rising, falling) = match self.index {
-            0 => (
-                gpio.int_raw.comp0_pos_int_raw(),
-                gpio.int_raw.comp0_neg_int_raw(),
-            ),
-            _ => (
-                gpio.int_raw.comp1_pos_int_raw(),
-                gpio.int_raw.comp1_neg_int_raw(),
-            ),
-        };
-        Edges { rising, falling }
-    }
-
-    /// Drops the latched edges, the "either edge" bit included.
-    pub fn clear(&self) {
-        let gpio = self.gpio();
-        match self.index {
-            0 => {
-                gpio.int_clr.trigger_comp0_all_int_clr();
-                gpio.int_clr.trigger_comp0_pos_int_clr();
-                gpio.int_clr.trigger_comp0_neg_int_clr();
-            }
-            _ => {
-                gpio.int_clr.trigger_comp1_all_int_clr();
-                gpio.int_clr.trigger_comp1_pos_int_clr();
-                gpio.int_clr.trigger_comp1_neg_int_clr();
-            }
-        }
-    }
-
-    /// Whether `COMP_OUT` has moved at all since the last [`clear`](Self::clear).
-    ///
-    /// The bit that latches on either edge; it is the one to poll when the
-    /// direction does not matter.
-    pub fn changed(&self) -> bool {
-        let gpio = self.gpio();
-        match self.index {
-            0 => gpio.int_raw.comp0_all_int_raw(),
-            _ => gpio.int_raw.comp1_all_int_raw(),
-        }
-    }
-
-    /// Unmasks or masks the comparator's three interrupt sources.
-    ///
-    /// The latches are readable either way, but this is what lets the GPIO
-    /// interrupt matrix act on them (`GPIO_PAD_COMP_INT`).
-    pub fn set_interrupt_enabled(&self, enabled: bool) {
-        let gpio = self.gpio();
-        match (self.index, enabled) {
-            (0, true) => {
-                gpio.int_ena.set_comp0_all_int_ena();
-                gpio.int_ena.set_comp0_pos_int_ena();
-                gpio.int_ena.set_comp0_neg_int_ena();
-            }
-            (0, false) => {
-                gpio.int_ena.clr_comp0_all_int_ena();
-                gpio.int_ena.clr_comp0_pos_int_ena();
-                gpio.int_ena.clr_comp0_neg_int_ena();
-            }
-            (_, true) => {
-                gpio.int_ena.set_comp1_all_int_ena();
-                gpio.int_ena.set_comp1_pos_int_ena();
-                gpio.int_ena.set_comp1_neg_int_ena();
-            }
-            (_, false) => {
-                gpio.int_ena.clr_comp1_all_int_ena();
-                gpio.int_ena.clr_comp1_pos_int_ena();
-                gpio.int_ena.clr_comp1_neg_int_ena();
-            }
-        }
-    }
-
-    // SAFETY for both: `PAD_COMPn` lives in the always-on `LP_SYS` block and the
-    // flags in `GPIO`, which `Pins::init()` owns; a register-block pointer is
-    // all either handle carries, and this only touches the comparator's own
-    // fields and latches.
-
-    #[inline(always)]
-    fn regs(&self) -> &'static esp32p4_pac::lp_sys::RegisterBlock {
-        unsafe { &*LP_SYS::PTR }
-    }
-
-    #[inline(always)]
-    fn gpio(&self) -> &'static esp32p4_pac::gpio::RegisterBlock {
-        unsafe { &*GPIO::PTR }
-    }
-}
+use crate::gpio::Pins;
 
 /// Which way `COMP_OUT` has moved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -259,3 +83,168 @@ impl Edges {
         !self.rising && !self.falling
     }
 }
+
+/// Generates one comparator type.
+///
+/// Both comparators are the same hardware in two sets of fields: `PAD_COMPn` and
+/// the `COMPn_*` latches. The names are spelled out per instance here rather
+/// than picked at run time, so a call site cannot reach the other comparator's
+/// registers by passing the wrong number.
+macro_rules! impl_comparator {
+    ($Name:ident, $n:literal, $main:literal, $reference:literal, $doc:literal) => {
+        paste! {
+            #[doc = $doc]
+            pub struct $Name<'a> {
+                gpio: &'a gpio::RegisterBlock,
+            }
+
+            impl<'a> $Name<'a> {
+                /// Number of the comparator, `0` or `1`.
+                pub const NUM: u8 = $n;
+
+                /// Takes a handle to the comparator.
+                ///
+                /// `pins` is borrowed rather than taken: the transition flags the
+                /// driver reads live in the GPIO block [`Pins`] owns, and
+                /// borrowing it first is what guarantees that block is clocked.
+                #[inline]
+                pub fn new(pins: &'a Pins) -> Self {
+                    Self { gpio: pins.regs() }
+                }
+
+                /// The two pads of this comparator: main first, reference second.
+                #[inline]
+                pub const fn pads() -> (u32, u32) {
+                    ($main, $reference)
+                }
+
+                /// Powers the comparator up.
+                #[inline]
+                pub fn enable(&self) {
+                    self.lp().[<pad_comp $n>].[<set_xpd_comp $n>]();
+                }
+
+                /// Powers the comparator down.
+                #[inline]
+                pub fn disable(&self) {
+                    self.lp().[<pad_comp $n>].[<clr_xpd_comp $n>]();
+                }
+
+                /// Whether the comparator is powered.
+                #[inline]
+                pub fn is_enabled(&self) -> bool {
+                    self.lp().[<pad_comp $n>].[<xpd_comp $n>]()
+                }
+
+                /// Compares against the internal ladder instead of the reference pad.
+                ///
+                /// `steps` is `0..=7`, one step being `0.1 × VDD_IO` — at 3.3 V,
+                /// 0.33 V per step, 2.31 V at the top.
+                ///
+                /// # Panics
+                ///
+                /// Panics when `steps > 7`; the field is three bits wide and a
+                /// value that silently wrapped would compare against a voltage
+                /// nobody asked for.
+                pub fn set_internal_reference(&self, steps: u8) {
+                    assert!(steps <= 7, "the comparator's reference ladder has 8 steps");
+                    let comp = &self.lp().[<pad_comp $n>];
+                    comp.[<clr_mode_comp $n>]();
+                    comp.[<write_dref_comp $n>](steps as u32);
+                }
+
+                /// Compares against the voltage on the reference pad.
+                ///
+                /// The pad has to be left to the analogue path — no input
+                /// buffer, no output driver, no pulls.
+                #[inline]
+                pub fn set_external_reference(&self) {
+                    self.lp().[<pad_comp $n>].[<set_mode_comp $n>]();
+                }
+
+                /// The internal reference the comparator is set to, if it is in
+                /// that mode.
+                #[inline]
+                pub fn internal_reference(&self) -> Option<u8> {
+                    let comp = &self.lp().[<pad_comp $n>];
+                    if comp.[<mode_comp $n>]() {
+                        None
+                    } else {
+                        Some(comp.[<dref_comp $n>]() as u8)
+                    }
+                }
+
+                /// The edges `COMP_OUT` has taken since the last
+                /// [`clear`](Self::clear).
+                #[inline]
+                pub fn edges(&self) -> Edges {
+                    Edges {
+                        rising: self.gpio.int_raw.[<comp $n _pos_int_raw>](),
+                        falling: self.gpio.int_raw.[<comp $n _neg_int_raw>](),
+                    }
+                }
+
+                /// Whether `COMP_OUT` has moved at all since the last
+                /// [`clear`](Self::clear).
+                ///
+                /// The bit that latches on either edge; it is the one to poll
+                /// when the direction does not matter.
+                #[inline]
+                pub fn changed(&self) -> bool {
+                    self.gpio.int_raw.[<comp $n _all_int_raw>]()
+                }
+
+                /// Drops the latched edges, the "either edge" bit included.
+                pub fn clear(&self) {
+                    let clr = &self.gpio.int_clr;
+                    clr.[<trigger_comp $n _all_int_clr>]();
+                    clr.[<trigger_comp $n _pos_int_clr>]();
+                    clr.[<trigger_comp $n _neg_int_clr>]();
+                }
+
+                /// Unmasks or masks the comparator's three interrupt sources.
+                ///
+                /// The latches are readable either way, but this is what lets the
+                /// GPIO interrupt matrix act on them (`GPIO_PAD_COMP_INT`).
+                pub fn set_interrupt_enabled(&self, enabled: bool) {
+                    let ena = &self.gpio.int_ena;
+                    if enabled {
+                        ena.[<set_comp $n _all_int_ena>]();
+                        ena.[<set_comp $n _pos_int_ena>]();
+                        ena.[<set_comp $n _neg_int_ena>]();
+                    } else {
+                        ena.[<clr_comp $n _all_int_ena>]();
+                        ena.[<clr_comp $n _pos_int_ena>]();
+                        ena.[<clr_comp $n _neg_int_ena>]();
+                    }
+                }
+
+                /// `PAD_COMPn` lives in the always-on domain and is never handed
+                /// out as a peripheral of its own, so this reads it directly —
+                /// the same thing [`Pin`](crate::gpio::Pin) does with `GPIO`.
+                #[inline(always)]
+                fn lp(&self) -> &'static lp_sys::RegisterBlock {
+                    // SAFETY: `LP_SYS` is a fixed register block in the
+                    // always-on domain; this only touches the comparator's own
+                    // fields.
+                    unsafe { &*LP_SYS::PTR }
+                }
+            }
+        }
+    };
+}
+
+impl_comparator!(
+    Comparator0,
+    0,
+    51,
+    52,
+    "Analogue voltage comparator 0: GPIO51 against GPIO52 or the internal ladder."
+);
+impl_comparator!(
+    Comparator1,
+    1,
+    53,
+    54,
+    "Analogue voltage comparator 1: GPIO53 against GPIO54 or the internal ladder."
+);

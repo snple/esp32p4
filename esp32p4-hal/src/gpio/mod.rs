@@ -618,6 +618,18 @@ impl Pins {
         }
     }
 
+    /// The underlying register block.
+    ///
+    /// The GPIO block also holds signals that are not pins — the analogue
+    /// comparators' transition flags latch in the same `INT_RAW` register — so a
+    /// driver for one of those needs the block rather than a [`Pin`]. Borrowing
+    /// it from here is what makes "this block is clocked and out of reset" a
+    /// precondition of using the driver.
+    #[inline]
+    pub fn regs(&self) -> &esp32p4_pac::gpio::RegisterBlock {
+        &self._gpio
+    }
+
     /// Clear every pin's latched interrupt status.
     #[inline]
     pub fn clear_interrupts(&self) {
