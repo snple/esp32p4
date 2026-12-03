@@ -66,6 +66,7 @@ USB、网络、DMA、PWM 和定时器。
 | `sd` | SDHOST 上的 SD 卡：识别、读 CID/CSD 与容量、读第 0 块、双块写入后回读比对、CMD6 高速模式与 25/40 MHz 吞吐对比 |
 | `adc_scan` | ADC1 样式表扫描：两个通道经 GDMA-AHB 交替采样 32 个样本，打印样本数与读数 |
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
+| `pvt_dbias` | PVT 自动 DBIAS 接管：先调带检查的 `enable_auto_dbias`（本板因内部稳压器关闭而被拒），再用 `enable_auto_dbias_unchecked` 展示环路行为并 `disable_auto_dbias` 交回软件控制；接管状态下做整数闭式校验 + 16 KB 内存比对，再深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
 | `tsens_etm` | 温度传感器的 ETM：`SYSTIMER` 发 `StartSample` 取一次样、`OverLimit` 事件把 GPIO2 拉高 |
 | `ledc` | LEDC：GPIO2 上扫 0/25/50/75/100 % 占空比并回读波形，再用 100 步渐变拉到满占空比 |

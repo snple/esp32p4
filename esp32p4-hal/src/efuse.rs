@@ -216,6 +216,16 @@ impl Efuse {
         ChipVersion::new(major as u8, minor as u8)
     }
 
+    /// `LP_DCDC_DBIAS_VOL_GAP`: how far the LP rail's bias sits from the DC-DC
+    /// rail's, as the factory trimmed this die.
+    ///
+    /// Bit 4 is the sign (1 = lower), bits [3:0] the magnitude. The PVT
+    /// auto-bias needs it for the HP/LP gap it programs.
+    #[inline]
+    pub fn lp_dcdc_dbias_vol_gap(&self) -> u32 {
+        (self.efuse.rd_mac_sys5.read_bits() >> 5) & 0x1f
+    }
+
     /// The factory MAC address, in transmission order.
     ///
     /// `RD_MAC_SYS1.MAC_1` holds the first two octets and `RD_MAC_SYS0.MAC_0`
