@@ -60,7 +60,6 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P0 | 深睡电流归因 | 睡眠态稳定 **11 mA**（USB 5 V 进线；醒着 38 mA）。芯片本身是几十 µA 量级，这 11 mA 由板级器件主导：电源 LED、3.3 V LDO 静态、封装内 PSRAM 的片内 LDO、SD 卡与音频 codec 待机、USB PHY。下一步按此顺序拆：拔 SD 卡 → 断 codec 供电 → 去掉/量电源 LED → 断 3V3 串表量芯片单独电流 |
 | P2 | 按域保电「保住了什么」 | 掩码已上板验证（回读 `PMU_HP_SLEEP_DIG_POWER`：`PD_HP_MEM`→`0xe0000000`、`NONE`→`0xe0a00000`、`ALL`→`0x0`，三种都能被 `TIMER0` 唤醒），但**没有任何手段独立观测单个域的内容是否真的留在里面**：RAM 写标记不成立（`0x4FFA0000`、`0x4FFADDC0` 连软复位都留不住，`.persist` 被引导器按 `memsz-filesz` 清零），USB 是否枚举也不成立（功能时钟被 `hp_sleep_icg_hp_func=0` 统一门控，与域是否掉电无关）。下一步只能靠 LP 镜像在睡眠中采样 PMU 电源状态，或上电流表 |
 | P2 | RTC 看门狗在深睡里从不触发 | 两处编程错误已修正（stage0 动作应为 3 = `RESET_SYSTEM`，4 是 `RESET_RTC`；hold 值要 `>> (1 + EFUSE_WDT_DELAY_SEL)`，本 die sel=0），**修好后仍从未观察到触发**：3 s 超时、只 arm 看门狗不 arm 任何唤醒源，8 s 后芯片仍未复位（对照组 `TIMER0` 6 s 内必回）。所以深睡兜底一律用 `Wakeup::TIMER0`。下一步查 LP WDT 在深睡里靠哪个时钟、`LP_SLEEP_LP_DIG_POWER`/`lp_sleep_lp_ck_power` 是否把它连带关掉 |
 | P3 | PVT 自动 DBIAS 的收敛 | 接管序列（`Pvt::enable_auto_dbias`）已实现并上板跑通，但本板 HP 域由外部 DC-DC 供电、**内部稳压器是关的**（`HP_ACTIVE_HP_REGULATOR0` 的 `XPD`=0），环路调不到任何东西（`HP_DBIAS_VOL` 从 24 爬到 31 卡住，供电轨没变），所以带检查的入口按设计返回 `InternalRegulatorOff`。要验证收敛只能在内部 LDO 供电下测（不做 `switch_to_dcdc`），并确认 `HP_DBIAS_VOL` 稳定在 24~30 |
