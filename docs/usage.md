@@ -170,8 +170,10 @@ RESET。
 
 panic 消息也走同一个 logger：默认 panic handler 先关中断，再用 `defmt` 输出
 `PanicInfo`，最后执行 `ebreak`。接了调试器就停在 panic 现场；没接调试器时
-breakpoint 异常进入 trap 入口，把 `mcause`/`mepc` 存进 `TRAP_CAUSE`/`TRAP_EPC`
-后停住核。
+breakpoint 异常进入 trap 入口，把 `mcause`/`mepc`/`mtval` 存进
+`TRAP_CAUSE`/`TRAP_EPC`/`TRAP_VALUE` 后停住核。没有串口输出时，这三个字可以直接
+从调试器或 `probe-rs read --chip esp32p4 b32 <TRAP_CAUSE 地址> 3` 读出来：
+`mtval` 是出错的那条访存指令用到的地址，野指针问题靠它一眼就能定位。
 
 两个 logger 各定义一份全局 `defmt` 符号，同时启用会链接失败（build script 会
 直接报 `mutually exclusive`）。`esp32p4-examples/.cargo/config.toml` 里的 runner

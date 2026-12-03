@@ -7,4 +7,5 @@ pub mod mhartid;
 pub mod minstret;
 pub mod misa;
 pub mod mstatus;
+pub mod mtval;
 pub mod mtvec;

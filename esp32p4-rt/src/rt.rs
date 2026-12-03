@@ -331,13 +331,17 @@ pub static mut TRAP_CAUSE: usize = 0;
 /// Last `mepc` value captured by the trap handler.
 #[unsafe(no_mangle)]
 pub static mut TRAP_EPC: usize = 0;
+/// `mtval` captured by the trap handler: the faulting address, or the offending
+/// instruction for the trap codes that report it that way.
+#[unsafe(no_mangle)]
+pub static mut TRAP_VALUE: usize = 0;
 
 /// Rust-side trap entry called from `_start_trap`.
 ///
 /// Interrupts are dispatched to the handler registered for their CPU interrupt
 /// line and then return to the interrupted code. Exceptions have no recovery
 /// path in this minimal runtime, so they park the core with `TRAP_CAUSE` /
-/// `TRAP_EPC` left readable from a debugger.
+/// `TRAP_EPC` / `TRAP_VALUE` left readable from a debugger.
 ///
 /// Placed in `.trap`, which the linker script puts in RAM: the trap path has to
 /// be reachable while the flash cache is suspended (see `link.x`).
@@ -355,9 +359,11 @@ pub extern "C" fn _start_trap_rust(_frame: &mut TrapFrame) {
     }
 
     let epc = register::mepc::read();
+    let value = register::mtval::read();
     unsafe {
         TRAP_CAUSE = cause;
         TRAP_EPC = epc;
+        TRAP_VALUE = value;
     }
     loop {
         asm::wfi();
