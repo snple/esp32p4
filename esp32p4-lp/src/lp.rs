@@ -48,6 +48,7 @@ pub mod start;
 pub mod timer;
 pub mod tsens;
 pub mod uart;
+pub mod vad;
 pub mod wdt;
 
 /// The LP mailbox, shared with the HP side.

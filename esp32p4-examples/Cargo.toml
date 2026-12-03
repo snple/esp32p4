@@ -431,3 +431,8 @@ required-features = ["defmt"]
 name = "lp_i2s"
 path = "src/lp_i2s.rs"
 required-features = ["defmt"]
+
+[[bin]]
+name = "lp_vad"
+path = "src/lp_vad.rs"
+required-features = ["defmt"]

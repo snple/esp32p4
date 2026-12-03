@@ -189,6 +189,21 @@ impl LpI2s {
         i2s().rx_conf.clr_rx_start();
     }
 
+    /// Sets the word count at which the memory raises its threshold interrupt.
+    ///
+    /// The field is nine bits and the reset value is 63. It does **not** pace
+    /// the VAD: with the threshold moved from 63 to 255 the detector still took
+    /// a window every 64 words (measured, see [`super::vad`]).
+    pub fn set_memory_threshold(&self, words: u32) {
+        assert!(words < 512, "the memory threshold is nine bits");
+        i2s().rx_mem_conf.write_rx_mem_threshold(words);
+    }
+
+    /// The memory threshold in words.
+    pub fn memory_threshold(&self) -> u32 {
+        i2s().rx_mem_conf.rx_mem_threshold()
+    }
+
     /// Words waiting in the block's memory.
     pub fn available(&self) -> u32 {
         i2s().rx_mem_conf.rx_mem_fifo_cnt()

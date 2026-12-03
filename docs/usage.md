@@ -21,6 +21,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_peripherals` | LP 外设自检：引脚模型、GPIO 中断、UART 自环、I2C 探测、TIMER、WDT |
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_i2s` | LP I2S 从机接收：HP 侧 bit-bang 出 BCK/WS/SD（三对短接焊盘），`MsbAligned` 与 `Philips` 两种 WS 时序各发 320 帧，逐字检查半字互补与左右交替 |
+| `lp_vad` | LP 语音检测：HP 侧依次灌入嘶声、1 kHz 方波、嘶声、断续方波，逐帧统计能量门与语音判定，并纠正手册里"每帧 256 采样"与"取一路"两处说法 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `light_sleep_reject` | 拒绝睡眠的 A/B：LP pad 配成低电平输出并 arm `EXT_IO` 低电平，同一个条件分别“不拒绝”（立即唤醒）与 `rejecting(EXT_IO)`（空掩码 + `reject_cause()`），最后把 pad 拉高证明拒绝掩码对正常睡眠无副作用；睡眠时长用 `Pmu::timer_ticks()` 量 |
@@ -3089,6 +3090,58 @@ WS 时序各发 320 帧：
 
 版本寄存器 `LP_I2S.DATE`（`0x0fc`）读回 `0x2305040`，是"块活着、时钟到了"的最快判据。
 示例里 LP 侧边收边读，才装得下 320 帧（256 字的环形内存装不下全部）。
+
+### LP 语音检测（VAD）
+
+[`vad`](../esp32p4-lp/src/lp/vad.rs) 驱动 `LP_I2S0` 页脚那颗检测器（TRM 第 66 章）。
+它不是独立外设，而是吃掉接收端刚收满的那一段：`Vad::enable()` 之后，只要 LP I2S 在收数据，
+它就一段接一段地跑能量门、FFT、长时频谱散度，并推动内部状态机。
+
+```rust
+let i2s = LpI2s::slave(bck_pin, ws_pin, sd_pin, Standard::MsbAligned);
+i2s.set_clock(ClockSource::LpPeri, 2);
+let vad = Vad::new(Config::default());
+vad.enable();
+i2s.start();
+
+while !vad.frame_done() {}
+vad.clear_frame_done();
+let state = vad.state();
+if state.active { /* 这一段被判定为语音 */ }
+```
+
+`Config` 是状态机的全部旋钮（初始帧数、能量门、四个跳转阈值、是否跳过通带检查），
+默认值就是寄存器复位值；`state()` 一次读回判决结果、两个计数器、64 位能量、判决阈值、
+三个子带的最大幅度和学到的噪声底。
+
+上板实测（`lp_vad` 示例，HP 侧把 8 kHz 的双声道码流 bit-bang 进三根短接焊盘）：
+
+```
+hiss      :  23 frames,  18 over the energy gate,   0 called speech
+1 kHz tone:  24 frames,  24 over the energy gate,  23 called speech
+hiss again:  24 frames,  24 over the energy gate,   7 called speech
+syllables :  24 frames,  24 over the energy gate,  21 called speech
+judged 95 frames over 6144 words: 64 words per frame
+hears the tone true, the syllables true; hiss stays quiet true, state falls back true
+verdict: ok
+```
+
+四件只有上板才知道的事：
+
+- **一次判决只吃 128 个采样，不是手册说的 256。** 1536 个字喂进去出来 24 次
+  `VAD_DONE`，即每 64 个字一次；一个字装两个 16 位采样，所以是 128 采样（8 kHz 下 16 ms）。
+  能量也是按这 128 个采样算的：单声道 ±0x2000 的方波读回 `0x1_0000_0000`，正好是
+  `128 × 0x2000²/2`。手册的 256 采样大概是指重叠 50% 的 FFT 窗。连带后果：
+  `init_frame_num` 的单位是 16 ms，手册建议的 100–200 其实是 1.6–3.2 秒。
+- **一个字的两个半字都是采样点，左声道在前。** 只把方波放在左声道、只放在右声道，两种
+  都能被判为语音；两半都放，能量读数翻倍。没有"只取一路"这种模式。
+- **`VAD_DONE` 是电平不是脉冲**：不清就一直为 1，清掉后下一段又立刻拉高。轮询时必须
+  计"上升沿"，否则一次判决会被数成两次（第一版示例正是这么错的）。
+- **拿纯数字静音去学噪声会让 `noise_std` 停在 0**，检测器仍然能用，但初始帧里垫一点
+  嘶声（几百 LSB）更接近真实麦克风，判决也更稳。
+
+判定链路是"能量门 → 通带 → LTSD"，所以纯音也能过：本板没有麦克风，示例就用 1 kHz 方波
+当真语音，用断续的方波当音节。真机上把 `LP_I2S` 接上麦克风即可，`Config` 不用改。
 
 ### 编译 LP 固件
 
