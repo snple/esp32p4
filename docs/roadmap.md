@@ -10,7 +10,7 @@
 
 基础、通信、外设、系统四类模块（时钟/复位/中断/GPIO、UART/I2C/SPI/SD/TWAI/EMAC/USB、
 ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 AES/SHA 与 flash 读写
-**已实现**；LP 域除触摸与 brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
+（含全 32 MiB，见 §2.2）**已实现**；LP 域除触摸与 brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
 深睡/关域三档睡眠）。除下表两处外，全部上过板并留有实测输出。
 
 代码已写但**还没上板**的只有两处，都卡在外部条件上：
@@ -22,6 +22,10 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 
 设备侧等时已可用并验证过（`usb_uac2` 声卡实测不丢包），但服务间隔不能小于 1 ms：核每
 两个微帧才收一包，125/250 µs 实测掉到一半/七成。
+
+另一个不在 HAL 模块之列、但已经开了头的交付物是 **`esp32p4-boot`**（用 Rust 重写的二级
+bootloader）：上板跑到"交接到应用"的前一步，卡在应用跳转后复位，缺口见
+[§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
 
 ## 2. 缺口
 
@@ -62,7 +66,7 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 | I3C | `I3C_MST` / `I3C_SLV` | — |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
-| Flash 的 32 位地址 | `SPI1` | 实测 `usr_addr_bitlen = 31` 并不会发 32 位地址（只多发 8 个空拍、数据相后移一字节），`0x13` 4 字节读命令芯片也不响应，所以 32 MiB 芯片只能用前 16 MiB。要突破，先得找到这套 MSPI 发 32 位地址相的办法（IDF 的 `memspi_host_erase_sector` 同样 assert < 16 MiB，ROM 也一样） |
+| Flash 在 **cache 窗口**上的 32 位地址 | `SPI0` | 驱动的 4 字节命令（`0x13`/`0x12`/`0x21`/`0xDC` + 32 位地址相 + `CACHE_FCTRL` 的地址位）已让 CPU 能读写全 32 MiB。缺的是 **cache/XIP 侧**：MMU entry 指到物理页 `0x1FF` 读回来是页 `0xFF` 的内容，即 cache 自己的 flash 读仍是 3 字节地址；`SPI_MEM_CACHE_FCTRL.SPI_MEM_CACHE_USR_ADDR_4BYTE` 单独置位会让 cache 失步（实测两次锁板，掉电才恢复），正确组合未找到 |
 | eFuse 编程 | `EFUSE` | 现在只读 |
 
 **调试与监测**：
@@ -73,7 +77,38 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 | ASSIST_DEBUG | `ASSIST_DEBUG` | 总线/栈/区域监控 |
 | TRACE | `TRACE0` / `TRACE1` | RISC-V 追踪编码器 |
 
-### 2.3 寄存器表/PAC 缺块，暂无法驱动
+### 2.3 Rust 二级 bootloader（`esp32p4-boot`）
+
+用 Rust 重写 ESP-IDF 那份二级 bootloader。动机三条：摆脱 IDF 二进制依赖、**支持 >16 MiB
+的 app 镜像**（IDF 那份用 ROM 的 24 位读去读段头，这是目前 app 镜像唯一剩下的硬限）、
+以及自定义启动流程（恢复模式/多 app）。代码在 `esp32p4-boot/`，构建/烧写/回退与实测细节见
+[boot.md §8](boot.md#8-rust-版二级-bootloaderesp32p4-boot)。
+
+它放在 `0x4FFADFC0`（应用 `RAM` 的上界），镜像只有 RAM 段，ROM 直接拷入执行；日志走 ROM 的
+`ets_printf`，因此不依赖自己的时钟/USB 初始化。
+
+| 步骤 | 状态 |
+|------|------|
+| ROM 加载镜像并跳入（3 个 RAM 段） | ✅ 实测 `entry 0x4ffae400` |
+| 关 ROM 为 flash boot 开的看门狗（`LP_WDT`/`TIMG0` 的 `WDT_FLASHBOOT_MOD_EN`） | ✅ 实测，不清则 `HP_SYS_HP_WDT_RESET` |
+| 读 `0x8000` 分区表、选 `factory`（无则首个 OTA 槽） | ✅ 实测 |
+| 全镜像 SHA-256 与尾部摘要比对 | ✅ 实测（`0x5138` 字节镜像通过） |
+| flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅ 实测（段 0/2 映射，段 1/3 拷贝） |
+| 交接给应用 `_start` | ❌ 跳转后立即复位，应用最早的串口输出是乱码 |
+
+缺的顺序（按推测可能性）：
+
+1. **CPU/flash 时钟树**：乱码这个形态指向分频不对；需要在 IDF bootloader 启动时读同一颗片子的
+   时钟寄存器做基准，再在 `esp32p4-boot` 里复刻。
+2. **L2 cache 布局**：应用 `memory.x` 假设 128 KB L2 cache 占 `0x4FF0_0000..0x4FF2_0000`，
+   IDF bootloader 负责按 die 版本切好，我们还没做。
+3. 之后再补：按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、用 4 字节读支持 >16 MiB 镜像、
+   分区表 md5 校验。
+
+回退：`espflash write-bin 0x2000 idf_bootloader.bin`（先 `espflash read-flash 0x2000 0x6000`
+备份），见 boot.md §8。
+
+### 2.4 寄存器表/PAC 缺块，暂无法驱动
 
 TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有寄存器块：
 
@@ -90,13 +125,15 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
 - **可程控电源** → brownout/VBAT 的验证。本板缺这个条件（VBAT 拉不低、DC-DC 输入不可控），这两项因此只能写驱动、不能给结论。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
+- **IDF bootloader 的时钟配置基准** → `esp32p4-boot` 交接失败的最后一环：先量出 IDF 在跳转前
+  留下的 CPU/flash 分频与 L2 cache 配置，才能决定我们该复刻还是该交给应用自己配。
 
 ## 4. 推荐节奏
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | eFuse 编程；Flash 全片读写已完成，缺 flash 侧 MMU（cache 取指仍在 16 MiB 内） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
+| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 收尾（时钟树 + L2 cache + 恢复模式 + OTA） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
