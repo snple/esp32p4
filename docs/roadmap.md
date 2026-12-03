@@ -200,7 +200,7 @@
 | 掉电检测 / PSDET / 模拟比较器 | `LP_ANA_PERI` | brownout 等 |
 | ~~浅睡（PMU 状态机）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：定时器唤醒稳定返回，见 2.1 与 `light_sleep` 示例 |
 | ~~深睡（`LP_SLEEP`）~~ | `PMU` / `LP_TIMER` | 已完成并在 v3.2 上验证（[`pmu`](../esp32p4-hal/src/pmu.rs)）：关掉 HP 数字域与 LP 外设域后由 RTC 定时器唤醒，`wake cause = 0x2000`、复位原因 `0x05`，ROM 重启后程序继续跑，见 `deep_sleep` 示例。根因是电源开关等待计数器要按 μs × 实际时钟频率换算（详见 2.1 的 `pmu` 条目）。注意睡眠期间不要暂停 RWDT |
-| ~~睡眠寄存器备份~~ | `PAU` | 已实现（[`pau`](../esp32p4-hal/src/pau.rs)）：描述符链、软件触发与状态机交接均上板验证（`pau_backup`）；`PD_TOP` 关电仍需系统级保留清单，见 2.1 的 P2 |
+| ~~睡眠寄存器备份~~ | `PAU` | 已实现（[`pau`](../esp32p4-hal/src/pau.rs)）：描述符链、软件触发与状态机交接均上板验证（`pau_backup`）；`PD_TOP` 关电的浅睡单靠清单不成立，见 2.1 的 P2 |
 | TRNG | `LP_SYS`（RNG 寄存器） | 非独立外设块 |
 | VAD（语音活动检测） | `LP_I2S0`（VAD 寄存器） | 属语音处理，不在图形图像排除范围内 |
 
