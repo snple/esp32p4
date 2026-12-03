@@ -248,7 +248,44 @@ for i in range(segcount):
 - 第一个 flash 段以 `32 54 cd ab`（`0xABCD5432` 小端）开头；
 - `entry` 落在第二个 flash 段内。
 
-## 8. 换 die 版本或 bootloader
+## 8. Rust 版二级 bootloader（`esp32p4-boot`）
+
+`esp32p4-boot` 是用 Rust 重写的二级 bootloader，取代 IDF 那一份。它放在
+`0x4FFADFC0`（正是应用 `RAM` 的上界），所以两者内存永不重叠；整份镜像只有 RAM
+段，ROM 直接拷进去执行。
+
+已完成并上板实测（日志走 ROM 的 `ets_printf`，不依赖自己的时钟/USB 初始化）：
+
+- ROM 加载本镜像（3 个 RAM 段）并跳入；
+- 关闭 ROM 为 flash boot 打开的看门狗保护（`LP_WDT`/`TIMG0` 的
+  `WDT_FLASHBOOT_MOD_EN`，不清就会 `HP_SYS_HP_WDT_RESET`）；
+- 读 `0x8000` 分区表、选 `factory`（无则第一个 OTA 槽）；
+- 读段头、算全镜像 SHA-256 与尾部摘要比对（**通过**，实测 `0x5138` 字节镜像）；
+- 把两个 flash 段映射进 cache 窗口（entry 0 = flash 页 1），两个 RAM 段拷到
+  目标地址。
+
+**未通**：跳到应用 `entry` 后死机/复位，应用最早的串口输出是乱码 —— 说明 IDF
+bootloader 在跳转前还做了我们没做的事，首猜是 **CPU/flash 时钟树**（乱码很像
+分频不对），其次是**应用 `memory.x` 假设的 L2 cache 128 KB 布局**。
+
+在此之前板上保留 IDF 的那一份：
+
+```bash
+espflash read-flash 0x2000 0x6000 idf_bootloader.bin   # 先备份
+espflash write-bin 0x2000 idf_bootloader.bin           # 恢复
+```
+
+构建与烧写（bootloader 全在 RAM，`espflash save-image` 因找不到 appdesc 拒绝，
+所以用 IDF 自带的 esptool 转镜像）：
+
+```bash
+cargo build -p esp32p4-boot --target riscv32imafc-unknown-none-elf
+esptool --chip esp32p4 elf2image -o boot.bin \
+    target/riscv32imafc-unknown-none-elf/release/esp32p4-boot
+espflash write-bin 0x2000 boot.bin
+```
+
+## 9. 换 die 版本或 bootloader
 
 内存图和 bootloader 是一套的，两条必须一起改。
 

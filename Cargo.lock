@@ -176,6 +176,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "esp32p4-boot"
+version = "0.1.0"
+dependencies = [
+ "esp32p4-hal",
+ "esp32p4-pac",
+ "esp32p4-rt",
+]
+
+[[package]]
 name = "esp32p4-examples"
 version = "0.1.0"
 dependencies = [

@@ -10,6 +10,7 @@ members = [
     "esp32p4-rt",
     "esp32p4-macro",
     "esp32p4-hal",
+    "esp32p4-boot",
     "esp32p4-usb",
     "esp32p4-lp",
     "esp32p4-examples",
