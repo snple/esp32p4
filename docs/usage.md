@@ -24,7 +24,7 @@ USB、网络、DMA、PWM 和定时器。
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `light_sleep_reject` | 拒绝睡眠的 A/B：LP pad 配成低电平输出并 arm `EXT_IO` 低电平，同一个条件分别“不拒绝”（立即唤醒）与 `rejecting(EXT_IO)`（空掩码 + `reject_cause()`），最后把 pad 拉高证明拒绝掩码对正常睡眠无副作用；睡眠时长用 `Pmu::timer_ticks()` 量 |
 | `deep_sleep` | HP 核深睡：武装 RTC 定时器与 RTC 看门狗后关域进深睡，定时器唤醒并报告原因 |
-| `uart_wake` | 浅睡被 **UART 自己的边沿计数器**唤醒：LP 核驱动 LP pad GPIO4，板上 GPIO4–GPIO5 短接，GPIO5 经 GPIO 矩阵接进 `UART0_RXD`，`set_wakeup_edges(100)` 后 `wake cause 0x100`（约 400 ms），另 arm `TIMER0` 做兜底。**只能浅睡**——UART 在 `PD_TOP` 里，深睡掉电 |
+| `uart_wake` | 浅睡被 **UART 自己的边沿计数器**唤醒：LP 核驱动 LP pad GPIO4，板上 GPIO4–GPIO5 短接，GPIO5 经 GPIO 矩阵接进 `UART0_RXD`，`set_wakeup_edges(100)` 后 `wake cause 0x100`（约 400 ms），另 arm `TIMER0` 做兜底。**只能浅睡**——UART 在 `PD_TOP` 里，深睡掉电。三个坑：①同一个 pad 不能既由 LP 矩阵驱动又让 HP 读（该 pad 的输入不再进 HP GPIO 输入寄存器），必须用短接的另一个；②`GPIO_FUNCn_IN_SEL_CFG` 是 **1 基**的（`0x15c + 4*(n-1)`），写错一格会静默路由到别的信号；③LP 侧的 `OUT_W1TC` 在 `LP_GPIO + 0x10`，`+0x0c` 是 `OUT_W1TS`、`+0x08` 是普通 `OUT` |
 | `lp_self_sleep` | LP 核自己请求入睡（`PMU_LP_CPU_PWR1.SLEEP_REQ`），HP 侧 `trigger_lp_core()` 把它叫回来：入睡时心跳冻结、状态 `Sleeping`；触发后 LP 镜像**从入口重启**（`boots 1 → 2`），而不是续跑 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
 | `lp_pin_wake` | 深睡被**真实的 LP 引脚电平**唤醒：HP 把 LP GPIO8 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x100`（不需要跳线；用 8 号脚是为了同时证明位图是 `u16`） |
@@ -123,6 +123,11 @@ cargo install espflash
 cd esp32p4-examples
 cargo run --bin blink
 ```
+
+**上板一律用 `--release` 构建**：默认的 `-O0` 在这块芯片上会出现未定位的野跳转（trap 里
+`TRAP_CAUSE` 是 load/instruction access fault，`TRAP_EPC` 是每次重编都变的野地址；镜像与
+MMU 映射都已用 JTAG 逐字节比对排除），`opt-level = 1` 及以上全部正常。`-O0` 只当编译检查。
+（排查工具：`esp32p4_rt` 的 `TRAP_CAUSE`/`TRAP_EPC`/`TRAP_VALUE` + `probe-rs`。）
 
 `esp32p4-examples/.cargo/config.toml` 已把 runner 配成
 `espflash flash --chip esp32p4 --monitor`。只生成镜像、不烧写：
@@ -2333,6 +2338,13 @@ assert!(cause.contains(Wakeup::TIMER0));
   关域深睡的实测里 `Wakeup::TIMER1` 单独就能唤醒（`wake 0x40000`）。
 - **LP 核可以被同一批唤醒源唤醒**：`Pmu::wakeup_lp_core(sources)` 把位图写进
   `LP_CPU_WAKEUP_EN`，LP 核就能在 HP 域断电期间继续跑（观察者/协处理）。
+- **LP 核也能自己请求入睡**：`esp32p4_lp::lp::pmu::sleep_lp()` 写
+  `PMU_LP_CPU_PWR1.SLEEP_REQ`，HP 侧用 `Pmu::trigger_lp_core()`
+  （`PMU_HP_LP_CPU_COMM.HP_TRIGGER_LP`）把它叫回来。三个必须知道的语义：
+  ①**唤醒是重启不是续跑**——LP 核从入口重新执行，中间状态留不住，要传值只能走 LP SRAM
+  或共享内存；②入睡请求是**异步**的，写下去之后还会再跑几条指令，所以请求前要让状态写入
+  落地、请求后不能再发布任何东西；③`LpCore::start()` 默认使能 HP 触发源，**不清掉
+  （`wakeup_lp_core(Wakeup::empty())`）核会在请求入睡后立刻被唤醒**，看起来像「没睡成」。
 - **反过来，LP 核叫醒 HP 是写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`**（bit 30，写触发），
   对应 HP 侧 arm 的 `Wakeup::LP_CORE_WAKEUP`（`SLP_WAKEUP_CNTL2[1]`）；LP 侧封装在
   [`esp32p4_lp::lp::pmu::trigger_hp`](../esp32p4-lp/src/lp/pmu.rs)。`LP_CORE_EXCEPTION`
@@ -2340,9 +2352,9 @@ assert!(cause.contains(Wakeup::TIMER0));
   被 LP 唤醒，`wake cause 0x2`。两个坑：①**请求会清唤醒状态**（`arm()` 清 `HP_INT_CLR`），
   早于请求的触发被丢弃，所以触发要等 HP 在入睡前放开一个握手字；②`LP_TIMER` 在常电域，
   睡眠中不保留 LP 外设域也照常计数。
-- **EXT1（`Wakeup::EXT_IO`）只认 LP GPIO0–7**，`EXT_WAKEUP_SEL`/`EXT_WAKEUP_LV` 是
-  引脚位图与电平位图；焊盘本身要先配成 LP GPIO 输入（LP 侧用 `LpPin`，HP 侧直接写
-  `LP_IO_MUX` 的 `MUX_SEL`/`FUN_IE`）。
+- **`Wakeup::EXT_IO` 覆盖全部 16 个 LP 引脚（GPIO0–15）**，`EXT_WAKEUP_SEL`/`EXT_WAKEUP_LV`
+  是引脚位图与电平位图，API 收 `u16`；焊盘本身要先配成 LP GPIO 输入（LP 侧用 `LpPin`，
+  HP 侧直接写 `LP_IO_MUX` 的 `MUX_SEL`/`FUN_IE`）。
 - **flash 的供电通道 VO1 由状态机管**：`HP_SLEEP`/`LP_SLEEP` 下要不要给 VO1 供电由
   `HP_SLEEP_HP_REGULATOR0` 的 `SLP_MEM_DBIAS[3]` 决定（VO2/3/4 只受软件控制）。这一位
   漏了会让 flash 在睡眠中断电，而唤醒后要执行的指令就在 flash 里。
