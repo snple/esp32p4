@@ -426,6 +426,58 @@ impl LightSleep {
     }
 }
 
+/// A set of power domains a deep sleep can leave powered.
+///
+/// Every domain the `HP_SLEEP` state machine can switch off has a bit here;
+/// [`DeepSleep::keeping`] takes a set, and whatever is not in it goes down.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Keep(u32);
+
+impl Keep {
+    /// Nothing: every domain goes down.
+    pub const NONE: Self = Self(0);
+    /// `PD_TOP`: the top peripheral domain — USB Serial/JTAG, the UARTs, SPI,
+    /// and the L1 caches.
+    pub const PD_TOP: Self = Self(1 << 0);
+    /// `PD_CNNT`: the connectivity domain (SDIO, GPSPI slave, ...).
+    pub const PD_CNNT: Self = Self(1 << 1);
+    /// `PD_HP_MEM`: the L2 memory.
+    pub const PD_HP_MEM: Self = Self(1 << 2);
+    /// `PD_HP_CPU`: the high-performance core itself.
+    pub const PD_HP_CPU: Self = Self(1 << 3);
+    /// The LP peripheral domain: LP UART, LP I2C, touch, LP ADC.
+    pub const LP_PERIPHERALS: Self = Self(1 << 4);
+    /// Every HP domain, without the LP peripherals.
+    pub const HP: Self = Self(0b0_1111);
+    /// Every domain.
+    pub const ALL: Self = Self(0b1_1111);
+
+    /// The set with `other` added.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every domain in `other` is in this set.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether any domain in `other` is in this set.
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// The raw bitmap.
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
 /// How to enter deep sleep.
 ///
 /// Deep sleep cuts the HP domain: the CPU, its memories and every peripheral in
@@ -435,11 +487,10 @@ impl LightSleep {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct DeepSleep {
-    /// Keep the LP peripherals (LP UART, LP I2C, touch, LP ADC) powered.
+    /// The domains to leave powered; everything else is switched off.
     ///
-    /// They keep their registers, so a wake can carry on where the sleep left
-    /// them, at the cost of the power they draw.
-    pub keep_lp_peripherals: bool,
+    /// [`Keep::NONE`] cuts the lot, which is what a deep sleep normally means.
+    pub keep: Keep,
     /// Leave the RTC watchdog counting through the sleep.
     ///
     /// Deep sleep is the one mode the core never comes back from, so the idea is
@@ -455,20 +506,6 @@ pub struct DeepSleep {
     /// `2^(1 + EFUSE_WDT_DELAY_SEL)`). Use [`Pmu::wakeup_timer`] as the escape
     /// hatch for a deep sleep instead; a timer wake is verified.
     pub keep_watchdog_running: bool,
-    /// Leave the HP power domains powered through the sleep.
-    ///
-    /// The default cuts `PD_TOP`, `PD_CNNT`, `PD_HP_CPU` and the L2 memories
-    /// and stops the converter; this keeps them up, so their contents — RAM,
-    /// registers, the PSRAM controller's configuration — are still there on the
-    /// other side, and nothing has to be re-initialised. What it does not
-    /// change is that the wake is still a reset of the core: `deep_sleep` never
-    /// returns to its caller either way. It trades a higher sleep current
-    /// (measured: 11 mA cut against tens of mA kept, both dominated by the
-    /// board) for a shorter wake.
-    ///
-    /// It also skips the cache writeback and the PSRAM supply cut, since
-    /// neither the memory nor its supply is going away.
-    pub keep_hp_domains: bool,
 }
 
 impl DeepSleep {
@@ -476,16 +513,27 @@ impl DeepSleep {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            keep_lp_peripherals: false,
+            keep: Keep::NONE,
             keep_watchdog_running: false,
-            keep_hp_domains: false,
         }
     }
 
     /// Keeps the LP peripherals powered through the sleep.
     #[inline]
     pub const fn with_lp_peripherals(mut self) -> Self {
-        self.keep_lp_peripherals = true;
+        self.keep = self.keep.union(Keep::LP_PERIPHERALS);
+        self
+    }
+
+    /// Keeps exactly the domains in `keep` powered, and the rest off.
+    ///
+    /// The bits are independent: keeping `PD_TOP` is what leaves the USB
+    /// Serial/JTAG peripheral, the UARTs and the L1 caches alive, keeping
+    /// `PD_HP_MEM` holds the L2 memory's contents, and so on. Anything kept
+    /// costs current for as long as the sleep lasts.
+    #[inline]
+    pub const fn keeping(mut self, keep: Keep) -> Self {
+        self.keep = keep;
         self
     }
 
@@ -507,8 +555,7 @@ impl DeepSleep {
     /// peripheral domain is a domain like any other.
     #[inline]
     pub const fn keep_hp_domains(mut self) -> Self {
-        self.keep_hp_domains = true;
-        self.keep_lp_peripherals = true;
+        self.keep = Keep::ALL;
         self
     }
 }
@@ -943,7 +990,7 @@ impl<'d> Pmu<'d> {
         self.set_lp_fast_select(LP_FAST_RC_FAST);
         // The converter is only cut when the domains it feeds are going away;
         // with them kept powered it has to stay in the loop.
-        if !config.keep_hp_domains {
+        if !config.keep.intersects(Keep::HP) {
             self.shutdown_dcdc();
         }
         // Deep sleep has no reject mask: a refused request would leave the core
@@ -953,7 +1000,9 @@ impl<'d> Pmu<'d> {
         // lines have to reach the memory first. ESP-IDF does the same writeback
         // through the cache's sync engine right before it raises the request
         // (`pmu_sleep_cache_sync_items`).
-        if !config.keep_hp_domains {
+        // The cache and the PSRAM controller live in `PD_TOP`: with that domain
+        // kept, neither the writeback nor the supply cut applies.
+        if !config.keep.contains(Keep::PD_TOP) {
             self.writeback_l1_dcache();
             self.cut_psram_supply();
         }
@@ -1079,16 +1128,27 @@ impl<'d> Pmu<'d> {
         //
         // With `keep_hp_domains` the same state machine is asked only to gate
         // clocks and stall the core, which is the `HP_SLEEP` preset.
-        pmu.hp_sleep_dig_power
-            .write_bits(if config.keep_hp_domains {
-                0
-            } else {
-                pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
-                    | pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
-                    | pmu::HpSleepDigPower::HP_SLEEP_PD_HP_MEM_PD_EN
-                    | HP_SLEEP_PD_CPU_PD_EN
-                    | pmu::HpSleepDigPower::HP_SLEEP_DCDC_SWITCH_PD_EN
-            });
+        {
+            let keep = config.keep;
+            let mut bits = 0;
+            if !keep.contains(Keep::PD_TOP) {
+                bits |= pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN;
+            }
+            if !keep.contains(Keep::PD_CNNT) {
+                bits |= pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN;
+            }
+            if !keep.contains(Keep::PD_HP_MEM) {
+                bits |= pmu::HpSleepDigPower::HP_SLEEP_PD_HP_MEM_PD_EN;
+            }
+            if !keep.contains(Keep::PD_HP_CPU) {
+                bits |= HP_SLEEP_PD_CPU_PD_EN;
+            }
+            // The converter only has work to do while a domain it feeds is up.
+            if keep.intersects(Keep::HP) {
+                bits |= pmu::HpSleepDigPower::HP_SLEEP_DCDC_SWITCH_PD_EN;
+            }
+            pmu.hp_sleep_dig_power.write_bits(bits);
+        }
         pmu.hp_sleep_icg_hp_func.write_bits(0);
         pmu.hp_sleep_icg_hp_apb.write_bits(0);
         pmu.hp_sleep_hp_ck_power.write_bits(
@@ -1162,7 +1222,7 @@ impl<'d> Pmu<'d> {
         );
 
         pmu.lp_sleep_lp_dig_power
-            .write_bits(if config.keep_lp_peripherals {
+            .write_bits(if config.keep.contains(Keep::LP_PERIPHERALS) {
                 0
             } else {
                 pmu::LpSleepLpDigPower::LP_SLEEP_PD_LP_PERI_PD_EN

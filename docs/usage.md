@@ -2424,11 +2424,19 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
    `lp_fast_hz()` 换算：最小睡眠 450 µs、HP 模拟等待 260 µs、LP 模拟等待 154 µs、
    供电等待 2 µs、HP 上电等待 26 µs、晶振稳定 250 µs、PLL 稳定 50 µs。
 
-深睡期间有两件事要记住：**不要暂停 RWDT**（`DeepSleep::keep_watchdog_running`），它是
-唯一能从"睡不回来"里救回芯片的东西（实测在振荡器关断后仍然生效，`rst=0x10`）；
-`keep_hp_domains()` 不关 HP 各域（RAM、寄存器、PSRAM 控制器配置都还在），换来更短的
-唤醒延迟和更低的初始化成本；但**唤醒仍然是核复位**，`deep_sleep` 照样不返回，代价是睡眠
-电流高得多。
+深睡期间有三件事要记住：
+
+- **兜底用 RTC 定时器，不要用 RWDT。** `DeepSleep::keep_watchdog_running` 只是"不要暂停它"，
+  但在这块板上 RWDT **从未观察到能在深睡里触发**（连编程错误都修好之后也不行，详见 roadmap）。
+  做法是同时 arm 一个较长的 `Wakeup::TIMER0`：真正的唤醒源没来，定时器也会把芯片带回来，
+  程序照样能打印"是谁没来"。
+- **按域保电用 `keeping(Keep::…)`**：`Keep::PD_TOP`/`PD_CNNT`/`PD_HP_MEM`/`PD_HP_CPU`/
+  `Keep::LP_PERIPHERALS` 可任意组合，`Keep::NONE`（默认）全关；`keep_hp_domains()` 等价于
+  `keeping(Keep::ALL)`，`with_lp_peripherals()` 等价于加上 `Keep::LP_PERIPHERALS`。
+  保住的域内容（RAM、寄存器、PSRAM 控制器配置）还在，唤醒延迟更短、初始化更少，代价是
+  睡眠电流高得多。**注意：各个域单独生效与否还没有独立测量过**，只有"全保"和"全关"两档
+  上过板。
+- **唤醒仍然是核复位**：`deep_sleep` 不返回到调用点，保域只是让内容留下来。
 
 为待机电流做的三处取舍（都与 IDF 的深睡预设一致）：
 
