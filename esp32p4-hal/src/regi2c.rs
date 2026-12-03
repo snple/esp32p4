@@ -253,6 +253,10 @@ pub mod mpll {
     /// Calibration state machine control (`IR_CAL_RSTB`).
     pub const IR_CAL_RSTB: Register = Register::new(Block::MSPI, 1);
     /// Bit 5 of [`IR_CAL_RSTB`]: toggling it restarts the calibration.
+    ///
+    /// Bits `[1:0]` of the same register are the calibration capacitor
+    /// (ESP-IDF's `I2C_MPLL_IR_CAL_EXT_CAP`, `3` on a v3 die); write the whole
+    /// byte back when the trim has to be preserved.
     pub const IR_CAL_RSTB_CAL: Field = Field::new(IR_CAL_RSTB, 5, 5);
     /// Divider register, laid out as `div << 3 | ref_div`.
     pub const DIV: Register = Register::new(Block::MSPI, 2);

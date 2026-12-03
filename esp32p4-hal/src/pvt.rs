@@ -42,7 +42,6 @@ use esp32p4_pac::{HP_SYS_CLKRST, PVT, hp_sys_clkrst, pmu, pvt};
 
 use crate::efuse::Efuse;
 use crate::pmu::Pmu;
-use crate::regi2c;
 
 /// The PVT controller.
 pub struct Pvt<'d> {
@@ -184,19 +183,10 @@ impl<'d> Pvt<'d> {
         regulator.modify_bits(|v| v & !pmu::HpActiveHpRegulator0::DIG_DBIAS_INIT);
         regulator.modify_bits(|v| v & !pmu::HpActiveHpRegulator0::DIG_REGULATOR0_DBIAS_SEL);
 
-        // 2. The analogue reference the loop compares against. ESP-IDF writes
-        //    the same two fields right after `pmu_init` (`REGI2C_WRITE_MASK` on
-        //    `I2C_BIAS_DREG_1P1` and `..._PVT`), and without them the loop
-        //    measures against a reference that is not the one this die was
-        //    trimmed for: on the board it drove the bias to the top of its range
-        //    and left it there.
-        const BIAS_REFERENCE: u8 = 12;
-        regi2c::Register::new(regi2c::Block::BIAS, 0)
-            .field(7, 4)
-            .write(BIAS_REFERENCE);
-        regi2c::Register::new(regi2c::Block::BIAS, 1)
-            .field(3, 0)
-            .write(BIAS_REFERENCE);
+        // 2. The analogue reference the loop compares against is the die's
+        //    trimmed one, which `Pmu::init` writes (`I2C_BIAS_DREG_1P1` and
+        //    `..._PVT`); measuring against anything else drives the bias to the
+        //    top of its range and leaves it there.
 
         // 3. Clocks, soft reset and the measurement cell.
         self.enable_monitor();

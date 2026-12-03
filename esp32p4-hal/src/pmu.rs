@@ -207,6 +207,7 @@ use crate::clock::{ClockTree, Pll, RootSource, SocDividers};
 use crate::gpio::InterruptType;
 use crate::lp_gpio;
 use crate::ramfunc;
+use crate::regi2c;
 
 /// Bits of `PMU_SLP_WAKEUP_CNTL2` / `PMU_SLP_WAKEUP_STATUS0` (TRM table 16.3-1).
 ///
@@ -624,6 +625,9 @@ impl<'d> Pmu<'d> {
         // The domain has to be running from the external converter before the
         // state machine is asked to switch it, or the switch never completes.
         switch_to_dcdc(&pmu);
+        // The rest of ESP-IDF's `pmu_init`: analogue settings the v3 dies need
+        // and the reset values do not provide.
+        apply_analog_defaults();
 
         // The RTC timer and the LP pads sit behind the LP bus clock, which
         // nothing switches on for them.
@@ -1778,6 +1782,50 @@ const LP_FIB_SEL_SWITCH: u32 = 0xef;
 const PMU_POWER_PD_HP_CPU_CNTL_OFFSET: usize = 0x218;
 /// `GPIO_PIN0` is at `0x74` in the HP GPIO block, one word per pad.
 const GPIO_PIN_BASE: usize = 0x74;
+/// `LP_SYS.HP_MEM_AUX_CTRL`/`LP_MEM_AUX_CTRL` bits `[2:0]`: the mode the memory
+/// macros run in (`MEM_AUX_*` in ESP-IDF's `lp_sys_ll.h`).
+const MEM_AUX_MODE_MASK: u32 = 0b111;
+/// The mode ESP-IDF selects on a v3 die, and the one the registers come out of
+/// reset without.
+const MEM_AUX_DEEPSLEEP: u32 = 0b100;
+
+/// The analogue settings ESP-IDF's `pmu_init` leaves behind on a v3 die.
+///
+/// None of them is a sleep feature as such, which is why they are easy to miss:
+/// one is the operating mode of the memory macros, the others trim the bias
+/// reference the regulators, the converters and the PVT comparison all share.
+fn apply_analog_defaults() {
+    if crate::efuse::chip_version().major() < 3 {
+        // Earlier dies have neither the modes nor the trims; ESP-IDF gates the
+        // same three writes on the same condition.
+        return;
+    }
+
+    // The memory macros' low-power mode. It reads 0 out of reset on this board
+    // (`0x2070`), and ESP-IDF sets it to `MEM_AUX_DEEPSLEEP` for both the HP
+    // and the LP memories once at boot and never touches it again — the mode is
+    // what the macros use while their domain is powered down in a sleep.
+    let lp_sys = unsafe { &*esp32p4_pac::LP_SYS::PTR };
+    lp_sys
+        .hp_mem_aux_ctrl
+        .modify_bits(|v| (v & !MEM_AUX_MODE_MASK) | MEM_AUX_DEEPSLEEP);
+    lp_sys
+        .lp_mem_aux_ctrl
+        .modify_bits(|v| (v & !MEM_AUX_MODE_MASK) | MEM_AUX_DEEPSLEEP);
+
+    // The 1.1 V bias reference the regulators, the PVT comparison and the
+    // converters are all measured against (`I2C_BIAS_DREG_1P1` and
+    // `..._PVT`). ESP-IDF writes the die's trimmed value right after
+    // `pmu_init`; leaving it at whatever the bootloader left makes the PVT loop
+    // measure against a reference this die was not trimmed for.
+    const BIAS_REFERENCE: u8 = 12;
+    regi2c::Register::new(regi2c::Block::BIAS, 0)
+        .field(7, 4)
+        .write(BIAS_REFERENCE);
+    regi2c::Register::new(regi2c::Block::BIAS, 1)
+        .field(3, 0)
+        .write(BIAS_REFERENCE);
+}
 
 /// Drops the force overrides the reset values put on the power domains.
 ///

@@ -2337,6 +2337,12 @@ assert!(cause.contains(Wakeup::TIMER0));
 
 几个已经确认过的硬件事实：
 
+- **`Pmu::init` 顺带写好 v3 的三处模拟缺省值**：内存宏的低功耗模式
+  （`LP_SYS.HP/LP_MEM_AUX_CTRL` 的 `[2:0]` = `MEM_AUX_DEEPSLEEP`）、eFuse 修剪的
+  1.1 V 偏置基准（`I2C_BIAS_DREG_1P1` / `..._PVT` = 12）和 MPLL 的 IR 校准电容
+  （`I2C_MPLL_IR_CAL_EXT_CAP` = 3，在 `Psram::init` 启动 MPLL 时写入）。这些没有 API，
+  但决定了睡眠与稳压器是否按这颗 die 的修剪值工作，所以睡眠相关的代码都要在
+  `Pmu::init` 之后跑。
 - **`LP_FAST_CLK` 默认来自 XTAL**（bootloader 的选择），`LP_SLOW_CLK` 默认是
   RC_SLOW（实测约 113.7 kHz）。RTC 定时器按 `LP_SLOW_CLK` 计数：100 ms 实测
   11370 个 tick，50 ms 的闹钟在 59.8 ms（轮询延迟内）命中。

@@ -18,6 +18,15 @@ pub(crate) const FREQUENCY_MHZ: u32 = 500;
 /// `DHREF` value used by ESP-IDF and esp-hal.
 const DHREF_VALUE: u8 = 3;
 
+/// Bit 5 of the calibration control register (`IR_CAL_RSTB` in ESP-IDF's
+/// names).
+const IR_CAL_RSTB_CAL: u8 = 1 << 5;
+/// Bits `[1:0]` of the same register: the calibration capacitor
+/// (`I2C_MPLL_IR_CAL_EXT_CAP`).
+const IR_CAL_EXT_CAP_MASK: u8 = 0b11;
+/// The value ESP-IDF selects for it on a v3 die.
+const IR_CAL_EXT_CAP_V3: u8 = 0x3;
+
 /// `MPLL_DIV` layout: `div << 3 | ref_div`.
 const fn div_value(div: u8, ref_div: u8) -> u8 {
     (div << 3) | ref_div
@@ -41,12 +50,18 @@ pub(crate) fn enable() {
 
     mpll::DHREF.write(DHREF_VALUE);
 
-    // Restart the calibration state machine. Only the reset bit is touched:
-    // the same register holds the calibration-capacitor trim, which a plain
-    // byte write would clear.
-    let rstb = mpll::IR_CAL_RSTB.read();
-    mpll::IR_CAL_RSTB.write(rstb & !(1 << 5));
-    mpll::IR_CAL_RSTB.write(rstb | (1 << 5));
+    // Restart the calibration state machine. The reset bit shares its register
+    // with the calibration-capacitor trim, which a plain byte write would
+    // clear — and which this driver never set: ESP-IDF selects this die's value
+    // in `pmu_init` (`I2C_MPLL_IR_CAL_EXT_CAP`), and without it the loop
+    // calibrates against the wrong capacitance.
+    let mut rstb = mpll::IR_CAL_RSTB.read();
+    if crate::efuse::chip_version().major() >= 3 {
+        rstb = (rstb & !IR_CAL_EXT_CAP_MASK) | IR_CAL_EXT_CAP_V3;
+        mpll::IR_CAL_RSTB.write(rstb);
+    }
+    mpll::IR_CAL_RSTB.write(rstb & !IR_CAL_RSTB_CAL);
+    mpll::IR_CAL_RSTB.write(rstb | IR_CAL_RSTB_CAL);
 
     // 500 MHz / 20 MHz - 1 = 24.
     let div = (FREQUENCY_MHZ / 20) as u8 - 1;

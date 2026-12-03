@@ -62,7 +62,7 @@
 |--------|------|----------------|
 | — | 独立模块 | `PAU`（REGDMA 备份恢复、深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
-**四条已闭合的结论**
+**五条已闭合的结论**
 
 - **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
   逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
@@ -82,6 +82,19 @@
   `HP_SYS_LP_WDT_RESET` → `ResetReason::CoreRwdg`）；不留域时同一配置睡到 3 s 被
   `Wakeup::TIMER0` 叫醒。深睡兜底现在是“arm 看门狗 + `with_lp_peripherals()`”，
   `TIMER0` 仍可并用。
+- **rev3 的模拟初始化已按 IDF `pmu_init` 补全**（三处，均为 `Pmu::init` 之外的静默缺口）。
+  ①`LP_SYS.HP_MEM_AUX_CTRL` / `LP_MEM_AUX_CTRL` 的 `[2:0]`：复位是 0，IDF 在 v3 上写
+  `MEM_AUX_DEEPSLEEP`(4) 并从此不再改，现在 `Pmu::init` 写同样值（板上读回 `0x2074`）。
+  ②`I2C_BIAS_DREG_1P1` / `..._PVT` = 12（eFuse 修剪的 1.1 V 偏置基准）：以前只在
+  `Pvt::engage` 里写，现在提到 `Pmu::init`，不启用 PVT 的程序也拿到正确基准。
+  ③`I2C_MPLL_IR_CAL_EXT_CAP` = 3（MPLL 的 IR 校准电容）：以前完全没写，而 `mpll::enable`
+  为了保住这个 trim 只做读改写的位操作，等于一直用 0 校准；现在在重启校准状态机前写入。
+  **`PMU_RF_PWC.MSPI_PHY_XPD` 核对后不是缺口**：它是 MPLL 的供电开关（IDF 的
+  `clk_ll_mpll_enable/disable` 成对操作），我们在 PSRAM/MPLL 路径里已经置位，
+  不需要 MPLL 的程序也不该为它多耗电；板上读到的 0 正是这个原因。
+  验证：`psram` 示例跑到 blink 循环（PSRAM 初始化与两次分配断言通过）、`light_sleep`
+  25+ 轮 `0x2000`、`deep_sleep` 唤醒后 `SLP_WAKEUP_STATUS0 = 0x2000`、`pvt_dbias`
+  仍稳定在 27 / 24。
 - **PVT 自动 DBIAS 之前“收敛不了”，是我们把它的时钟分频写错了**（示例 `pvt_dbias`）。环路调的是
   内部 HP 稳压器的偏置（`HP_ACTIVE_HP_REGULATOR0` 的 `DBIAS`），把 `DIG_REGULATOR0_DBIAS_SEL`
   清 0 就是把偏置交给它。此前实测“环路把 `HP_DBIAS_VOL` 从 24 爬到 31 卡死”，根因在
