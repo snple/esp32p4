@@ -476,6 +476,12 @@ impl Keep {
     pub const fn bits(self) -> u32 {
         self.0
     }
+
+    /// Builds a set from a bitmap, dropping bits that name no domain.
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
 }
 
 /// How to enter deep sleep.
@@ -1143,8 +1149,10 @@ impl<'d> Pmu<'d> {
             if !keep.contains(Keep::PD_HP_CPU) {
                 bits |= HP_SLEEP_PD_CPU_PD_EN;
             }
-            // The converter only has work to do while a domain it feeds is up.
-            if keep.intersects(Keep::HP) {
+            // The converter is switched off only when nothing it feeds stays
+            // up: `..._PD_EN` means "power it down", so a kept domain must
+            // leave this bit clear.
+            if !keep.intersects(Keep::HP) {
                 bits |= pmu::HpSleepDigPower::HP_SLEEP_DCDC_SWITCH_PD_EN;
             }
             pmu.hp_sleep_dig_power.write_bits(bits);
