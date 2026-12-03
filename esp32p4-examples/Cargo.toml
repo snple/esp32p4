@@ -269,6 +269,11 @@ path = "src/aes.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "sha"
+path = "src/sha.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "dma_mem2mem"
 path = "src/dma_mem2mem.rs"
 required-features = ["defmt"]

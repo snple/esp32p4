@@ -215,6 +215,7 @@ pub mod reset;
 pub mod rmt;
 pub mod rng;
 pub mod sdhost;
+pub mod sha;
 pub mod spi;
 pub mod spin;
 pub mod startup;

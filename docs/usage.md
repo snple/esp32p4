@@ -77,6 +77,7 @@ USB、网络、DMA、PWM 和定时器。
 | `pd_top_sleep` | `PD_TOP` 下电的浅睡（三组保留清单逐一实测）：RTC 看门狗留在跑 + LP SRAM 轮次记录，睡死能被下一次启动认出来并跳过；结论见「寄存器保留」一节 |
 | `rng` | TRNG：`LP_TRNG` 取 4096 个字（1 µs 一个），做每 bit 平衡、每半字节分布、相邻重复与采样计数四项检查，之后每秒打印一个随机数 |
 | `aes` | AES 加速器：FIPS-197 单块、SP 800-38A 的 ECB/CBC/CFB128/OFB/CTR（128/256 位密钥）共 14 项对上 `openssl` 生成的期望值，再量 1000 块的吞吐 |
+| `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
@@ -2678,6 +2679,53 @@ ECB/CBC/CFB128/OFB/CTR（128 位密钥）与 ECB/CBC/CTR（256 位密钥）、�
 1000 块（16 KB）ECB 3654 µs、CTR 3675 µs，合 **4.4 MB/s**：每块的固定成本是两组
 `TEXT_IN/TEXT_OUT` 寄存器搬运加一次触发与轮询，块模式本身几乎不占时间（ECB 与 CTR 相差
 不到 1%）。
+
+## SHA 哈希加速器
+
+[`sha::Sha`](../esp32p4-hal/src/sha.rs) 用 SHA 块的 **Typical SHA 模式**：每写满一个
+512/1024 位的信息块就触发一次，链值留在 `H_MEM` 里给下一块用。
+
+```rust
+let sha = Sha::init(dp.SHA, &dp.HP_SYS_CLKRST);
+let mut digest = [0u8; MAX_DIGEST_BYTES];
+// 一次算完：自动做 FIPS 180-4 填充，返回 digest_bytes() 长的那一段
+let d = sha.digest(Hash::Sha256, b"abc", &mut digest);
+
+// 增量：尾部缓冲由驱动管，调用者看不到填充
+let mut hasher = sha.hasher(Hash::Sha512);
+hasher.update(b"first half");
+hasher.update(b"second half");
+let d = hasher.finish(&mut digest);
+
+// 原始步骤：自己填充的调用者（HMAC 之类）用这两个
+sha.block(Hash::Sha256, &padded_block, /* first = */ true);
+sha.finish(Hash::Sha256, &mut digest);
+```
+
+- **七种模式**：SHA-1、SHA-224、SHA-256、SHA-384、SHA-512、SHA-512/224、SHA-512/256。
+  SHA-512/*t* 没做：它要先用 mode 7 现算初始哈希，眼下没有用例。
+- **字节序是唯一容易错的地方**：`M_MEM` 与 `H_MEM` 都是按字节排的，读回来的状态字
+  与 FIPS 180-4 印的数字正好字节倒序（实测 `"abc"` 的 SHA-256 在 `H_MEM0` 里是
+  `bf1678ba`，即 `ba7816bf` 反转）。所以驱动两端都用 `from_le_bytes`/`to_le_bytes`。
+  IDF 在本芯片上也是这么做的——`HAL_SWAP32` 只存在于 ESP32 那一份 `sha_ll.h`。
+- **SHA-512 的 64 位字由硬件拆半**：高 32 位进偶数号 `M_MEM`，低 32 位进奇数号，所以
+  128 字节整块拷贝进去、64 字节整块读出来对七种模式都成立。
+- **`init` 的复位序列有讲究**：先把 `RST_EN_SHA` 置 1 再清 0，然后还要清 `CRYPTO`、
+  `DS`、`HMAC`、`ECDSA` 的复位——手册明说这几位置 1 会把 SHA 一起按住。
+- **一次只能算一条消息**：链值在 `H_MEM` 里，第二个 `Hasher`（或中途调 `digest`）会
+  把它冲掉。硬件支持存/取 `H_MEM` 做 interleave，本驱动不暴露。
+- **等完成就是轮询 `BUSY` 回 0**，与 IDF 的 `sha_hal_hash_block` 一样（写完块 → 触发 →
+  等 idle）；没有额外握手。
+
+实测（`sha` 示例，31 项全过，期望值由主机 `hashlib`/OpenSSL 生成）：`"abc"` 与空串七种
+模式全对；1000 字节消息七种全对；64 字节块与 128 字节块两侧的填充边界
+（55/56/63/64/65、111/112/127/128/129）全对；同一条 1000 字节消息按 1/3/7/64/129 字节
+切片喂 `Hasher`，结果与一次算完全一致。块版本 `0x20240823`。
+
+吞吐（16 KB，`SYSTIMER` 计时）：启动时钟 100 MHz 下 SHA-256 2411 µs、SHA-512 2116 µs
+（6.7 / 7.7 MB/s）；把 CPU 提到 400 MHz 后 1421 / 1224 µs（11.5 / 13.3 MB/s）。块的时钟
+跟着 CPU 走，但每块的固定开销（16/32 次寄存器写 + 轮询）占比很大，所以只快了 1.7 倍而
+不是 4 倍。
 
 ## 模拟电压比较器（ANACOM）
 

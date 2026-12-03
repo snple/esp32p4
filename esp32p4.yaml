@@ -54532,22 +54532,22 @@ peripherals:
             description: Dma-sha block number.
       - name: START
         offset: 0x10
-        access: ro
+        access: wo
         description: Typical SHA configuration register 0.
         fields:
           - name: START
-            bits: 31:1
-            access: ro
-            description: Reserved.
+            bits: 0
+            access: wo
+            description: Write one to start a typical-SHA transform from the fixed initial hash.
       - name: CONTINUE
         offset: 0x14
-        access: ro
+        access: wo
         description: Typical SHA configuration register 1.
         fields:
           - name: CONTINUE
-            bits: 31:1
-            access: ro
-            description: Reserved.
+            bits: 0
+            access: wo
+            description: Write one to continue a typical-SHA transform from the hash in H_MEM.
       - name: BUSY
         offset: 0x18
         access: ro

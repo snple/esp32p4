@@ -509,9 +509,9 @@ impl DmaBlockNum {
 ///
 /// ## Fields
 ///
-/// - **START** `[31:1]` (RO)
+/// - **START** `[0]` (WO)
 ///
-///   Reserved.
+///   Write one to start a typical-SHA transform from the fixed initial hash.
 #[repr(transparent)]
 pub struct Start {
     value: crate::common::VolatileCell<u32>,
@@ -530,20 +530,21 @@ impl Start {
 
     /// **START**
     ///
-    /// Reserved.
+    /// Write one to start a typical-SHA transform from the fixed initial hash.
     ///
-    /// Bits `[31:1]`, mask `0xfffffffe`
-    pub const START_OFFSET: u32 = 1;
-    pub const START_MASK: u32 = 0xfffffffe;
+    /// Bits `[0:0]`, mask `0x00000001`
+    pub const START_OFFSET: u32 = 0;
+    pub const START_MASK: u32 = 0x00000001;
+    pub const START: u32 = 1 << 0;
 
     // ======== Field Accessors ========
 
-    /// **START** `[31:1]` (RO)
+    /// Trigger **START** (WO)
     ///
-    /// Reserved.
+    /// Write one to start a typical-SHA transform from the fixed initial hash.
     #[inline(always)]
-    pub fn start(&self) -> u32 {
-        (self.value.read_bits() & Self::START_MASK) >> Self::START_OFFSET
+    pub fn trigger_start(&self) {
+        self.value.write_bits(Self::START_MASK);
     }
 }
 
@@ -569,12 +570,18 @@ impl StartVal {
         self.bits
     }
 
-    /// Read **START** `[31:1]`
+    /// Set **START** `[0:0]`
     ///
-    /// Reserved.
+    /// Write one to start a typical-SHA transform from the fixed initial hash.
     #[inline(always)]
-    pub const fn start(&self) -> u32 {
-        (self.bits & Start::START_MASK) >> Start::START_OFFSET
+    pub const fn with_start(self, value: bool) -> Self {
+        Self {
+            bits: if value {
+                self.bits | Start::START_MASK
+            } else {
+                self.bits & !Start::START_MASK
+            },
+        }
     }
 }
 
@@ -585,10 +592,10 @@ impl Default for StartVal {
 }
 
 impl Start {
-    /// Read the register into a value struct
+    /// Write a value struct to the register
     #[inline(always)]
-    pub fn read_val(&self) -> StartVal {
-        StartVal::from_bits(self.value.read_bits())
+    pub fn write_val(&self, val: StartVal) {
+        self.value.write_bits(val.bits())
     }
 }
 
@@ -600,9 +607,9 @@ impl Start {
 ///
 /// ## Fields
 ///
-/// - **CONTINUE** `[31:1]` (RO)
+/// - **CONTINUE** `[0]` (WO)
 ///
-///   Reserved.
+///   Write one to continue a typical-SHA transform from the hash in H_MEM.
 #[repr(transparent)]
 pub struct Continue {
     value: crate::common::VolatileCell<u32>,
@@ -621,20 +628,21 @@ impl Continue {
 
     /// **CONTINUE**
     ///
-    /// Reserved.
+    /// Write one to continue a typical-SHA transform from the hash in H_MEM.
     ///
-    /// Bits `[31:1]`, mask `0xfffffffe`
-    pub const CONTINUE_OFFSET: u32 = 1;
-    pub const CONTINUE_MASK: u32 = 0xfffffffe;
+    /// Bits `[0:0]`, mask `0x00000001`
+    pub const CONTINUE_OFFSET: u32 = 0;
+    pub const CONTINUE_MASK: u32 = 0x00000001;
+    pub const CONTINUE: u32 = 1 << 0;
 
     // ======== Field Accessors ========
 
-    /// **CONTINUE** `[31:1]` (RO)
+    /// Trigger **CONTINUE** (WO)
     ///
-    /// Reserved.
+    /// Write one to continue a typical-SHA transform from the hash in H_MEM.
     #[inline(always)]
-    pub fn r#continue(&self) -> u32 {
-        (self.value.read_bits() & Self::CONTINUE_MASK) >> Self::CONTINUE_OFFSET
+    pub fn trigger_continue_(&self) {
+        self.value.write_bits(Self::CONTINUE_MASK);
     }
 }
 
@@ -660,12 +668,18 @@ impl ContinueVal {
         self.bits
     }
 
-    /// Read **CONTINUE** `[31:1]`
+    /// Set **CONTINUE** `[0:0]`
     ///
-    /// Reserved.
+    /// Write one to continue a typical-SHA transform from the hash in H_MEM.
     #[inline(always)]
-    pub const fn r#continue(&self) -> u32 {
-        (self.bits & Continue::CONTINUE_MASK) >> Continue::CONTINUE_OFFSET
+    pub const fn with_continue_(self, value: bool) -> Self {
+        Self {
+            bits: if value {
+                self.bits | Continue::CONTINUE_MASK
+            } else {
+                self.bits & !Continue::CONTINUE_MASK
+            },
+        }
     }
 }
 
@@ -676,10 +690,10 @@ impl Default for ContinueVal {
 }
 
 impl Continue {
-    /// Read the register into a value struct
+    /// Write a value struct to the register
     #[inline(always)]
-    pub fn read_val(&self) -> ContinueVal {
-        ContinueVal::from_bits(self.value.read_bits())
+    pub fn write_val(&self, val: ContinueVal) {
+        self.value.write_bits(val.bits())
     }
 }
 
