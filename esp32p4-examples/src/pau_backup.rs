@@ -57,7 +57,7 @@ use esp32p4_hal::usb_serial_jtag::UsbSerialJtag;
 
 /// Descriptors and their buffers live here. For a sleep this has to be memory
 /// the sleep keeps; for a software transfer any RAM will do.
-static mut SCRATCH: [u32; 64] = [0; 64];
+static mut SCRATCH: [u32; 1280] = [0; 1280];
 
 /// `MCPWM0` is a peripheral no other part of this program uses, and its
 /// registers come back reset when `PD_TOP` goes down — which makes them a

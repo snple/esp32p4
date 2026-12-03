@@ -2556,10 +2556,11 @@ let cause = pmu.light_sleep_retaining(Wakeup::TIMER0, LightSleep::new(), &mut re
 - 描述符与缓冲区要先 `cache::writeback`（DMA 看不见 L1 D-cache），触发完 `invalidate`；
   `Retention` 的 `backup()`/`restore()` 和睡眠路径都替你做。
 
-**`PD_TOP` 断电还不行**：机制通了，但那份清单必须覆盖 cache 配置与失效序列、flash
-控制器时序、`HP_SYS` 与两个中断矩阵、pads，否则唤醒后第一条取指就没了；此外 USB
-Serial/JTAG 控制台也在 `PD_TOP` 里，唤醒后要重新初始化。IDF 的完整清单在
-`components/esp_sleep/port/esp32p4/system_periph_retention.c`，见路线图 2.1 的 P2 项。
+**`PD_TOP` 断电还不行**：机制通了，但把 IDF 那套清单（`pau::retain_system()`：cache、
+flash 控制器、`HP_SYS`、两个中断矩阵、pads）交给一次 200 ms 的浅睡之后，芯片**没有回来**
+——USB 设备还在总线上，CDC 与 JTAG 都不应答，只能 BOOT+RST。浅睡里 RTC 看门狗默认是暂停的，
+所以没人自救。路线图 2.1 的 P2 项记了可疑顺序与下一次实验要做的两件事（留着看门狗、在
+LP SRAM 记轮次）。**在它被 bisect 清楚之前，不要在应用里打开 `HP_SLEEP_PD_TOP_PD_EN`。**
 
 ### PVT 自动偏置（DBIAS）
 

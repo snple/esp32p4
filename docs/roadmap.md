@@ -60,7 +60,7 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | **机制已打通、域下电未做**。`pau` 模块（描述符、软件触发、状态机交接）已实现并在板上验证：`pau_backup` 的手动备份/恢复、以及交给 PMU 后"入睡时自动备份、唤醒时自动恢复"都对。真正把 `PD_TOP` 断掉还差**系统级保留清单**：域回来是复位的，清单里必须带上 cache 配置与失效序列、flash 控制器时序、HP_SYS 与两个中断矩阵、pads，否则唤醒后第一条取指就没了。IDF 的清单在 `components/esp_sleep/port/esp32p4/system_periph_retention.c`（cache/intmtx/hp_sys/iomux/spi_mem/uart 六组），照抄进 `Retention` 即可；另需唤醒后重新初始化 USB Serial/JTAG 控制台（它在 `PD_TOP` 里）。没有这份清单就**不要**打开 `HP_SLEEP_PD_TOP_PD_EN` |
+| P2 | `PD_TOP` 关电的浅睡（TRM Light-sleep2） | 机制已通、**第一次下电尝试失败**。`pau` 模块与 `pau_backup` 验证了描述符与两条触发路径；`pau::retain_system()` 按 IDF 的清单填好了 cache、flash 控制器、`HP_SYS`、两个中断矩阵与 pads。但把它交给 `HP_SLEEP_PD_TOP_PD_EN` 的一次 200 ms 浅睡**没有回来**：USB 设备还在总线上，但 CDC 与 JTAG 都不应答（`espflash` 卡在 Connecting、`probe-rs read` 超时），浅睡里 RTC 看门狗是暂停的所以无人自救，只能 BOOT+RST。**下一步是逐组 bisect**，可疑顺序：①cache 的 `wait` 节点（`CACHE_SYNC_CTRL == DONE`）——若 sync 引擎在域上电时不跑，恢复会永远等在这里，状态机走不完；②L2 sync 复位脉冲、`SPI_MEM_C_TIMING_CALI` 的 write 节点、以及 312 字的 GPIO func 区间（计数错一个就会写到块外）。**实验前先做两件事**：把 RTC 看门狗留着跑（不 `pause_watchdog`），卡住时自己复位并留下原因；入睡前在 LP SRAM 写轮次计数，下一次启动就能分清“没醒”还是“醒了但死在恢复路上”。 |
 | — | 独立模块 | `LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
 **六条已闭合的结论**

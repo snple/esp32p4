@@ -337,6 +337,90 @@ impl<'a> Retention<'a> {
     }
 }
 
+/// Adds the entries a `PD_TOP` power-down is expected to need.
+///
+/// **Not verified yet**: handing this list (plus the program's own registers) to
+/// a sleep that switches `PD_TOP` off was tried once and the chip did not come
+/// back — no console, no debug unit, only a BOOT+RST got it back. The list is
+/// kept as the starting point for the bisection the roadmap describes, not as
+/// something to switch a domain off with.
+///
+/// The domain comes back reset, so the list has to cover everything the core
+/// touches before it can reach the code that would fix anything up:
+///
+/// - the **cache configuration** (which caches are on, their sizes and ways) and
+///   an invalidate of the L1, because what was in it is gone;
+/// - the **flash controller** on both MSPI instances — its timing is what makes
+///   an instruction fetch work at all;
+/// - the **HP system** registers and both **interrupt matrices**;
+/// - the **pads**: IO_MUX, the MSPI pins, the GPIO output/enable/status/func
+///   words.
+///
+/// The ranges and the two bitmaps are ESP-IDF's (`system_periph_retention.c`),
+/// including its careful choice to skip the MMU item registers — writing those
+/// back would undo the mapping the wake needs.
+///
+/// This is the *minimum*; a program that had another peripheral configured adds
+/// its registers itself, and one whose console is the USB Serial/JTAG has to
+/// initialise that console again after the wake (it lives in the domain that
+/// just went down).
+///
+/// The four ranges that end at a register rather than at a length are written as
+/// `base` plus the count ESP-IDF computes from the register map: interrupt
+/// matrix 139 words, HP system 101, IO_MUX 56, GPIO pins 57, GPIO function
+/// selects 312.
+pub fn retain_system(retention: &mut Retention<'_>) {
+    // Interrupt matrices: core 0 and core 1, in full.
+    retention.continuous(0x500d_6000, 139);
+    retention.continuous(0x500d_6800, 139);
+
+    // Cache. The maps select the control words of each cache — which caches are
+    // enabled, their size, their way width — plus the access-fail interrupt
+    // enables, and leave the tag/data arrays to the invalidate below.
+    retention.addr_map(0x3ff1_0000, [0x7, 0, 0x0c00_0000, 0], 5);
+    retention.addr_map(0x3ff1_0270, [0xc000_000f, 0, 0, 0], 6);
+    // Invalidate the L1: address 0, size 0 and the map say "everything", and
+    // the sync engine needs a moment to finish.
+    retention.write(0x3ff1_00a0, 0, u32::MAX);
+    retention.write(0x3ff1_00a4, 0, 0x0fff_ffff);
+    retention.write(0x3ff1_009c, CACHE_MAP_L1, 0x3f);
+    retention.write(0x3ff1_0098, 0, 0xf << 5);
+    retention.write(0x3ff1_0098, 1, 1);
+    retention.wait(0x3ff1_0098, 1 << 4, 1 << 4);
+    // The L2's sync engine has its own reset, which has to be pulsed.
+    retention.write(0x3ff1_03ac, 1 << 5, 1 << 5);
+    retention.write(0x3ff1_03ac, 0, 1 << 5);
+
+    // HP system registers.
+    retention.continuous(0x500e_5000, 101);
+
+    // Pads: IO_MUX, the MSPI pins, then the GPIO words that carry the output,
+    // enable and status of every pad, the pad configuration and the matrix.
+    retention.continuous(0x500e_1000, 56);
+    retention.continuous(0x500e_1204, 27);
+    retention.addr_map(0x500e_0004, [0x0009_0489, 0, 0, 0], 6);
+    retention.addr_map(0x500e_064c, [0x1, 0x006f_a000, 0, 0], 9);
+    retention.continuous(0x500e_0074, 57);
+    retention.continuous(0x500e_015c, 312);
+
+    // Flash controllers: everything up to the timing registers, then the two
+    // timing words of each instance, then the "apply" strobe.
+    retention.continuous(0x5008_d000, 42);
+    retention.continuous(0x5008_d0c0, 6);
+    retention.continuous(0x5008_d180, 1);
+    retention.continuous(0x5008_c000, 55);
+    retention.continuous(0x5008_c100, 41);
+    retention.continuous(0x5008_c200, 1);
+    retention.continuous(0x5008_c384, 2);
+    retention.write(0x5008_c180, SPI_MEM_TIMING_CALI_UPDATE, SPI_MEM_TIMING_CALI_UPDATE);
+}
+
+/// `CACHE_MAP_L1_CACHE_MASK`: the two L1 instruction caches and the L1 data
+/// cache (ROM `cache.h`).
+const CACHE_MAP_L1: u32 = 0x13;
+/// `SPI_MEM_C_TIMING_CALI_UPDATE`: re-applies the timing words just restored.
+const SPI_MEM_TIMING_CALI_UPDATE: u32 = 1 << 4;
+
 /// Turns the block's clock on and takes it out of reset.
 ///
 /// Both transfers and the state machine's own use of the list need it; the PMU
