@@ -225,7 +225,9 @@ impl Wakeup {
     pub const HP_GPIO: Self = Self(1 << 2);
     /// USB.
     pub const USB: Self = Self(1 << 3);
-    /// HP UART 4.
+    /// HP UART 4, for light sleep only: the peripheral is in `PD_TOP`, which a
+    /// deep sleep switches off. Arm the edge counter with
+    /// [`Uart4::set_wakeup_edges`](crate::uart::Uart4::set_wakeup_edges).
     pub const HP_UART4: Self = Self(1 << 4);
     /// HP UART 3.
     pub const HP_UART3: Self = Self(1 << 5);

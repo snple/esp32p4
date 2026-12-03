@@ -671,6 +671,44 @@ macro_rules! impl_uart {
                 self.sync();
             }
 
+            /// Arms the UART's light-sleep wake-up: once the receiver has seen
+            /// `edges` rising edges on RX, the peripheral asks the PMU to wake
+            /// the chip.
+            ///
+            /// Pair it with [`Wakeup::HP_UART`](crate::pmu::Wakeup) for this
+            /// instance in the [`LightSleep`](crate::pmu::LightSleep) mask; the
+            /// sleep state machine's own UART wake-up enable is part of the
+            /// driver's presets. The counter starts at six edges — the
+            /// peripheral's offset — and the pad's sleep clock is switched on
+            /// here, which is what lets the counter run while the rest of the
+            /// block is gated.
+            ///
+            /// **Light sleep only.** The UART lives in `PD_TOP`, which a deep
+            /// sleep switches off; ESP-IDF marks the same wake source
+            /// "light sleep only" for that reason.
+            ///
+            /// # Panics
+            ///
+            /// Panics when `edges` is below 6.
+            pub fn set_wakeup_edges(&self, edges: u32) {
+                assert!(edges >= 6, "the wake-up counter starts at six edges");
+                let r = self.regs();
+                r.sleep_conf2.modify_bits(|v| {
+                    (v & !esp32p4_pac::$mod::SleepConf2::ACTIVE_THRESHOLD_MASK)
+                        | ((edges - 6) << esp32p4_pac::$mod::SleepConf2::ACTIVE_THRESHOLD_OFFSET)
+                });
+                // Each instance has its own pad clock gate, numbered downwards
+                // from UART0 (`HP_PAD_UART0_SLP_CLK_EN` is bit 9).
+                let gate = 1 << (9 - Self::NUM);
+                // SAFETY: the always-on clock block is shared, and this only
+                // touches one field of it.
+                unsafe {
+                    (&*esp32p4_pac::LP_AON_CLKRST::PTR)
+                        .lp_aonclkrst_hp_clk_ctrl
+                        .modify_bits(|v| v | gate);
+                }
+            }
+
             /// Connects the transmitter to the receiver inside the peripheral.
             pub fn set_loopback(&self, enabled: bool) {
                 let r = self.regs();
