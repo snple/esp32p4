@@ -261,11 +261,14 @@ fn arm_rtc_watchdog(ticks: u32) {
         wdt.wprotect.write_bits(0x50d8_3aa1);
         wdt.date
             .modify_bits(|v| v | esp32p4_hal::pac::lp_wdt::Date::CLK_EN);
-        // Stage 0 resets the whole system (`RTC_WDT_STG0` = 4); `PAUSE_IN_SLP`
+        // Stage 0 resets the whole system: `3` in this encoding (`4` is
+        // `RESET_RTC`, which leaves the HP core where it is). `PAUSE_IN_SLP`
         // (bit 9) stays clear so the counter keeps going through the sleep.
         wdt.config0
-            .write_bits((1 << 31) | (4 << 28) | (1 << 13) | (1 << 11) | (1 << 10));
-        wdt.config1.write_bits(ticks);
+            .write_bits((1 << 31) | (3 << 28) | (3 << 13) | (1 << 11) | (1 << 10));
+        // The hold value counts at 1/2^(1 + `EFUSE_WDT_DELAY_SEL`) of the slow clock
+        // (TRM: `startup_timeout = value * 2^(sel+1)`; this die has sel = 0).
+        wdt.config1.write_bits(ticks >> 1);
         wdt.wprotect.write_bits(0);
         wdt.int_clr.write_bits(u32::MAX);
         wdt.feed.write_bits(esp32p4_hal::pac::lp_wdt::Feed::FEED);

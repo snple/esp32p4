@@ -447,10 +447,13 @@ pub struct DeepSleep {
     /// It only helps if the watchdog is armed before the call, and the
     /// watchdog's own "pause in sleep" bit has to be clear as well.
     ///
-    /// **It has not been seen to work yet**: three deep sleeps that armed the
-    /// RTC watchdog and then had no wake source of their own stayed down until
-    /// the host reset the chip over USB. Treat a deep sleep as unrecoverable
-    /// until the roadmap's `pmu` note is closed.
+    /// **It has never been seen to work on this board**: deep sleeps that armed
+    /// the RTC watchdog and then had no wake source of their own stayed down
+    /// until the host reset the chip over USB — even after the two programming
+    /// mistakes in the usual sequence were fixed (stage 0 must be
+    /// `RESET_SYSTEM` = 3, not 4 = `RESET_RTC`, and the hold value is scaled by
+    /// `2^(1 + EFUSE_WDT_DELAY_SEL)`). Use [`Pmu::wakeup_timer`] as the escape
+    /// hatch for a deep sleep instead; a timer wake is verified.
     pub keep_watchdog_running: bool,
     /// Leave the HP power domains powered through the sleep.
     ///
