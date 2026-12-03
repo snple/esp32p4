@@ -78,6 +78,7 @@ USB、网络、DMA、PWM 和定时器。
 | `rng` | TRNG：`LP_TRNG` 取 4096 个字（1 µs 一个），做每 bit 平衡、每半字节分布、相邻重复与采样计数四项检查，之后每秒打印一个随机数 |
 | `aes` | AES 加速器：FIPS-197 单块、SP 800-38A 的 ECB/CBC/CFB128/OFB/CTR（128/256 位密钥）共 14 项对上 `openssl` 生成的期望值，再量 1000 块的吞吐 |
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
+| `flash` | Flash 读写：擦除、300 字节跨页写、整 4 KiB 扇区写、读回比对、再擦除回 `0xFF`，并用主机侧 `espflash read-flash` 复核同一份数据 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
@@ -3383,33 +3384,48 @@ lp.load_elf(include_bytes!("../my-lp.elf"))?;  // 复制 SHF_ALLOC 段
 
 `LpCore::load` 也接受已经拍平的二进制，二者选一即可。库本身不含任何预编译固件。
 
-## MSPI 与 flash 写（未打通）
+## Flash 读写（`SPI1` + ROM 的 flash 例程）
 
-运行时读写 flash 在本仓库还**没有**驱动，但边界已经量清楚，下一次不必重走：
+[`flash::Flash`](../esp32p4-hal/src/flash.rs) 提供运行时的读、擦、写：
 
-- **原生 `FLASH_*` 操作只有三个能用**：`SPI_MEM_CMD.FLASH_RDID`（返回 `c8 40 19`，32 MiB
-  GigaDevice）、`FLASH_RDSR`（状态在 `W0` 的最低字节）、`FLASH_SE`（扇区擦除，13–18 ms，
-  用 `espflash read-flash` 从主机侧确认整扇区变 `0xFF`）。
-- **数据相完全不通**：用户模式读（`USR`/`USER`/`USER2` + `USR_MISO`）、原生 `FLASH_READ`、
-  带 dummy 周期的变体、`SPI_MEM_CTRL.DATA_IE_ALWAYS_ON`，拿回来的都是与时钟分频和采样沿
-  无关的固定花样（`0x55`、`f5 d5 75`）；而同一时刻 `FLASH_RDID` 能读回正确字节，说明片选、
-  时钟、命令相都没问题。
-- **`FLASH_PP` 一个字节也写不进**：触发成功、`WEL` 置位后不被清除（说明编程根本没执行），
-  主机侧 dump 扇区只有擦除生效。`W0..W15` 的填充、`MOSI_DLEN`、`FLASH_PE` 标志都试过。
-- **原生操作只有 24 位地址**：32 MiB 的芯片上 `0x1FFF000` 会绕回 `0xFFF000`（擦除确实落在了
-  绕回后的地址上），所以现在能用的只有 16 MiB 以下。
-- **用户模式的命令相是好的**：用用户模式发 `0x06`/`0x04`（WREN/WRDI）能让 `RDSR` 的 `WEL`
-  位跟着置位、清零——坏的是数据相，不是命令相。
-- **下一步**要么把 MSPI 的数据相（`DIN`/`DQS`/缓冲区的取数路径）弄清楚，要么直接用 ROM 的
-  flash 例程（`esp_rom_spiflash_*`，bootloader 已经把 legacy 结构准备好了）。
+```rust
+let flash = Flash::init(dp.SPI1);       // 只读回 bootloader 探测到的信息，不配置寄存器
+flash.info();                            // id / chip_size / block / sector / page / status_mask
+flash.erase_sector(0xFFF000);            // 4 KiB 扇区
+flash.write(0xFFF000, &data);            // 不擦除；可以跨页
+flash.read(0xFFF000, &mut buffer);       // 走芯片，不依赖 MMU 映射
+```
 
-### `cache::suspend` 只停 L2
+- **底层用的是 ROM 里的 flash 驱动**（`esp_rom_spiflash_erase_sector/write/read/wait_idle`），
+  也就是 2nd-stage bootloader 自己用的那一套，以及 IDF 打开 `CONFIG_SPI_FLASH_ROM_IMPL`
+  时用的那一套。bootloader 已经填好 ROM 的 `rom_spiflash_legacy_data`（`0x4FFF_BFE8`
+  指向它），`Flash::init` 只做校验：指针非空、`device_id` 合理、扇区是 4 KiB。
+- **每次操作都停 L2 cache 并从 RAM 执行**（`cache::suspend` + `#[ramfunc]`），因为 flash 与
+  cache 共用 pads。数据经 64 字节的栈缓冲区中转，所以调用者可以传 `include_bytes!` 或任何
+  落在 flash 里的切片。
+- **只能寻址前 16 MiB**：ROM 的命令是 24 位地址，实测在这颗 32 MiB 的芯片上 `0x1FFF000`
+  会绕回 `0xFFF000`。所以驱动对越过 16 MiB 的范围直接 assert，而不是悄悄写错地方；IDF 自
+  己的驱动在这一段会换成 4 字节地址的命令（`0x12`/`0x21`/`0x13`），本驱动没做。
+- **不做的事**：分区表、写保护位的清除、OTA、加密、擦除中途的 suspend/resume。
 
-以前这对方程把 L1 I/D 与 L2 全停掉，**在 `esp32p4-eco7-20260109` 的 ROM 上会在
-`Cache_Disable_L1_CORE0_ICache` 里卡死**（实测：`probe-rs read` 读到阶段标记停在"刚进
-suspend"，只能复位）。现在只停 L2——flash 与 PSRAM 都走 L2，这正是 IDF 应用侧
-`esp_cache_suspend_ext_mem_cache` 的做法。停掉期间代码必须从 RAM 跑（`#[ramfunc]`），
-方括号里的寄存器访问都是 `#[inline(always)]` 才会一起进 RAM。
+实测（`flash` 示例，扇区 `0xFFF000`）：擦除后整扇区 `0xFF`；300 字节跨页写入 795 µs，
+读回逐字节相同、其后仍为 `0xFF`；整 4 KiB 写入 10.0 ms，读回完全相同；再擦除后全部回到
+`0xFF`。**同一份数据用主机侧 `espflash read-flash 0xFFF000 0x180` 复核也一致**，即两个方向
+都不是自证。
+
+### 为什么不是自己写 MSPI 驱动
+
+先按 IDF 的 `spi_flash_ll` 思路自己驱动过一遍（用户模式命令 + 原生 `FLASH_*` 操作），结论是
+**数据相完全不工作**，记录下来免得重走：
+
+- **能用的**：`FLASH_RDID`（`c8 40 19`，32 MiB GigaDevice）、`FLASH_RDSR`（状态在 `W0` 最低
+  字节）、`FLASH_SE`（扇区擦除 13–18 ms，主机 dump 确认整扇区变 `0xFF`），以及用户模式命令相
+  （用它发 `0x06`/`0x04` 能让 `RDSR` 的 `WEL` 位跟着置位/清零）。
+- **不通的**：用户模式读（`USR`/`USER`/`USER2` + `USR_MISO`）、原生 `FLASH_READ`、加 dummy 周期、
+  打开 `SPI_MEM_CTRL.DATA_IE_ALWAYS_ON`，拿回来的都是与时钟分频、采样沿无关的固定花样
+  （`0x55`、`f5 d5 75`）；`FLASH_PP` 触发后 `WEL` 置位却不被清除，一个字节也写不进。
+- **两个坑已确认**：原生操作与 ROM 一样只有 24 位地址（32 MiB 上会绕回）；`SPI1` 的寄存器在
+  复位值附近，说明 bootloader 用的是 ROM 的按次配置而不是留一套静态配置给我们继承。
 
 ## 板级调试须知
 

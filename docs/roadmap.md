@@ -9,8 +9,8 @@
 ## 1. 现状
 
 基础、通信、外设、系统四类模块（时钟/复位/中断/GPIO、UART/I2C/SPI/SD/TWAI/EMAC/USB、
-ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）与加密类的 AES/SHA **已实现**；LP 域除触摸与
-brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
+ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 AES/SHA 与 flash 读写
+**已实现**；LP 域除触摸与 brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
 深睡/关域三档睡眠）。除下表两处外，全部上过板并留有实测输出。
 
 代码已写但**还没上板**的只有两处，都卡在外部条件上：
@@ -62,7 +62,7 @@ brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、
 | I3C | `I3C_MST` / `I3C_SLV` | — |
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
-| 运行时 Flash 读写 | `SPI0` / `SPI1` | 现在烧录完全依赖 `espflash`。**已经摸到的边界**（实测，见 usage.md 的「MSPI 与 flash 写」）：`FLASH_RDID`/`FLASH_RDSR`/`FLASH_SE` 三个原生操作可用（芯片 `c8 40 19`、32 MiB、扇区擦除 13–18 ms），但**数据相完全不通**——用户模式读写、`FLASH_READ`、加 dummy 周期、`DATA_IE_ALWAYS_ON` 都拿不到数据，`FLASH_PP` 触发后一个字节也写不进（读回只有擦除生效）。下一步要么把 MSPI 数据相搞清，要么改用 ROM 的 flash 例程。另外原生操作只有 24 位地址，32 MiB 的芯片只能到 16 MiB 以下 |
+| Flash 的 4 字节地址 | `SPI1` | 现在的 `flash` 驱动走 ROM 的 flash 例程，只有 24 位地址，32 MiB 的芯片只能用前 16 MiB（实测 `0x1FFF000` 绕回 `0xFFF000`）。补法：抄 IDF 的 `spi_flash_chip_generic` 用 `0x12`/`0x21`/`0x13` 这套 4 字节命令（在 `SPI_MEM_ADDR` 之上把地址相扩到 32 位），或自己把 MSPI 数据相弄通（见 usage.md 的「为什么不是自己写 MSPI 驱动」） |
 | eFuse 编程 | `EFUSE` | 现在只读 |
 
 **调试与监测**：
@@ -86,7 +86,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 ## 3. 关键依赖
 
-- **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG、AES、SHA 已完成，另外两项是这条链的缺口。
+- **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG、AES、SHA 已完成，eFuse 编程是这条链的缺口。
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
 - **可程控电源** → brownout/VBAT 的验证。本板缺这个条件（VBAT 拉不低、DC-DC 输入不可控），这两项因此只能写驱动、不能给结论。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
@@ -96,7 +96,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | 运行时 Flash 读写、eFuse 编程 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
+| 2 | eFuse 编程、Flash 上的 4 字节地址与分区表 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
