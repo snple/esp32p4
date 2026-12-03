@@ -9,7 +9,7 @@
 ## 1. 现状
 
 基础、通信、外设、系统四类模块（时钟/复位/中断/GPIO、UART/I2C/SPI/SD/TWAI/EMAC/USB、
-ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）**已实现**；LP 域除触摸与
+ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）与加密类的 AES **已实现**；LP 域除触摸与
 brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
 深睡/关域三档睡眠）。除下表两处外，全部上过板并留有实测输出。
 
@@ -35,6 +35,7 @@ brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
 | `usb` | 主机等时传输的**上板验证** | 等时设备 |
 | `parlio` | 上板验证；`TX_CS_CFG` 的延迟配置未暴露 | — |
+| `aes` | 多块一次搬完的 DMA 链式模式、GCM、CFB8、XTS_AES | — |
 | `comparator` | 比较本身未验证：配置回读全部通过，但缺两个可调的外部电压 | `ANACOM0/1` 的焊盘是 GPIO51–54，本板四根都接以太网 PHY（51 是 PHY 的复位） |
 | `pmu` | `PD_TOP` 关电的浅睡 | **不做**。rev3 上这条路强制连带关 CPU，要做先搬 IDF 的 CPU 保留帧（`rvsleep-frames`）与 MSPI 修补；结论与实测见 usage.md 的「寄存器保留」一节 |
 
@@ -50,7 +51,7 @@ brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、
 
 | 模块 | PAC 块 |
 |------|--------|
-| AES（含 XTS_AES）、SHA | `AES` / `SHA` |
+| SHA | `SHA` |
 | RSA、DS、ECC、ECDSA、HMAC | `RSA` / `DS` / `ECC` / `ECDSA` / `HMAC` |
 | key manager | `LP_HUK` |
 
@@ -85,7 +86,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 ## 3. 关键依赖
 
-- **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG 已完成，另外两项是这条链的缺口。
+- **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG 与 AES 已完成，另外两项是这条链的缺口。
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
 - **可程控电源** → brownout/VBAT 的验证（驱动可以先写；LP 触摸已完成，见 usage.md）。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
@@ -94,7 +95,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | AES / SHA → HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
+| 1 | SHA → HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
 | 2 | 运行时 Flash 读写、eFuse 编程 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |

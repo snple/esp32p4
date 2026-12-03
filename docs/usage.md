@@ -76,6 +76,7 @@ USB、网络、DMA、PWM 和定时器。
 | `pau_backup` | PAU/REGDMA 备份寄存器：连续块与地址位图两种描述符、软件触发（entry 3）的备份与恢复，再把同一份清单交给 PMU，验证浅睡时状态机自动备份、唤醒后自动恢复 |
 | `pd_top_sleep` | `PD_TOP` 下电的浅睡（三组保留清单逐一实测）：RTC 看门狗留在跑 + LP SRAM 轮次记录，睡死能被下一次启动认出来并跳过；结论见「寄存器保留」一节 |
 | `rng` | TRNG：`LP_TRNG` 取 4096 个字（1 µs 一个），做每 bit 平衡、每半字节分布、相邻重复与采样计数四项检查，之后每秒打印一个随机数 |
+| `aes` | AES 加速器：FIPS-197 单块、SP 800-38A 的 ECB/CBC/CFB128/OFB/CTR（128/256 位密钥）共 14 项对上 `openssl` 生成的期望值，再量 1000 块的吞吐 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
@@ -2641,6 +2642,42 @@ rng.fill(&mut bytes);                     // 长度不必是 4 的倍数
 实测（`rng` 示例，4096 字 @1 MHz）：`LP_TRNG version 0x250103`、采样计数在涨、
 每 bit 的 1 个数 1969–2075（期望 2048 ± 192）、每半字节 239–284（期望 256 ± 93）、
 相邻重复 0，两次运行都是这个量级。
+
+## AES 加密加速器
+
+[`aes::Aes`](../esp32p4-hal/src/aes.rs) 用 `AES` 块的 **Typical AES 模式**（CPU 逐块喂
+`TEXT_IN`、读 `TEXT_OUT`），块模式在驱动里拼：
+
+```rust
+let aes = Aes::init(dp.AES, &dp.HP_SYS_CLKRST);
+aes.set_key(&KEY_128, Direction::Encrypt);   // 16 或 32 字节，同时选定方向
+let mut block = *b"sixteen bytes ok";
+aes.encrypt_block(&mut block);               // 单块；key 留在寄存器里
+aes.ecb_encrypt(&mut buffer);                // 整片，16 字节对齐
+aes.cbc_encrypt(&mut iv, &mut buffer);       // iv 会被推进到最后一组之后
+aes.ctr_apply(&mut counter, &mut buffer);    // 加解密同一个调用
+aes.ofb_apply(&mut iv, &mut buffer);
+aes.cfb128_encrypt(&mut iv, &mut buffer);
+```
+
+- **只有 128 和 256 位密钥**：`MODE_REG[1:0]` 的 192 位编码在这个块里是保留值。
+  `set_key` 按长度选，其它长度直接 panic。
+- **字节序是最容易错的一处**：寄存器按小端装字节串，`TEXT_IN0` 就是块的第 0–3 字节，
+  `KEY0` 是密钥前 4 字节。IDF 的 `aes_ll.h` 也是 `memcpy`，没有做字节交换。
+- **`STATE` 只看 0/1**：典型模式下写完 `TRIGGER` 后轮询 `STATE` 回到 0 再读结果
+  （DMA 模式的 `DONE` = 2 不会出现）。协议与 IDF 的 `aes_hal_transform_block` 一致：
+  写块 → 触发 → 等 idle → 读块。
+- **`init` 顺带解了 DS 与 KM 的复位**：手册要求这几个块共享资源时一起解，留在这里免得
+  以后写 DS/key manager 时要绕着走。
+- **没做**：多块一次搬完的 DMA 链式模式，以及它才能给的 GCM、CFB8、XTS_AES。代价是每块
+  一次触发一次轮询。需要 GCM 的话下一步是把 DMA 模式补上。
+
+实测（`aes` 示例）：FIPS-197 单块（128/256 位密钥）、SP 800-38A 四块向量的
+ECB/CBC/CFB128/OFB/CTR（128 位密钥）与 ECB/CBC/CTR（256 位密钥）、以及 CBC/CFB128 的
+解密回原文，**14 项全过**（期望值由主机上的 `openssl enc` 生成，不是本实现的输出）。
+1000 块（16 KB）ECB 3654 µs、CTR 3675 µs，合 **4.4 MB/s**：每块的固定成本是两组
+`TEXT_IN/TEXT_OUT` 寄存器搬运加一次触发与轮询，块模式本身几乎不占时间（ECB 与 CTR 相差
+不到 1%）。
 
 ## 模拟电压比较器（ANACOM）
 
