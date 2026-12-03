@@ -6,7 +6,7 @@
 //! |-------|---------|------|
 //! | request slicing, bounds, cache handling | `esp_flash_api.c` | [`Flash::read`] / [`Flash::write`] / [`Flash::erase_region`] |
 //! | chip semantics (write enable, page program, erase, status polling) | `spi_flash_chip_generic.c` | the `_locked` helpers at the bottom |
-//! | one command on the wire | `spi_flash_hal_common_command` in `spi_flash_hal_common.inc` | [`drive`] |
+//! | one command on the wire | `spi_flash_hal_common_command` in `spi_flash_hal_common.inc` | [`command`] |
 //! | pads, clock, chip detection | `esp_flash_spi_init.c` | [`Flash::init`] |
 //!
 //! The 2nd-stage bootloader leaves the MSPI controller configured and the flash
@@ -37,14 +37,17 @@
 //!
 //! # Reads and writes on one line
 //!
-//! The read mode stays single line (`0x03`, `0x13` above 16 MiB). Quad and dual
-//! variants are a speed feature and need the chip's QE bit negotiated through the
-//! status register; ESP-IDF's `set_io_mode` does that, this driver does not.
+//! The read mode stays single line (`0x03`). Quad and dual variants are a speed
+//! feature and need the chip's QE bit negotiated through the status register;
+//! ESP-IDF's `set_io_mode` does that, this driver does not.
 //!
 //! # The 16 MiB ceiling
 //!
-//! Every command here carries a 24-bit address, so only the first 16 MiB of this
-//! 32 MiB part is reachable and [`Flash::check`] refuses anything past it.
+//! Every command here carries a 24-bit address, so only the *lower* 16 MiB of
+//! this 32 MiB part is reachable and `check` refuses anything past it.
+//! Offsets at or above 16 MiB do not alias by accident: nothing reaches the
+//! hardware, because `check` stops them. Were it bypassed, the address register's
+//! upper bits are ignored and the command would land at the offset modulo 16 MiB.
 //!
 //! Three measurements say why the ceiling is the *controller*, not the chip:
 //!
@@ -77,6 +80,14 @@
 //! MSPI's fixed one. The upper half also *reads* fine through the cache once it
 //! is MMU-mapped. What is missing here is only the runtime program/erase path
 //! above 16 MiB.
+//!
+//! Which half that is matters. The lower 16 MiB is not empty space: the
+//! bootloader, the partition table and the application all live in it. On this
+//! board the table puts the application at `0x10000` and ends it at `0xFB0000`,
+//! just short of the ceiling. So erasing or programming a sector here is a live
+//! edit of the running firmware, and a wrong offset costs a reflash.
+//! [`Flash::erase_chip`] and [`Flash::regs`] are the two ways around
+//! `check`; both are the caller's responsibility.
 //!
 //! # Running with the cache stopped
 //!
