@@ -44,7 +44,6 @@ brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、
 
 | 模块 | PAC 块 | 备注 |
 |------|--------|------|
-| LP 触摸 | `LP_TOUCH` + `LP_ANA_PERI` | 充电/放电计数、扫描与中断；验证要人按电极（GPIO0–15 任一根飞线即可），不可自动化 |
 | 掉电检测 / VBAT | `LP_ANA_PERI` | brownout（`BOD_MODE0/1`）与 `VDDBAT` 欠/过压 + 充电控制；阈值与参考在模拟 I2C 里（`I2C_BOD` = 0x6a、`I2C_BIAS_OR_DREF_VBAT`），验证要真的让电源跌落。**PSDET 不需要驱动**：它靠 eFuse 开启、无需配置，复位源 0x1b 已由 `ResetReason::SysPsdet` 解码 |
 
 **安全与加密**（TLS、安全启动的前提）：
@@ -88,7 +87,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 - **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG 已完成，另外两项是这条链的缺口。
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
-- **LP 触摸电极 / 可程控电源** → LP 触摸与 brownout/VBAT 的验证（驱动可以先写）。
+- **可程控电源** → brownout/VBAT 的验证（驱动可以先写；LP 触摸已完成，见 usage.md）。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
 
 ## 4. 推荐节奏
@@ -98,7 +97,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 | 1 | AES / SHA → HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
 | 2 | 运行时 Flash 读写、eFuse 编程 | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
-| 4 | LP 触摸、brownout/VBAT（需要外部条件） | 按电极计数、程控电源跌落 |
+| 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
 
 阶段 1–2 是"能不能做安全固件"的分界；3–4 是把已有的东西收尾；5 纯按需。

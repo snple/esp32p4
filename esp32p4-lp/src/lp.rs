@@ -46,6 +46,7 @@ pub mod pmu;
 pub mod regi2c;
 pub mod start;
 pub mod timer;
+pub mod touch;
 pub mod tsens;
 pub mod uart;
 pub mod vad;

@@ -22,6 +22,7 @@ USB、网络、DMA、PWM 和定时器。
 | `lp_adc` | LP ADC：五个通道的 one-shot（HP 侧驱动焊盘给电平）、阈值监视器的双向唤醒中断、解除监视后计数不再增长 |
 | `lp_i2s` | LP I2S 从机接收：HP 侧 bit-bang 出 BCK/WS/SD（三对短接焊盘），`MsbAligned` 与 `Philips` 两种 WS 时序各发 320 帧，逐字检查半字互补与左右交替 |
 | `lp_vad` | LP 语音检测：HP 侧依次灌入嘶声、1 kHz 方波、嘶声、断续方波，逐帧统计能量门与语音判定，并纠正手册里"每帧 256 采样"与"取一路"两处说法 |
+| `lp_touch` | LP 触摸：LP 核把 GPIO6 配成触摸通道 5，自测内部电容、播种基线、按基线的 5% 设阈值，然后由 Touch FSM 连续扫描；手指按排针时 `active` 与按键计数跟着变 |
 | `lp_tsens` | LP 温度传感器：读数与换算、自动监测的唤醒中断、放宽窗口后计数停止 |
 | `light_sleep` | HP 核浅睡：RTC 定时器计数与比较器命中验证，然后做两次定时睡眠（一次保 XTAL、一次把 XTAL 与 PLL 全断电），打印唤醒原因与心跳 |
 | `light_sleep_reject` | 拒绝睡眠的 A/B：LP pad 配成低电平输出并 arm `EXT_IO` 低电平，同一个条件分别“不拒绝”（立即唤醒）与 `rejecting(EXT_IO)`（空掩码 + `reject_cause()`），最后把 pad 拉高证明拒绝掩码对正常睡眠无副作用；睡眠时长用 `Pmu::timer_ticks()` 量 |
@@ -3152,6 +3153,57 @@ verdict: ok
 
 判定链路是"能量门 → 通带 → LTSD"，所以纯音也能过：本板没有麦克风，示例就用 1 kHz 方波
 当真语音，用断续的方波当音节。真机上把 `LP_I2S` 接上麦克风即可，`Config` 不用改。
+
+### LP 触摸
+
+[`touch`](../esp32p4-lp/src/lp/touch.rs) 驱动 14 路电容触摸通道（TRM 第 61 章）。原理很简单：
+触摸传感器用固定电流给焊盘充放电，手指靠近让电容变大、充放电变慢，于是"数够 N 次充放电花了
+多少个 LP 快时钟周期"就是测量值。计数由 Touch FSM 在常电域完成，所以 LP 核（和以后的深睡）
+都能用。
+
+```rust
+let mut touch = Touch::new(Config::default());   // 时钟门控、模拟参数、滤波器
+touch.enable(1 << 5);                            // 通道 5 = GPIO6
+let baseline = touch.measure(5);                 // 单次测量，返回滤波后的值
+touch.set_threshold(5, (baseline / 20).max(1));  // 硬件自己判"按下"
+touch.start();                                   // FSM 按自己的定时器连续扫描
+if touch.active() & (1 << 5) != 0 { /* 被按住 */ }
+```
+
+`Config` 是模拟前端的全部旋钮（充放电次数、输出分频、RC 滤波、驱动强度、LDO 偏置、
+上电等待与测量间隔），默认值取 ESP-IDF 的 `V3_DEFAULT_SAMPLE_CONFIG`。`state()` 之外的
+三个读法都在驱动里：`read(ch, Data::Smooth)` 是滤波值、`Data::Benchmark` 是缓慢跟随的
+基线，`measure(ch)` 是"软件触发一次并等完成"。`set_internal_capacitor(Some(n))` 把焊盘
+换成片内校准电容，用来验模拟通路本身。
+
+上板实测（`lp_touch`，手指按 GPIO6 排针）：
+
+```
+LP_TOUCH_DATE 0x2502194, channels 0x20, baselines 3485 / 0 (threshold 174 / 0)
+analogue path: pad reads 3484, internal capacitor 4 reads 3372
+scans  63809, active 0x0020, presses   1 | ch5 4925 (max rise 1440, min 3372)
+  << touch detected, press #1 >>
+scans  65866, active 0x0020, presses   1 | ch5 31796 (max rise 28311, min 3372)
+scans  90420, active 0x0000, presses   1 | ch5 3523 (max rise 43414, min 3372)
+```
+
+四条上板才清楚的事：
+
+- **裸排针就是一支够用的电极**：基线 3 485 计数，手指按上去读到 **44 330**（12.7 倍），
+  噪声只有 ±30。真触摸板通常只变几十个百分点——裸针几乎没有初始电容，所以倍数才这么夸张。
+- **不用手指的自检**：`EN_CAL` 把焊盘换成片内电容，读数立刻跟着变（3 484 → 3 372）。
+  模拟前端没跑起来时读数是 0，换电容也不动 —— 这是分辨"驱动写错"和"焊盘不对"的最快办法。
+- **某一路测不完会把整个 FSM 卡住**：本板通道 10（GPIO11）读数饱和在 `0xffff` 且永远不
+  完成，`CHN_STATUS.SCAN_CURR` 就停在那一路，之后**所有**通道都不再更新。块内部有测量超时
+  专治这种情况，但把 FSM 从卡住的测量里拽出来要一次 PMU 握手（`TOUCH_PWR_CNTL.FORCE_DONE`
+  保持一个慢时钟周期），而且静默跳过一个通道相当于把配错的焊盘藏起来，所以驱动默认不开。
+- **`XPD_WAIT` 是 15 位不是 8 位**：把上电等待截到 8 位（15 µs 而不是 256 µs）时，头几次
+  测量读回 0、`MEAS_DONE` 永不置位，看起来就像模拟前端坏了。
+
+焊盘要用**浮空**的 HP 焊盘：GPIO 功能、输入输出都关、上下拉都关（`Pin::init_pad()` 加
+`set_direction_in()` 正好是这个状态），触摸前端直接接在焊盘上。通道号与 GPIO 的关系是
+通道 `n` = GPIO `n+1`（通道 0 是内部通道，没有引脚）。本板的 GPIO2 挂着 LED、GPIO3 挂着
+按键、GPIO4/5 互相短接、GPIO10 没引到排针，所以示例用 GPIO6。
 
 ### 编译 LP 固件
 

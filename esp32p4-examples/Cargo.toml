@@ -436,3 +436,8 @@ required-features = ["defmt"]
 name = "lp_vad"
 path = "src/lp_vad.rs"
 required-features = ["defmt"]
+
+[[bin]]
+name = "lp_touch"
+path = "src/lp_touch.rs"
+required-features = ["defmt"]

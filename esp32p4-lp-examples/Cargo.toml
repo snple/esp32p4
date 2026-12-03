@@ -49,6 +49,10 @@ name = "lp_vad"
 path = "src/lp_vad.rs"
 
 [[bin]]
+name = "lp_touch"
+path = "src/lp_touch.rs"
+
+[[bin]]
 name = "lp_sleep_watch"
 path = "src/lp_sleep_watch.rs"
 
