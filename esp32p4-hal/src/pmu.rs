@@ -442,10 +442,15 @@ pub struct DeepSleep {
     pub keep_lp_peripherals: bool,
     /// Leave the RTC watchdog counting through the sleep.
     ///
-    /// Deep sleep is the one mode the core never comes back from, so this is the
-    /// only way a sleep that never wakes ends in a reset instead of a stopped
-    /// chip. It only helps if the watchdog is armed before the call, and the
+    /// Deep sleep is the one mode the core never comes back from, so the idea is
+    /// that a sleep which never wakes ends in a reset instead of a stopped chip.
+    /// It only helps if the watchdog is armed before the call, and the
     /// watchdog's own "pause in sleep" bit has to be clear as well.
+    ///
+    /// **It has not been seen to work yet**: three deep sleeps that armed the
+    /// RTC watchdog and then had no wake source of their own stayed down until
+    /// the host reset the chip over USB. Treat a deep sleep as unrecoverable
+    /// until the roadmap's `pmu` note is closed.
     pub keep_watchdog_running: bool,
     /// Leave the HP power domains powered through the sleep.
     ///
@@ -1091,8 +1096,9 @@ impl<'d> Pmu<'d> {
         // UART byte is enabled and the core is stalled as the state machine
         // takes the domain down. The pads are not held — on the v3 dies holding
         // the LP pads leaks through the JTAG pins that live on them — and the
-        // RTC watchdog is left counting, because it is the only thing that can
-        // end a sleep that never wakes.
+        // RTC watchdog is left counting, which is meant to be the last resort for
+        // a sleep that never wakes (see `keep_watchdog_running`: on this board it
+        // has not been observed to fire yet).
         pmu.hp_sleep_hp_sys_cntl.write_bits(
             pmu::HpSleepHpSysCntl::HP_SLEEP_UART_WAKEUP_EN
                 | pmu::HpSleepHpSysCntl::HP_SLEEP_DIG_CPU_STALL

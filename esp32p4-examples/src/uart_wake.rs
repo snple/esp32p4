@@ -125,6 +125,7 @@ fn main() -> ! {
     // Let the image run and check the two links the wake depends on before
     // sleeping: the wire carries the edges, and the UART counts them.
     shared.set_arg0(1);
+    shared.set_arg1(1 << DRIVE_PIN);
     let start = pmu.timer_ticks();
     let window = (pmu.timer_hz() / 10) as u64;
     let mut transitions = 0u32;
