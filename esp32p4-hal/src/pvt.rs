@@ -16,17 +16,22 @@
 //! layout), which [`Pvt::enable_auto_dbias`] checks and reports rather than
 //! pretending to have done.
 //!
-//! **On this board the loop has nothing to steer.** [`Pmu::init`] hands the HP
-//! domain to the board's external DC-DC converter (`switch_to_dcdc`), which
+//! **On this board the loop can measure but not steer.** [`Pmu::init`] hands the
+//! HP domain to the board's external DC-DC converter (`switch_to_dcdc`), which
 //! leaves the *internal* HP regulator off
 //! (`HP_ACTIVE_HP_REGULATOR_XPD = 0`) — and that regulator is the one the loop
-//! adjusts. It therefore ramps `HP_DBIAS_VOL` to the top of its 5-bit range
-//! (`24 → 27 → 31` within 100 ms, then pinned at `31`, against the `24` the PMU
-//! driver uses and the `30` a sleep hand-over raises it to) without changing any
-//! rail. [`Pvt::enable_auto_dbias`] checks the regulator and reports
-//! [`AutoDbiasError::InternalRegulatorOff`]; the sequence itself is complete and
-//! available through [`Pvt::enable_auto_dbias_unchecked`] for a board whose HP
-//! domain runs from the internal regulator.
+//! adjusts. Measured: the loop's *measurement* is fine on either supply, because
+//! the cell sits in the domain and sees whatever feeds it, so with the loop
+//! running on the converter it holds `HP_DBIAS_VOL` at the converter's own
+//! setting (`27`) and never moves it. [`Pvt::enable_auto_dbias`] checks the
+//! regulator and reports [`AutoDbiasError::InternalRegulatorOff`];
+//! [`Pmu::run_from_internal_regulator`](crate::pmu::Pmu::run_from_internal_regulator)
+//! is how to give the loop something to steer, and
+//! [`Pvt::enable_auto_dbias_unchecked`] runs the sequence without the checks.
+//!
+//! `HP_DBIAS_VOL` is the bias *applied*, whoever applies it: `27` is the
+//! converter's setting, `24` the regulator's active setting and higher values
+//! are the regulator being pushed by a loop that thinks the rail is low.
 //!
 //! ```ignore
 //! let pvt = Pvt::init(dp.PVT, &dp.HP_SYS_CLKRST);
@@ -65,14 +70,21 @@ impl<'d> Pvt<'d> {
         clkrst
             .soc_clk_ctrl1
             .modify_bits(|v| v | hp_sys_clkrst::SocClkCtrl1::REG_PVT_SYS_CLK_EN);
-        // `PVT_CLK_DIV` is 1, so the divider field is its `- 1`.
+        // Both dividers take `PVT_CLK_DIV` itself, not one less: the reset value
+        // is 0 and ESP-IDF writes 1 (`PVT_CLK_DIV`). The delay chain counts
+        // cycles of this clock, so getting the divider wrong moves the count
+        // away from the thresholds the loop compares against.
         clkrst.peri_clk_ctrl24.modify_bits(|v| {
             (v & !hp_sys_clkrst::PeriClkCtrl24::REG_PVT_CLK_DIV_NUM_MASK)
+                | (PVT_CLK_DIV << hp_sys_clkrst::PeriClkCtrl24::REG_PVT_CLK_DIV_NUM_OFFSET)
                 | hp_sys_clkrst::PeriClkCtrl24::REG_PVT_CLK_EN
         });
-        clkrst
-            .peri_clk_ctrl25
-            .modify_bits(|v| v | hp_sys_clkrst::PeriClkCtrl25::REG_PVT_PERI_GROUP4_CLK_EN);
+        clkrst.peri_clk_ctrl25.modify_bits(|v| {
+            (v & !hp_sys_clkrst::PeriClkCtrl25::REG_PVT_PERI_GROUP_CLK_DIV_NUM_MASK)
+                | (PVT_CLK_DIV
+                    << hp_sys_clkrst::PeriClkCtrl25::REG_PVT_PERI_GROUP_CLK_DIV_NUM_OFFSET)
+                | hp_sys_clkrst::PeriClkCtrl25::REG_PVT_PERI_GROUP4_CLK_EN
+        });
 
         // The monitor does not reset itself, and the channel registers would
         // otherwise keep whatever a previous session left.
@@ -116,7 +128,11 @@ impl<'d> Pvt<'d> {
     ///
     /// It refuses with [`AutoDbiasError::InternalRegulatorOff`] when that
     /// regulator is off, which is the case on a board running from an external
-    /// converter: the loop would then steer nothing.
+    /// converter: the loop would then steer nothing. Hand the domain over with
+    /// [`Pmu::run_from_internal_regulator`](crate::pmu::Pmu::run_from_internal_regulator)
+    /// first — with the CPU clocked down, as that call's docs say. Measured with
+    /// the domain on the regulator: the loop engages and holds `HP_DBIAS_VOL` at
+    /// the `24` the regulator was set to.
     ///
     /// The blocks have to be those the application owns: `pmu` for the bias
     /// registers, `efuse` for the block version and the rail gap.
@@ -129,10 +145,10 @@ impl<'d> Pvt<'d> {
     /// Runs the same sequence without the checks
     /// [`enable_auto_dbias`](Self::enable_auto_dbias) makes.
     ///
-    /// Only useful on a board whose HP domain is supplied by the internal
-    /// regulator: on this one the loop has nothing to steer and ramps its bias
-    /// reading to the top of its range (see the module docs). It does not touch
-    /// a rail in that case, so it is safe to run, just pointless.
+    /// On this board, whose HP domain is supplied by the converter, the loop has
+    /// nothing to steer: it reads the rail correctly and then finds the bias
+    /// already at the converter's setting, so it does not move it (see the
+    /// module docs).
     pub fn enable_auto_dbias_unchecked(&self, pmu: &Pmu<'_>, efuse: &Efuse) {
         self.engage(pmu, efuse);
     }
@@ -147,8 +163,9 @@ impl<'d> Pvt<'d> {
         }
         // The loop adjusts the *internal* HP regulator's bias. With the domain
         // handed to the external converter that regulator is off, so the loop
-        // would steer a rail nothing runs from: its reading then ramps to the
-        // top of the range instead of settling (measured `24 -> 27 -> 31`).
+        // would have no authority over the rail it measures: it settles on the
+        // converter's own setting and never corrects anything (measured: holds
+        // `27` while the loop runs).
         let regulator = &pmu.regs().hp_active_hp_regulator0;
         if regulator.read_bits() & pmu::HpActiveHpRegulator0::HP_ACTIVE_HP_REGULATOR_XPD == 0 {
             return Err(AutoDbiasError::InternalRegulatorOff);
@@ -274,9 +291,13 @@ impl<'d> Pvt<'d> {
 
     /// What currently drives the core bias, and the bias value itself.
     ///
-    /// `dbias` is the HP bias the generator is applying (bits [13:9] of
-    /// `HP_ACTIVE_HP_REGULATOR0`). Once the loop owns it, the value moves on its
-    /// own as the die's corner changes — that movement is the loop working.
+    /// `dbias` is the bias the HP domain is running at (bits [13:9] of
+    /// `HP_ACTIVE_HP_REGULATOR0`, read-only): `27` while the board's converter
+    /// carries it, which is that converter's own setting, and the regulator's
+    /// value once [`Pmu::run_from_internal_regulator`](crate::pmu::Pmu::run_from_internal_regulator)
+    /// hands the domain over. Once the loop owns it and has a rail to steer,
+    /// the value moves on its own as the die's corner changes — that movement
+    /// is the loop working.
     pub fn dbias(&self, pmu: &Pmu<'_>) -> DbiasState {
         let regulator = &pmu.regs().hp_active_hp_regulator0;
         let raw = regulator.read_bits();
@@ -331,6 +352,9 @@ pub struct DbiasState {
 
 /// Edge mode the loop counts with (ESP-IDF `PVT_EDG_MODE`).
 const EDGE_MODE: u32 = 1;
+/// The PVT clock divider, written to both of the block's divider fields
+/// (ESP-IDF `PVT_CLK_DIV`).
+const PVT_CLK_DIV: u32 = 1;
 /// Delay-chain thresholds on a v3 die (ESP-IDF `PVT_DELAY_NUM_*`).
 const DELAY_LIMIT_HIGH_REV3: u32 = 160;
 const DELAY_LIMIT_LOW_REV3: u32 = 153;

@@ -70,7 +70,7 @@ USB、网络、DMA、PWM 和定时器。
 | `sd` | SDHOST 上的 SD 卡：识别、读 CID/CSD 与容量、读第 0 块、双块写入后回读比对、CMD6 高速模式与 25/40 MHz 吞吐对比 |
 | `adc_scan` | ADC1 样式表扫描：两个通道经 GDMA-AHB 交替采样 32 个样本，打印样本数与读数 |
 | `adc_continuous` | ADC1 连续采样：20 kSa/s 灌进八帧描述符环，PWM 方波（GPIO20→GPIO16 跳线）验采样率、占空比与频率 |
-| `pvt_dbias` | PVT 自动 DBIAS 接管：先调带检查的 `enable_auto_dbias`（本板因内部稳压器关闭而被拒），再用 `enable_auto_dbias_unchecked` 展示环路行为并 `disable_auto_dbias` 交回软件控制；接管状态下做整数闭式校验 + 16 KB 内存比对，再深睡定时唤醒验证 |
+| `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
 | `tsens` | 温度传感器：每秒打印一次芯片温度，自动选择测量档位 |
 | `tsens_etm` | 温度传感器的 ETM：`SYSTIMER` 发 `StartSample` 取一次样、`OverLimit` 事件把 GPIO2 拉高 |
 | `ledc` | LEDC：GPIO2 上扫 0/25/50/75/100 % 占空比并回读波形，再用 100 步渐变拉到满占空比 |
@@ -2507,8 +2507,42 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
 `timer_hz()`（实测，`wakeup_timer*` 与看门狗超时用它）和 `slow_hz()`（标称，状态机等待用它——
 把状态机也改成实测值会让浅睡挂住，原因未定位，别一起改）。
 
+### PVT 自动偏置（DBIAS）
+
+`Pvt::enable_auto_dbias` 把核心偏置（`DBIAS`）交给 PVT 环路，让它随工艺角与温度自己调
+——就是 IDF 的 `ESP_ENABLE_PVT`。环路调的是**片内 HP 稳压器的偏置**，本板启动时已切到
+外部 DC-DC（`XPD=0`），所以要先把域交回去：
+
+```rust
+use esp32p4_hal::clock::RootSource;
+
+// 片内稳压器是上电/睡眠用的，不保证全速：先把 CPU 降到晶振
+unsafe { clocks.set_root_source(RootSource::Xtal) };
+pmu.run_from_internal_regulator();            // XPD 置位 + DC-DC 关掉，偏置落回 24
+pvt.enable_auto_dbias(&pmu, &efuse)?;         // 这时的 XPD 检查才通过
+// ……
+pvt.disable_auto_dbias(&pmu);                 // 交回软件控制
+pmu.switch_to_dcdc();                         // 域还给外部 DC-DC
+unsafe { clocks.set_cpu_frequency(360) };     // 时钟恢复
+```
+
+实测（`pvt_dbias` 示例）：接管后 `HP_DBIAS_VOL` 稳定在 24、环路定时器在跑、整数闭式校验与
+16 KB 内存比对都通过；DC-DC 供电时带检查的入口按设计返回 `InternalRegulatorOff`。
+
+三个要知道的点：
+
+- **`HP_DBIAS_VOL` 是"当前实际在用的偏置"**，谁供电就反映谁的设定：外部 DC-DC 时是
+  `DCDC_ACTIVE_VSET`（27），片内稳压器时是 `DBIAS`（24）。它不是"稳压器输出"的锁存值。
+- **延时链计的是 PVT clock 的周期数**，两个分频字段（`PERI_CLK_CTRL24.PVT_CLK_DIV_NUM`、
+  `PERI_CLK_CTRL25.PVT_PERI_GROUP_CLK_DIV_NUM`）要写 `PVT_CLK_DIV` 本身（= 1，IDF 的值），
+  **不是"分频值 − 1"**。写成 0 时计数只有一半，环路永远判"电压偏低"，把偏置一路推到 31
+  停在那儿 —— 这是驱动里修掉的一个真 bug（旧版本跑 `pvt_dbias` 就是这个现象）。
+- **别从"人为写歪的偏置"起步**：把 `DBIAS` 强写成 31 再 engage，实测芯片会失联（控制台没
+  输出、`probe-rs` 报 `Timeout during DMI access`），只能"按住 BOOT 再 RST"进下载模式重烧
+  才恢复。交接完偏置自然是修剪值 24，直接 engage 就行。
+
 `Pmu::deep_sleep` 的唤醒是复位芯片而不是原地恢复，那部分要等 PAU。功耗侧还没做的
-（深睡按域选择、PVT 自动 DBIAS、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
+（深睡按域选择、等待周期的 RC 校准值）见路线图 2.1 的 `pmu` 待办。
 
 ## 定时器
 

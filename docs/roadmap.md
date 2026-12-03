@@ -60,11 +60,10 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P3 | PVT 自动 DBIAS 的收敛 | 接管序列（`Pvt::enable_auto_dbias`）已实现并上板跑通，但本板 HP 域由外部 DC-DC 供电、**内部稳压器是关的**（`HP_ACTIVE_HP_REGULATOR0` 的 `XPD`=0），环路调不到任何东西（`HP_DBIAS_VOL` 从 24 爬到 31 卡住，供电轨没变），所以带检查的入口按设计返回 `InternalRegulatorOff`。要验证收敛只能在内部 LDO 供电下测（不做 `switch_to_dcdc`），并确认 `HP_DBIAS_VOL` 稳定在 24~30 |
 | P3 | 状态机等待周期能否改用实测时钟 | 定时器换算已校准（`timer_hz()` = 113.7 kHz，2 s 的睡眠实测 2.00–2.02 s），但 `SLP_WAKEUP_CNTL3/5/7` 里的等待仍用标称 `slow_hz()`：换成实测值（-16 %）会让浅睡挂住。bisect 已洗清 `program_wait_cycles` 本身（四个单变量、三组两两组合、三者同时都 5/5 返回），剩下的差异只有那次实验动过的 `HP_SLEEP_LP_CK_POWER.XPD_FOSC_CLK` —— 它是 `HP_SLEEP` 状态预设寄存器，运行期改它等于改预设。要用实测值就得先避开写它 |
 | — | 独立模块 | `PAU`（REGDMA 备份恢复、深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
-**两条已闭合的结论**
+**三条已闭合的结论**
 
 - **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
   逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
@@ -84,6 +83,22 @@
   `HP_SYS_LP_WDT_RESET` → `ResetReason::CoreRwdg`）；不留域时同一配置睡到 3 s 被
   `Wakeup::TIMER0` 叫醒。深睡兜底现在是“arm 看门狗 + `with_lp_peripherals()`”，
   `TIMER0` 仍可并用。
+- **PVT 自动 DBIAS 之前“收敛不了”，是我们把它的时钟分频写错了**（示例 `pvt_dbias`）。环路调的是
+  内部 HP 稳压器的偏置（`HP_ACTIVE_HP_REGULATOR0` 的 `DBIAS`），把 `DIG_REGULATOR0_DBIAS_SEL`
+  清 0 就是把偏置交给它。此前实测“环路把 `HP_DBIAS_VOL` 从 24 爬到 31 卡死”，根因在
+  `Pvt::enable_monitor` 把 `PVT_CLK_DIV_NUM` 当“分频值 - 1”写了 0、`PVT_PERI_GROUP_CLK_DIV_NUM`
+  干脆没写（复位值也是 0）；IDF 两个字段都直接写 `PVT_CLK_DIV` = 1。延时链计的是这个
+  时钟的周期数，分频错了计数只有一半，环路永远判“电压偏低”就把偏置推到头。改成 1 之后：
+  外部 DC-DC 供电时环路稳定停在 `27`（那是 `DCDC_ACTIVE_VSET`，环路量得准但没有调节权），
+  内部稳压器供电时稳定停在 `24`，都不再爬升。**`HP_DBIAS_VOL` 是“当前实际在用的偏置”**，
+  谁供电就反映谁的设定，不是“稳压器输出”的锁存值（旧结论已改正）。
+- **想让环路真正调节，先 `Pmu::run_from_internal_regulator()` 再把 CPU 降到晶振**：该调用
+  用 `switch_to_hp_ldo()` + `shutdown_dcdc()` 把域交给片内稳压器（偏置 30 交接、落回 24），
+  带检查的 `Pvt::enable_auto_dbias` 这时的 `XPD` 检查通过，实测 `core check ok`、环路停在
+  24。**但从“人为写歪的偏置”起步会让芯片失联**：把 `DBIAS` 强写到 31 再交给环路，控制台
+  立刻没输出、`probe-rs` 报 `Timeout during DMI access`，只能手动“按住 BOOT 再 RST”进下载
+  模式重烧才恢复。所以“环路能否把偏置从错误值拉回来”这个实验**不要重做**；正常用法是
+  交接完 `DBIAS` 就停在修剪值（24），直接 engage。
 
 **已排除（结论明确，不要再试）**
 

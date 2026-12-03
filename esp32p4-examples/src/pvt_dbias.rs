@@ -11,7 +11,10 @@
 //! 2. **checks that the core still computes correctly** under the new bias:
 //!    arithmetic against closed forms, and a 16 KB memory pattern copied and
 //!    compared;
-//! 3. sleeps on the RTC timer and re-arms on the way back, because a wake
+//! 3. does it again with the domain on the chip's own regulator, which is what
+//!    the loop actually steers — the converter this board boots on is beyond
+//!    it, so [`Pmu::run_from_internal_regulator`] hands the domain over first;
+//! 4. sleeps on the RTC timer and re-arms on the way back, because a wake
 //!    restarts the application.
 //!
 //! ```text
@@ -20,22 +23,32 @@
 //!
 //! On this board the checked call refuses, because the HP domain runs from the
 //! external DC-DC and the internal regulator the loop steers is off. The
-//! unchecked call then shows what the loop does in that state — it walks its
-//! bias reading to the top of the range and stays there — and is stopped again:
+//! unchecked call then shows what the loop does there — it reads the rail, finds
+//! the bias already where the converter put it, and leaves it alone:
 //!
 //! ```text
 //! chip v3.2, block 102, eFuse rail gap 0b00011
-//! before: source Software, bias 31, timer off
+//! before: source Software, bias 27, timer off
 //! checked call refused: InternalRegulatorOff
-//! unchecked: source Pvt, bias 31, timer on
-//! bias over 500 ms: 31 31 31 31 31
-//! stopped: source Software, bias 31, timer off
+//! unchecked: source Pvt, bias 27, timer on
+//! bias over 500 ms: 27 27 27 27 27
+//! stopped: source Software, bias 27, timer off
 //! core check ok (arithmetic 4096 values, memory 16 KB)
+//! handing the domain to the internal regulator (CPU 100 -> 40 MHz)
+//! loop engaged on the regulator: source Pvt, bias 24, timer on
+//! bias over five samples: 24 24 24 24 24
+//! core check ok on the regulator (arithmetic 4096 values, memory 16 KB)
+//! loop stopped: source Software, bias 24
+//! back on the converter at 100 MHz
 //! ```
 //!
-//! `HP_DBIAS_VOL` is what the regulator *produces*; with the regulator off it is
-//! a latch that keeps whatever it last held, so `31` at boot is the value an
-//! earlier run left behind, not the bias in use.
+//! `HP_DBIAS_VOL` is the bias in use, whoever supplies the domain: `27` is the
+//! converter's own setting, `24` the regulator's active one. Which of the two
+//! the `before:` line shows depends on what the previous round left behind.
+//!
+//! The clock comes down to the crystal before the hand-over: the internal
+//! regulator is the one the chip uses for power-up and sleep, not one that is
+//! specified to feed the core at 100 MHz.
 
 #![no_std]
 #![no_main]
@@ -47,7 +60,7 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 
 use core::fmt::Write;
 
-use esp32p4_hal::clock::ClockTree;
+use esp32p4_hal::clock::{ClockTree, RootSource};
 use esp32p4_hal::delay;
 use esp32p4_hal::efuse::Efuse;
 use esp32p4_hal::main;
@@ -158,6 +171,67 @@ fn main() -> ! {
         );
     }
     delay::delay_ms(200);
+
+    // --- on the chip's own regulator ---
+    //
+    // The loop steers the internal HP regulator, which this board switches off
+    // in favour of its converter at boot. Give it something to regulate: the
+    // CPU goes down to the crystal (the regulator is not meant to feed the core
+    // at full speed), the domain moves onto the regulator, and the converter is
+    // stopped.
+    let boot_mhz = clocks.cpu_hz() / 1_000_000;
+    let _ = writeln!(
+        serial,
+        "handing the domain to the internal regulator (CPU {boot_mhz} -> 40 MHz)"
+    );
+    // SAFETY: only the root mux changes, to the crystal every other clock in
+    // the tree can divide from, and the tree runs slower afterwards.
+    unsafe { clocks.set_root_source(RootSource::Xtal) };
+    pmu.run_from_internal_regulator();
+    match pvt.enable_auto_dbias(&pmu, &efuse) {
+        Ok(()) => {
+            let engaged = pvt.dbias(&pmu);
+            let _ = writeln!(
+                serial,
+                "loop engaged on the regulator: source {:?}, bias {}, timer {}",
+                engaged.source,
+                engaged.dbias,
+                if engaged.timer_running { "on" } else { "off" }
+            );
+            // The millisecond delays stretch while the CPU runs from the
+            // crystal: `mtime` still counts the boot rate.
+            let _ = write!(serial, "bias over five samples:");
+            for _ in 0..5 {
+                delay::delay_ms(100);
+                let _ = write!(serial, " {}", pvt.dbias(&pmu).dbias);
+            }
+            let _ = writeln!(serial);
+            if core_check() {
+                let _ = writeln!(
+                    serial,
+                    "core check ok on the regulator (arithmetic 4096 values, memory {} KB)",
+                    CHECK_BYTES / 1024
+                );
+            } else {
+                let _ = writeln!(serial, "CORE CHECK FAILED on the regulator");
+            }
+            pvt.disable_auto_dbias(&pmu);
+            let stopped = pvt.dbias(&pmu);
+            let _ = writeln!(
+                serial,
+                "loop stopped: source {:?}, bias {}",
+                stopped.source, stopped.dbias
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(serial, "refused even on the regulator: {error:?}");
+        }
+    }
+    pmu.switch_to_dcdc();
+    // SAFETY: the CPLL is still running and the MSPI timing below 40 MHz is met
+    // by the crystal, so the tree can go back to the rate it booted at.
+    unsafe { clocks.set_cpu_frequency(boot_mhz) };
+    let _ = writeln!(serial, "back on the converter at {boot_mhz} MHz");
 
     let _ = writeln!(
         serial,

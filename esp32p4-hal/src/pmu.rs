@@ -957,6 +957,39 @@ impl<'d> Pmu<'d> {
         gpio.status1_w1tc.write_bits((pins >> 32) as u32);
     }
 
+    /// Moves the HP domain onto the chip's own regulator and stops the board's
+    /// converter.
+    ///
+    /// A board with a converter is supplied by it from [`Pmu::init`] on: the
+    /// chip only closes a feedback loop around it. This undoes that — the
+    /// internal HP regulator takes the load at a raised bias, the converter is
+    /// switched off, and the bias comes back down to the active value.
+    ///
+    /// The regulator is the part [`Pvt::enable_auto_dbias`](crate::pvt::Pvt::enable_auto_dbias)
+    /// steers, so the loop refuses to run while the converter carries the
+    /// domain: it would have nothing to regulate. This is how to give it
+    /// something. Boards without a converter are in this state already.
+    ///
+    /// **Lower the clock first.** The regulator is the one the chip uses for
+    /// power-up and for sleep, not one that is specified to feed the core at
+    /// full speed; ESP-IDF never runs from it above the crystal's 40 MHz.
+    ///
+    /// [`switch_to_dcdc`](Pmu::switch_to_dcdc) hands the domain back.
+    pub fn run_from_internal_regulator(&self) {
+        self.switch_to_hp_ldo();
+        self.shutdown_dcdc();
+    }
+
+    /// Hands the HP domain back to the board's converter.
+    ///
+    /// The inverse of [`run_from_internal_regulator`](Pmu::run_from_internal_regulator):
+    /// the converter is started and its own target set to at least the bias the
+    /// regulator was trimmed to, so the hand-over cannot sag. The regulator is
+    /// left on, below the converter's output, carrying no current.
+    pub fn switch_to_dcdc(&self) {
+        switch_to_dcdc(&self.pmu);
+    }
+
     /// The sources that woke the chip.
     ///
     /// Also meaningful after a deep-sleep wake: the PMU lives in the always-on
