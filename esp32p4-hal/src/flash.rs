@@ -41,56 +41,43 @@
 //! feature and need the chip's QE bit negotiated through the status register;
 //! ESP-IDF's `set_io_mode` does that, this driver does not.
 //!
-//! # The 16 MiB ceiling
+//! # Crossing 16 MiB
 //!
-//! Every command here carries a 24-bit address, so only the *lower* 16 MiB of
-//! this 32 MiB part is reachable and `check` refuses anything past it.
-//! Offsets at or above 16 MiB do not alias by accident: nothing reaches the
-//! hardware, because `check` stops them. Were it bypassed, the address register's
-//! upper bits are ignored and the command would land at the offset modulo 16 MiB.
+//! The short opcodes (`0x03` read, `0x02` page program, `0x20` sector erase,
+//! `0xD8` block erase) carry a 24-bit address, so on their own they reach only the
+//! first 16 MiB of this 32 MiB part. The chip also answers four-byte variants —
+//! `0x13`, `0x12`, `0x21`, `0xDC` — which take 32 bits, and every operation here
+//! picks the variant that fits: `opcode_for` switches as soon as a burst would end
+//! past the boundary, so a read that straddles 16 MiB works too. On P4 revision 1
+//! and later the address-phase width also has to be announced in
+//! `SPI_MEM_CACHE_FCTRL.SPI_MEM_CACHE_USR_ADDR_4BYTE`; `command` sets and clears it
+//! from the requested width, which is what ESP-IDF's
+//! `spimem_flash_ll_set_addr_bitlen` does.
 //!
-//! Three measurements say why the ceiling is the *controller*, not the chip:
+//! Measured on the part fitted here: the host's `11 12 … 20` at `0x1FFF000` reads
+//! back byte for byte, a 32-byte burst from `0xFFFFF0` returns the tail of the low
+//! half followed by the host's `aa bb cc dd` at `0x1000000`, and 300 bytes written
+//! at `0x1EE0000` came back identical when the host dumped them.
 //!
-//! - Asking for a 32-bit address phase (`usr_addr_bitlen = 31`) does not put 32
-//!   bits on the wire. A read of `0xFFF000` returns the same bytes as the 24-bit
-//!   read of `0xFFF000`, shifted by one: `5a 5b 58 59…` becomes `5b 58 59 5e…`.
-//!   The low 24 bits of `SPI_MEM_ADDR` are the address, and the eight extra
-//!   address clocks only delay the data phase.
-//! - The same `0x0B` fast read with the "32-bit" setting returns the data
-//!   *correctly*, because its eight dummy cycles absorb exactly those eight
-//!   surplus clocks. That is the same eight-clock shift seen from the other side.
-//! - `0x13` (read with a four-byte address) is not answered at all: all ones,
-//!   i.e. nobody driving the data line. So the dedicated four-byte opcodes are not
-//!   an option either, and neither is `0xB7` "enter four-byte address mode", which
-//!   needs four address bytes as well.
+//! # What still stops at 16 MiB
 //!
-//! Feeding `0x21`/`0xDC` (sector and block erase with a four-byte address) through
-//! that 24-bit address phase is how the bootloader at `0x0`-`0x10000` was erased
-//! once: the chip got three of the four address bytes it expected. That is why the
-//! four-byte path is gone rather than merely unused. Lifting the ceiling means
-//! finding how this controller is supposed to emit 32 address bits — ESP-IDF's
-//! `memspi_host_erase_sector` asserts `start_address < 0x1000000` just like this
-//! driver, and the ROM's flash driver has the same limit. That last one is
-//! measured: calling `esp_rom_spiflash_read` directly returns the bytes of
-//! `0xFFF000` when asked for `0x1FFF000`, and what is at `0x0` when asked for
-//! `0x1000000` — both plain 24-bit truncation.
+//! An **application image** cannot cross the boundary: the 2nd-stage bootloader
+//! reads segment headers through the ROM's `esp_rom_spiflash_read`, which truncates
+//! the address to 24 bits — measured, asking it for `0x1FFF000` returns the bytes
+//! of `0xFFF000`. The same 24-bit phase explains why `espflash` refuses an app
+//! partition larger than 16 MB. So the ceiling that remains is about images, not
+//! about this driver's reach.
 //!
-//! The part itself is not the limit. `espflash write-bin 0x1FFF000 …` followed by
-//! `espflash read-flash 0x1FFF000 …` returns the bytes it wrote, and the chip is
-//! still in three-byte address mode afterwards, so its flasher stub reaches the
-//! top of the 32 MiB part by some other route — most likely a general-purpose SPI
-//! controller, where software shapes the address phase instead of inheriting the
-//! MSPI's fixed one. The upper half also *reads* fine through the cache once it
-//! is MMU-mapped. What is missing here is only the runtime program/erase path
-//! above 16 MiB.
+//! The CPU's **cache window** is the other place: mapping an MMU entry at physical
+//! page `0x1FF` and reading through it returns page `0xFF`'s bytes, i.e. the
+//! cache's own flash reads are three-byte addressed. Do not confuse that with the
+//! four-byte *opcodes* used here; they bypass the cache, which is why every
+//! operation below suspends it.
 //!
-//! Which half that is matters. The lower 16 MiB is not empty space: the
-//! bootloader, the partition table and the application all live in it. On this
-//! board the table puts the application at `0x10000` and ends it at `0xFB0000`,
-//! just short of the ceiling. So erasing or programming a sector here is a live
-//! edit of the running firmware, and a wrong offset costs a reflash.
-//! [`Flash::erase_chip`] and [`Flash::regs`] are the two ways around
-//! `check`; both are the caller's responsibility.
+//! Finally, the chip's sticky **four-byte address mode** (`0xB7`) is not the way
+//! in: sending it and failing to leave it leaves the bootloader unable to read its
+//! own image until the board is power-cycled, because the bootloader still sends
+//! three address bytes. The dedicated four-byte opcodes avoid that state entirely.
 //!
 //! # Running with the cache stopped
 //!
@@ -135,6 +122,12 @@ const STATUS_BLOCK_PROTECT: u8 = 0x3C;
 
 // Opcodes, as in ESP-IDF's `spi_flash_defs.h`.
 const CMD_RDID: u16 = 0x9f;
+/// The same operations with a 32-bit address, as in
+/// `spi_flash_chip_generic.c`'s `*_4B` commands.
+const CMD_READ_4B: u16 = 0x13;
+const CMD_PROGRAM_PAGE_4B: u16 = 0x12;
+const CMD_SECTOR_ERASE_4B: u16 = 0x21;
+const CMD_BLOCK_ERASE_4B: u16 = 0xdc;
 const CMD_RDSR: u16 = 0x05;
 const CMD_WRSR: u16 = 0x01;
 const CMD_WREN: u16 = 0x06;
@@ -367,12 +360,6 @@ impl Flash {
             "the range ends past the chip's {} bytes",
             self.info.size_bytes
         );
-        assert!(
-            offset
-                .checked_add(len)
-                .is_some_and(|end| end <= MAX_OFFSET),
-            "the 24-bit commands cannot address past 16 MiB"
-        );
     }
 
 }
@@ -451,19 +438,34 @@ fn read_bytes(
     staging: &mut Staging,
     len: usize,
 ) -> bool {
-    command(regs, CMD_READ, address, 24, 0, staging, 0, len)
+    let (opcode, bits) = opcode_for(CMD_READ, CMD_READ_4B, address, len as u32);
+    command(regs, opcode, address, bits, 0, staging, 0, len)
+}
+
+/// Which opcode and address width to use for a range.
+///
+/// A burst that starts below 16 MiB and ends above it has to take the four-byte
+/// form too, otherwise the chip wraps the address it was only given three bytes
+/// of.
+#[crate::ramfunc]
+fn opcode_for(near: u16, far: u16, address: u32, len: u32) -> (u16, u32) {
+    match address.checked_add(len) {
+        Some(end) if end as usize <= MAX_OFFSET as usize => (near, 24),
+        _ => (far, 32),
+    }
 }
 
 /// Erases a sector or a block, with the write enable ESP-IDF sends first.
 #[crate::ramfunc]
 fn erase(regs: &spi1::RegisterBlock, address: u32, staging: &mut Staging, block: bool) -> bool {
-    let opcode = if block {
-        CMD_BLOCK_ERASE
+    let (near, far) = if block {
+        (CMD_BLOCK_ERASE, CMD_BLOCK_ERASE_4B)
     } else {
-        CMD_SECTOR_ERASE
+        (CMD_SECTOR_ERASE, CMD_SECTOR_ERASE_4B)
     };
+    let (opcode, bits) = opcode_for(near, far, address, if block { BLOCK_BYTES } else { SECTOR_BYTES });
     command(regs, CMD_WREN, 0, 0, 0, staging, 0, 0)
-        && command(regs, opcode, address, 24, 0, staging, 0, 0)
+        && command(regs, opcode, address, bits, 0, staging, 0, 0)
         && wait_ready(regs)
 }
 
@@ -483,9 +485,10 @@ fn program_page(
 ) -> bool {
     // The page program needs the write enable, and both go out back to back so no
     // other transaction can slip in between.
+    let (opcode, bits) = opcode_for(CMD_PROGRAM_PAGE, CMD_PROGRAM_PAGE_4B, address, len as u32);
     let state = unsafe { cache::suspend() };
     let ok = command(regs, CMD_WREN, 0, 0, 0, &mut Staging([0; BURST_BYTES]), 0, 0)
-        && command(regs, CMD_PROGRAM_PAGE, address, 24, 0, staging, len, 0)
+        && command(regs, opcode, address, bits, 0, staging, len, 0)
         && wait_ready(regs);
     // SAFETY: this function runs from RAM, so the fetch that follows is safe.
     unsafe { cache::resume(state) };
@@ -543,6 +546,16 @@ fn command(
         regs.spi_mem_addr.write_bits(address);
         regs.spi_mem_user1
             .write_spi_mem_usr_addr_bitlen(address_bits - 1);
+        // On P4 revision 1 and later the flash path needs telling that the
+        // address phase is four bytes; ESP-IDF's
+        // `spimem_flash_ll_set_addr_bitlen` flips the same bit.
+        if address_bits == 32 {
+            regs.spi_mem_cache_fctrl
+                .set_spi_mem_cache_usr_addr_4byte();
+        } else {
+            regs.spi_mem_cache_fctrl
+                .clr_spi_mem_cache_usr_addr_4byte();
+        }
         regs.spi_mem_user.set_spi_mem_usr_addr();
     }
     if dummy > 0 {

@@ -35,6 +35,12 @@ const PATTERN_BYTES: usize = 300;
 /// Bytes per read for the small probes.
 const BURST: usize = 16;
 
+/// Scratch sector in the unallocated region above 16 MiB.
+const HIGH_SCRATCH: u32 = 0x01ee_0000;
+
+/// The last sector of the part, where the host leaves `11 12 … 20`.
+const TOP_SIGNATURE: u32 = 0x01ff_f000;
+
 /// A byte that is neither `0x00` nor `0xFF` for any index.
 fn pattern(index: usize, salt: u8) -> u8 {
     (index as u8) ^ salt
@@ -143,6 +149,68 @@ fn main() -> ! {
         serial,
         "  image header: {:02x} {:02x} {:02x} {:02x}",
         buffer[0], buffer[1], buffer[2], buffer[3]
+    );
+
+    // --- past 16 MiB, which needs the four-byte opcodes ----------------------
+    // The chip answers `0x13`/`0x12`/`0x21` with a 32-bit address, so nothing
+    // here touches the chip's sticky four-byte *mode*: a reset is harmless.
+    let mut top = [0u8; 16];
+    flash.read(TOP_SIGNATURE, &mut top);
+    let _ = write!(serial, "above 16 MiB, {TOP_SIGNATURE:#08x}:");
+    for byte in top {
+        let _ = write!(serial, " {byte:02x}");
+    }
+    let _ = writeln!(serial);
+    tally.check(
+        top == core::array::from_fn::<u8, 16, _>(|index| 0x11 + index as u8),
+        "the host's signature at the top of the part",
+        &mut serial,
+    );
+
+    // A burst that starts below the boundary and ends above it: the last erased
+    // sector of the low half followed by the host's `aa bb cc dd` at 0x1000000.
+    let mut straddle = [0u8; 32];
+    flash.read(MAX_OFFSET - 16, &mut straddle);
+    tally.check(
+        straddle[..16].iter().all(|&byte| byte == 0xFF)
+            && straddle[16..20] == [0xaa, 0xbb, 0xcc, 0xdd],
+        "a burst straddling 16 MiB",
+        &mut serial,
+    );
+
+    // The same round trip as below the ceiling, in an unallocated sector above
+    // it: erase, blank check, write across two pages, read back, erase again.
+    flash.erase_sector(HIGH_SCRATCH);
+    flash.read(HIGH_SCRATCH, &mut buffer);
+    tally.check(
+        buffer.iter().all(|&byte| byte == 0xFF),
+        "blank after an erase above 16 MiB",
+        &mut serial,
+    );
+
+    let mut data = [0u8; PATTERN_BYTES];
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = pattern(index, 0x3c);
+    }
+    let start = delay::micros();
+    flash.write(HIGH_SCRATCH, &data);
+    let write_us = delay::micros() - start;
+    flash.read(HIGH_SCRATCH, &mut buffer);
+    let matches = buffer[..PATTERN_BYTES]
+        .iter()
+        .enumerate()
+        .all(|(index, &byte)| byte == pattern(index, 0x3c));
+    tally.check(
+        matches,
+        "300 bytes written and read back above 16 MiB",
+        &mut serial,
+    );
+    let _ = writeln!(serial, "  wrote in {write_us} us");
+
+    // Left in place, so the host can confirm the bytes independently.
+    let _ = writeln!(
+        serial,
+        "dump {HIGH_SCRATCH:#08x} from the host to confirm the write above 16 MiB"
     );
 
     // --- leave a pattern for the host ---------------------------------------

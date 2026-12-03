@@ -96,7 +96,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | eFuse 编程、Flash 分区与映射（数据分区 + flash 侧 MMU） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；映射后能读 `0x1F0_0000` 以上的资源 |
+| 2 | eFuse 编程；Flash 全片读写已完成，缺 flash 侧 MMU（cache 取指仍在 16 MiB 内） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |

@@ -3411,68 +3411,26 @@ flash.erase_chip();                       // 0xC7
   缓冲区都不碰。每条命令前把 CTRL 写成 `仅 WP 高`（也就是 IDF 的
   `bootloader_flash_execute_command_common` 里 `ctrl.val = 0` 再加 WP），实测立刻变成
   `c8 40 19`；命令结束后把原值写回，控制器恢复 bootloader 留下的样子。
-- **只做到 16 MiB**，原因是**控制器**只能发 24 位地址，不是芯片容量不够。三组实测：
-  ① 把 `usr_addr_bitlen` 设成 32 位读 `0xFFF000`，拿到的仍是 `0xFFF000` 的数据、只是整体后移
-  一个字节（`5a 5b 58 59…` → `5b 58 59 5e…`）——地址只取 `SPI_MEM_ADDR` 的低 24 位，多出的 8
-  个地址拍只是把数据相推后；② 同一地址改用 `0x0B` fast read 加「32 位」设置反而读对，因为它的
-  8 个 dummy 周期正好吃掉那 8 拍；③ `0x13`（4 字节地址读）完全没响应（全 `0xFF`，没人驱动数据
-  线），所以专用 4 字节命令用不了。（`0xB7` 是另一回事：它只有操作码、没有地址相，实测能
-  让芯片进入 4 字节模式，见下面的条目。）
-  越界时 `check()` 直接 assert；ROM 的驱动也停在同一位置（`memspi_host_erase_sector` 里就
-  `assert(start_address < 0x1000000)`）。
-  **注意这只限制我们这条 SPI1 路径**：主机侧 `espflash write-bin 0x1FFF000 …` 能写、`read-flash`
-  能原样读回（且芯片事后仍是 3 字节模式），所以 32 MiB 是能用的——它的 stub 大概是走
-  GPSPI/软件地址相那条路。**运行时读**还有 cache/MMU 这条路（映射区间内任意地址可读）。
-  缺的只是驱动在 >16 MiB 的擦写能力。
-- **能访问的是低半区，而且正是固件住的那一段**：地址只发 24 位，所以窗口是
-  `0x000000`–`0xFFFFFF`；任何 ≥16 MiB 的偏移都会**回绕**到低半区（`0x1000000` → `0x000000`）。
-  这块板子当前的布局整个落在窗口内（`espflash read-flash 0x8000` 读出的分区表）：
-
-  | 偏移 | 内容 |
-  |---|---|
-  | `0x0`–`0x2000` | 二级 bootloader（`0x2000` 起，`0x0` 是空段） |
-  | `0x8000` | 分区表 |
-  | `0x9000`–`0xF000` | `nvs` |
-  | `0xF000`–`0x10000` | `phy_init` |
-  | `0x10000`–`0xFB0000` | `factory` app（当前这个 Rust 程序） |
-
-  高半区 `0x1000000` 起目前是全 `0xFF`。结论：**擦写 `0x0`–`0xFB0000` 就是在动固件**
-  （上一次误擦 `0x0`–`0x10000` 就得重烧 bootloader 才恢复）。`check()` 会拒绝越界，
-  `assert!` 在 release 下也生效，所以走公开 API 不会回绕；但 `erase_chip()`（整片擦）和
-  `regs()`（直接写寄存器）是例外，用它们就要自己负责。
-- **ROM 的 flash 读也是 24 位**（实测，决定了 app 镜像的大小上限）：在 app 里直接调
-  `esp_rom_spiflash_read`（`0x4fc00158`，就是 IDF bootloader 的
-  `bootloader_flash_read_no_decrypt` 用的那个函数），读 `0x1FFF000` 得到的是 `0xFFF000` 的内容
-  （`5a 5b 58 59…`），读 `0x1000000` 得到 `0x0` 的空白（全 `0xFF`，而 `0x0` 本来就是空段）。
-  两条都是纯 24 位截断。同理，**IDF 自己的运行时 `esp_flash_read` 也就到这**。
-- **所以 app 镜像不能跨过 16 MiB**：bootloader 解析镜像时，段**负载**走 `bootloader_mmap`
-  （`esp_image_format.c: process_segment_data`，按空闲 MMU 页数分块重映射，32 位地址没问题，
-  cache 窗口是 64 MiB），但段**头**走 `bootloader_flash_read` → ROM（`process_segment`），
-  而 `next_addr` 是从镜像起点一路累加的。镜像一旦 >16 MiB，第二段的头就落在 16 MiB 之上，
-  读回来是别处的字节 → 解析失败。实际能有多大：**16 MiB − app 偏移**（当前布局约 15.99 MiB），
-  当前分区表给的是 15.7 MiB。
-- **工具链也画了同一条线**：`espflash`（`esp-idf-part`）直接拒绝大于 16 MB 的 app 分区 ——
-  `Partition larger than maximum supported size of 16MB`。所以即使想试，现在的烧录链路
-  也出不了这样的固件。（反过来，IDF 的 `gen_esp32part.py` 没有这条限制。）
-- **要用满 32 MiB 的正确做法不是做大 app**：把大块资源放进**数据分区**，运行时用 MMU 把对应的
-  flash 页映射进 cache 窗口（`0x4000_0000`–`0x4400_0000`，64 KiB 一页、共 1024 页，
-  整片 32 MiB 都能映射）按需读。这样 OTA 只搬应用，资源不必每次搬家校验。
-  `mmu.rs` 目前只暴露了 PSRAM 侧（`0x4800_0000`），flash 侧（`MMU_TARGET_FLASH0`）待补。
-- **试过把 16 MiB 墙真正打破，没成（附两条硬结论）**：芯片侧的 `0xB7`（进入 4 字节地址模式）
-  是**有效**的 —— 发过之后二级 bootloader 立刻报 `Checksum failure` / `invalid header`，因为
-  它仍按 3 字节发地址；说明芯片确实切了模式。但配套的两条路都没走通：
-  ① `SPI_MEM_CACHE_FCTRL.SPI_MEM_CACHE_USR_ADDR_4BYTE`（SPI0+0x3C 的 bit 1，"cache read
-  flash with 4 bytes address"）单独置位会让 cache 立刻失步，程序当场卡死（掉电才恢复）；
-  ② 在 RAM 里用「`0xB7` → 32 位地址读/写/擦 → `0xE9`」括号化单次传输，读 `0x1FFF000`
-  拿到的仍不是 `11 12 …`，而且 `0xE9`（JEDEC 的退出命令）似乎**不生效** —— 每次括号结束
-  后芯片仍停在 4 字节模式，最终把 bootloader 也读崩了。
-  **重要副作用**：4 字节模式是 flash 芯片内部状态，**RST 不清、只有掉电才恢复**；谁在板上
-  发了 `0xB7` 而没成功退出，板子就得断电重来一次。下一轮应该先验证退出命令：GigaDevice
-  这类片子常用 **`0xFF`（Mode Bit Reset）** 而不是 `0xE9`，退出通了整条路才谈得上。
-  代码已回退，驱动仍只做到 16 MiB。
-- **4 字节命令为什么被删掉**：用那样一条命令（`0x21`/`0xDC` + "32 位"地址）曾经把
-  `0x0`–`0x10000` 的 bootloader 擦了——芯片按 4 字节地址取数，而控制器只给了 3 个地址字节，
-  剩下的相位错位。现在这条路径是删掉而不是闲置。
+- **全片 32 MiB 都能读写（已实现）**：短命令（`0x03`/`0x02`/`0x20`/`0xD8`）带 24 位地址，
+  只能到前 16 MiB；芯片另有 4 字节变体 **`0x13` 读 / `0x12` 页写 / `0x21` 扇区擦 / `0xDC` 块擦**，
+  地址相 32 位。`opcode_for()` 按「这次传输的结尾是否越过 16 MiB」自动选，所以**跨界的一次突发也
+  正确**。P4 rev≥1 还要在 `SPI_MEM_CACHE_FCTRL.SPI_MEM_CACHE_USR_ADDR_4BYTE`（SPI1+0x3C bit 1）
+  声明地址相宽度——这正是 IDF `spimem_flash_ll_set_addr_bitlen()` 做的事，之前漏了它，所以最初
+  用 `0x21`/`0xDC` 时芯片只收到 3 个地址字节、把 bootloader 擦了。
+  上板实测（12 项全过）：`0x1FFF000` 读出主机的 `11 12 … 20`；从 `0xFFFFF0` 读 32 字节得到
+  「低半区尾部 `FF` + 主机在 `0x1000000` 写的 `aa bb cc dd`」；在 `0x1EE0000` 写 300 字节后
+  由主机 `espflash read-flash` 复核一致。
+- **仍然停在 16 MiB 的两处（与驱动无关）**：
+  ① **app 镜像**不能跨 16 MiB —— bootloader 用 ROM 的 `esp_rom_spiflash_read` 读段头，实测
+  请求 `0x1FFF000` 返回的是 `0xFFF000` 的字节；`espflash` 也据此拒绝 >16 MB 的 app 分区。
+  ② **cache 窗口**的取指/读仍按 3 字节地址：把 MMU entry 指到物理页 `0x1FF`，读回来是页
+  `0xFF` 的内容。所以资源要么走本驱动的 4 字节命令（慢一点、要停 cache），要么放低 16 MiB。
+- **不要用芯片的 4 字节"模式"（`0xB7`）**：它能进不能退（`0xE9` 实测无效），一旦发出而没退出，
+  二级 bootloader 读不了自己的镜像（它仍发 3 字节），**必须掉电**才恢复——这条踩过两次。
+  上面那套 4 字节 opcode 完全不需要碰这个粘滞状态。
+- **那次误擦的教训保留在此**：用 `0x21`/`0xDC` 却只发 3 个地址字节时，芯片按 4 字节取数，
+  相位错位，把 `0x0`–`0x10000` 的 bootloader 擦了。现在同一个 opcode 配上 32 位地址相就是
+  正确行为——区别只在于 `opcode_for()` 与 `command()` 是否一致。
 - **每次操作都停 L2 cache 并从 RAM 执行**（`cache::suspend` + `#[ramfunc]`）；数据经 64 字节
   栈缓冲区中转，所以可以传 `include_bytes!` 之类的 flash 内数据。
 - **不做**：分区表、OTA、加密、擦除中途的 suspend/resume、四线/双线读（QE 协商）。
