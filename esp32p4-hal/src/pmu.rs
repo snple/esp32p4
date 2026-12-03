@@ -433,17 +433,17 @@ pub struct DeepSleep {
     pub keep_watchdog_running: bool,
     /// Leave the HP power domains powered through the sleep.
     ///
-    /// This is the difference between a sleep that wakes and one that does
-    /// not. Switching an HP domain off — `PD_TOP`, `PD_CNNT`, `PD_HP_CPU` or
-    /// the L2 memories — makes the PMU state machine start the
-    /// `HP_ACTIVE → HP_SLEEP` transition and never finish it: the domain does
-    /// lose power, but `PMU_MAIN_STATE` stays in the switching state forever
-    /// and no wake source is ever serviced, so only a reset of the whole chip
-    /// ends the sleep. The driver's module documentation has the measurements.
+    /// The default cuts `PD_TOP`, `PD_CNNT`, `PD_HP_CPU` and the L2 memories
+    /// and stops the converter; this keeps them up, so their contents — RAM,
+    /// registers, the PSRAM controller's configuration — are still there on the
+    /// other side, and nothing has to be re-initialised. What it does not
+    /// change is that the wake is still a reset of the core: `deep_sleep` never
+    /// returns to its caller either way. It trades a higher sleep current
+    /// (measured: 11 mA cut against tens of mA kept, both dominated by the
+    /// board) for a shorter wake.
     ///
-    /// With the domains kept on the entry completes and the RTC timer wakes the
-    /// chip normally, at `HP_SLEEP` consumption rather than the few
-    /// microamps of a full deep sleep.
+    /// It also skips the cache writeback and the PSRAM supply cut, since
+    /// neither the memory nor its supply is going away.
     pub keep_hp_domains: bool,
 }
 
@@ -1053,8 +1053,8 @@ impl<'d> Pmu<'d> {
         // predates the CPU power domain that the v3 dies have, so it is spelled
         // out here rather than taken from the field constants.
         //
-        // Switching any of them off is what the PMU state machine does not
-        // survive on this die — see [`DeepSleep::keep_hp_domains`].
+        // With `keep_hp_domains` the same state machine is asked only to gate
+        // clocks and stall the core, which is the `HP_SLEEP` preset.
         pmu.hp_sleep_dig_power
             .write_bits(if config.keep_hp_domains {
                 0
