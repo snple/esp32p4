@@ -30,11 +30,13 @@
 //! ```
 //!
 //! The reset is also visible in the ROM's own banner, which runs before anything
-//! of ours: `rst:0x9 (HP_SYS_LP_WDT_RESET)`. That is the reliable evidence on
-//! this board — the boot after the reset sometimes has a USB Serial/JTAG device
-//! that no longer hands bytes to the host, and then our report never appears
-//! (the verdict loop keeps writing every 2 s, so a boot whose console did come
-//! back shows it).
+//! of ours: `rst:0x9 (HP_SYS_LP_WDT_RESET)`.
+//!
+//! The verdict then waits for a reader (`UsbSerialJtag::wait_for_host`) before it
+//! is printed. Without that it would be dropped: the boot after the reset runs
+//! while nobody has the port open, and a byte written then is lost at the first
+//! write (`SERIAL_IN_EP_DATA_FREE` reads 0 without a host). With it, the line
+//! appears the moment `espflash monitor` or `cat /dev/ttyACM0` attaches.
 
 #![no_std]
 #![no_main]
@@ -105,11 +107,14 @@ fn main() -> ! {
         _ => "",
     };
     if !verdict.is_empty() {
-        // The console drops what it cannot hand over while the host is still
-        // reattaching, so the verdict is repeated instead of printed once.
+        // A line written while no host has the port open is dropped at its
+        // first byte, and the boot after a watchdog reset is exactly when nobody
+        // has reattached yet. Wait for a reader instead of printing into the
+        // void — this example has nothing else to do.
+        serial.wait_for_host();
+        let _ = writeln!(serial, "{verdict}");
         loop {
-            let _ = writeln!(serial, "{verdict}");
-            delay::delay_ms(2_000);
+            delay::delay_ms(1_000);
         }
     }
 

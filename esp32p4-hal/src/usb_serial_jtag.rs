@@ -37,10 +37,25 @@
 //!   FIFO stays full with nothing of its own in it, waits instead of writing
 //!   `WR_DONE` again.
 //!
+//! One thing never to do: pulse `LP_AON_CLKRST.RST_EN_USB_DEVICE` to "clear" the
+//! peripheral. ESP-IDF's LL layer has that call, but from an application it
+//! leaves the block enumerated and mute — CDC *and* JTAG — until the board is
+//! power-cycled and re-flashed through the ROM's download mode (measured twice;
+//! the recovery needs BOOT held at reset, since the application on flash would
+//! repeat the reset before the ROM could hand over).
+//!
 //! # Host presence
 //!
-//! There is no way to tell a busy host from an absent one, so the driver never
-//! blocks forever unless asked to:
+//! `SERIAL_IN_EP_DATA_FREE` looks like "the FIFO has room", but it also reads 0
+//! whenever **no host is polling** — measured: `0x0000_0000` with nothing
+//! attached to the port, `0x0000_0002` with it open. So a write without a
+//! terminal loses the bytes at the first byte, not at the hand-over, and the
+//! port is not "dead", it is unattended; [`has_host`](UsbSerialJtag::has_host)
+//! and [`wait_for_host`](UsbSerialJtag::wait_for_host) tell the two apart using
+//! the IN-token interrupt, and the examples that print a one-shot report use
+//! them.
+//!
+//! The driver never blocks forever unless asked to:
 //!
 //! | Method                          | Behaviour                                |
 //! |---------------------------------|------------------------------------------|
@@ -80,6 +95,13 @@ pub const MAX_PACKET_SIZE: usize = 64;
 /// on the way through.
 const EP1_CONF_WR_DONE: u32 = 1 << 0;
 
+/// `INT_RAW.IN_TOKEN_REC_IN_EP1`: the host sent an IN token to the transmit
+/// endpoint. A host with the CDC port open does that once per frame; with the
+/// port closed it does not at all (measured: `0x0000_0003` against
+/// `0x0000_0103`), which makes it the one honest "is anybody reading" signal.
+const IN_TOKEN_REC_IN_EP1: u32 =
+    esp32p4_pac::usb_device::IntRaw::USB_SERIAL_JTAG_IN_TOKEN_REC_IN_EP1_INT_RAW;
+
 /// How long the driver waits for the host to collect a packet, in spin loops.
 ///
 /// One USB full-speed frame is 1 ms, so a few milliseconds are plenty for a
@@ -105,11 +127,10 @@ impl UsbSerialJtag {
     /// reopen the port. Everything the driver relies on is either idempotent or
     /// restored here, so a running bootloader session keeps working.
     ///
-    /// A sleep that stops this peripheral's clock leaves it mid-transfer, and a
-    /// fresh `init` does not by itself clear that: the port can stay silent
-    /// until the chip is power-cycled. Resetting the module here would clear it
-    /// at the cost of forcing a re-enumeration on every boot, so it is left out
-    /// until there is a measurement that says it helps.
+    /// The module is deliberately not reset here: from an application a reset
+    /// leaves the block mute on both the CDC and the JTAG side until the board
+    /// loses power (see the module documentation), which is far worse than the
+    /// mid-transfer state it would clear.
     pub fn init(usb: USB_DEVICE, clkrst: &HP_SYS_CLKRST, aon: &LP_AON_CLKRST) -> Self {
         // APB clock for the register block, plus the 48 MHz clock of the
         // internal full-speed PHY.
@@ -150,6 +171,32 @@ impl UsbSerialJtag {
     #[inline]
     pub fn is_rx_ready(&self) -> bool {
         self.usb.ep1_conf.usb_serial_jtag_serial_out_ep_data_avail()
+    }
+
+    /// Whether a host is polling the transmit endpoint, i.e. whether a line
+    /// written now would actually reach somebody.
+    ///
+    /// `SERIAL_IN_EP_DATA_FREE` is *not* that signal — it reads 1 only while a
+    /// host polls and 0 whenever the port is closed, so "no room" and "nobody
+    /// listening" look the same. The IN-token interrupt tells them apart.
+    ///
+    /// A program whose only output is a report nobody may be waiting for can
+    /// hold it back with [`wait_for_host`](Self::wait_for_host) instead of
+    /// writing into the void (`wdt_sleep` prints its verdict that way).
+    #[inline]
+    pub fn has_host(&self) -> bool {
+        self.usb.int_raw.read_bits() & IN_TOKEN_REC_IN_EP1 != 0
+    }
+
+    /// Blocks until a host opens the port.
+    ///
+    /// Unbounded on purpose: this is for the "print a report and stop" shape,
+    /// where there is nothing else to do. Do not use it in code that has to make
+    /// progress without a terminal.
+    pub fn wait_for_host(&self) {
+        while !self.has_host() {
+            core::hint::spin_loop();
+        }
     }
 
     /// Queue one byte, returning `false` if the TX FIFO is full.

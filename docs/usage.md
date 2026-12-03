@@ -255,13 +255,19 @@ let mut buf = [0u8; 64];
 let n = serial.read(&mut buf);    // 主机发来的字节；没有就返回 0
 ```
 
-- `init` 只打开 APB 时钟、48 MHz PHY 时钟和内部 PHY，**不复位模块**：复位会让
-  设备从主机上消失几百毫秒，`espflash monitor` 得重开串口。
+- `init` 只打开 APB 时钟、48 MHz PHY 时钟和内部 PHY，**不复位模块**。千万**不要**在
+  应用里脉冲 `LP_AON_CLKRST.RST_EN_USB_DEVICE`（IDF 的 LL 层有这一句）：实测它会让
+  CDC 和 JTAG 一起变成“枚举着但不应答”，只能断电并按住 BOOT 复位进下载模式重烧才恢复。
 - 写入 `EP1` 的数据留在 64 字节 TX FIFO 里，`flush()` 置 `EP1_CONF.WR_DONE`
   后才作为一包发给主机。
-- 无法区分「主机很忙」和「没有插线」，因此除 `write_byte` 外的接口都带约
-  10 ms 超时：`write` 返回实际写入字节数，`flush` 返回这一包是否被取走。
-  `write_byte` 在 FIFO 满且无主机时会一直自旋（文档已注明）。
+- **“没有输出”先确认有人在读**：`SERIAL_IN_EP_DATA_FREE` 只在主机打开端口轮询时读 1
+  （实测端口关着是 `0x0000_0000`、打开后是 `0x0000_0002`），所以没人看的时候第一个字节
+  就被丢掉，芯片并不是死了。要判断有没有读者用 `has_host()`（看
+  `INT_RAW.IN_TOKEN_REC_IN_EP1`），一次性报告可以先 `wait_for_host()` 再打印 ——
+  `wdt_sleep` 的结论行就是这么做的。用 `espflash monitor --no-reset` 重连时也见过
+  收不到东西的，换 `cat /dev/ttyACM0` 或重新跑一次 `monitor` 更可靠。
+- 除 `write_byte` 外的接口都带约 10 ms 超时：`write` 返回实际写入字节数，`flush`
+  返回这一包是否被取走。`write_byte` 在 FIFO 满且无主机时会一直自旋（文档已注明）。
 - `HP_SYS_CLKRST` 是借用而不是独占的，所以 USB Serial、GPIO（`Pins::init`）等驱动
   可以同时初始化。
 - USB Serial/JTAG 与 `USB_WRAP` 的 OTG FS 共享两个全速 PHY，默认占用 PHY 0；
