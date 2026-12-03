@@ -1567,8 +1567,13 @@ impl<'d> Pmu<'d> {
     /// domain no time to come back, and the sleep that powers anything down
     /// latches in the switching state.
     ///
-    /// The clock rates are the tree's, not a calibration of the RC oscillators;
-    /// their spread is a few per cent and the counters have room for it.
+    /// The rates are the tree's nominal ones, not a measurement of the RC
+    /// oscillators. These waits are minimum times, and `RC_SLOW` really runs
+    /// some 16 % below its nameplate on this board, so the programmed counts
+    /// come out about 20 % longer than the microseconds above ask for — margin
+    /// against the oscillators drifting with temperature. Feeding the measured
+    /// rate in instead works (every wait was bisected in on its own, in pairs
+    /// and all together) but leaves almost no margin and buys nothing.
     fn program_wait_cycles(&self) {
         let pmu = &self.pmu;
         let slow = |us: u32| us_to_cycles(us, self.clocks.lp_slow_hz());

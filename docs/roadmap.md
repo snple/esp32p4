@@ -60,10 +60,9 @@
 
 | 优先级 | 项目 | 现状 / 下一步 |
 |--------|------|----------------|
-| P3 | 状态机等待周期能否改用实测时钟 | 定时器换算已校准（`timer_hz()` = 113.7 kHz，2 s 的睡眠实测 2.00–2.02 s），但 `SLP_WAKEUP_CNTL3/5/7` 里的等待仍用标称 `slow_hz()`：换成实测值（-16 %）会让浅睡挂住。bisect 已洗清 `program_wait_cycles` 本身（四个单变量、三组两两组合、三者同时都 5/5 返回），剩下的差异只有那次实验动过的 `HP_SLEEP_LP_CK_POWER.XPD_FOSC_CLK` —— 它是 `HP_SLEEP` 状态预设寄存器，运行期改它等于改预设。要用实测值就得先避开写它 |
 | — | 独立模块 | `PAU`（REGDMA 备份恢复、深睡"原地恢复"）、`LP_ANA_PERI`（brownout / PSDET / 模拟比较器）、`LP_I2S` VAD、`LP_SYS` TRNG，见 2.2 |
 
-**三条已闭合的结论**
+**四条已闭合的结论**
 
 - **深睡里保不住 HP 域的任何内容，`Keep::ALL` 也不行**（示例 `keep_domains`，五种掩码
   逐一实测）。原因在状态机的目的状态：深睡的落点是 `LP_SLEEP`，而
@@ -99,6 +98,19 @@
   立刻没输出、`probe-rs` 报 `Timeout during DMI access`，只能手动“按住 BOOT 再 RST”进下载
   模式重烧才恢复。所以“环路能否把偏置从错误值拉回来”这个实验**不要重做**；正常用法是
   交接完 `DBIAS` 就停在修剪值（24），直接 engage。
+
+- **状态机等待周期就留在标称时钟上**（不用 `timer_hz()` 的实测值）。bisect 已证明换过去
+  能跑：`program_wait_cycles` 里三处慢时钟等待（`SLP_WAKEUP_CNTL3` 的 `MIN_SLP_VAL`、
+  `SLP_WAKEUP_CNTL5` 的 `LP_ANA_WAIT`、`SLP_WAKEUP_CNTL7` 的 `ANA_WAIT`）单改、两两组合、
+  三者同时都 5/5 返回；快时钟侧（`POWER_WAIT_TIMER0/1`、`POWER_CK_WAIT_CNTL`）同样返回。
+  当年“把实测值喂给 `lp_slow_hz()`/`lp_fast_hz()` 就挂”与等待周期无关 —— 那轮实验还为了
+  量 RC_FAST 在运行期写了 `HP_SLEEP_LP_CK_POWER.XPD_FOSC_CLK`，而它是 `HP_SLEEP` 的**状态
+  预设**，状态机入睡/唤醒时按它配置振荡器。保留标称值的真正理由不是“改了会挂”，而是这些
+  等待是**最小时间**要求：本板 `RC_SLOW` 实测 113.7 kHz（标称 136 kHz，-16 %），按标称
+  换算出的周期数正好比精确值宽约 20 %，这点余量吸收 RC 振荡器的温漂；换成实测值把余量
+  压到零，没有任何可测收益。IDF 也用标称值。
+- **别在运行期写状态预设寄存器**（`HP_SLEEP_*` / `LP_SLEEP_*` 的电源与时钟预设）。要碰就
+  先读回原值、用完写回；RC_FAST 校准就卡在这里。
 
 **已排除（结论明确，不要再试）**
 
