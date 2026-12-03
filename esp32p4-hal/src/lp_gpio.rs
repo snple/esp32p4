@@ -14,6 +14,8 @@
 
 use esp32p4_pac::{LP_GPIO, LP_IO_MUX, LP_PERI, lp_gpio, lp_io_mux, lp_peri};
 
+use crate::gpio::InterruptType;
+
 /// Number of LP pads.
 pub const COUNT: u8 = 16;
 
@@ -115,4 +117,57 @@ pub fn drive(pin: u8, high: bool) {
     } else {
         gpio().out_w1tc.write_bits(1 << pin);
     }
+}
+
+/// Turns on the clock the LP pads' wake-up detector samples on.
+///
+/// The detector is part of the always-on domain, but it samples the pads on the
+/// LP IO clock, which comes out of reset off. ESP-IDF does the same before a
+/// sleep that arms a pad source (`rtcio_ll_enable_io_clock` plus
+/// `io_mux_enable_lp_io_clock`).
+pub(crate) fn enable_wakeup_sampling() {
+    let peri = unsafe { &*LP_PERI::PTR };
+    peri.clk_en
+        .modify_bits(|v| v | lp_peri::ClkEn::CK_EN_LP_IOMUX);
+    unsafe { &*LP_IO_MUX::PTR }.clk_en.write_bits(1);
+    gpio().clk_en.write_bits(1);
+}
+
+/// Arms one pad's own detector in the LP GPIO block (`LP_GPIO_PINn`).
+///
+/// That block's `INT_TYPE` takes edges as well as levels, and an edge is latched
+/// until `EDGE_WAKEUP_CLR`; a latch left over from an earlier session would end
+/// the next sleep at once, so it is dropped here.
+pub(crate) fn configure_wakeup(pin: u8, trigger: InterruptType) {
+    assert!(pin < COUNT, "LP GPIO only has pins 0..=15");
+    // SAFETY: `PINn` is `PIN0` plus 4 * n, and the block has all 16.
+    let pin_reg = unsafe {
+        let base = LP_GPIO::PTR as *mut u8;
+        &mut *(base.add(PIN_BASE + 4 * pin as usize) as *mut u32)
+    };
+    let armed = (*pin_reg
+        & !(lp_gpio::Pin0::REG_GPIO_PIN0_INT_TYPE_MASK
+            | lp_gpio::Pin0::REG_GPIO_PIN0_WAKEUP_ENABLE_MASK))
+        | ((trigger as u32) << lp_gpio::Pin0::REG_GPIO_PIN0_INT_TYPE_OFFSET)
+        | lp_gpio::Pin0::REG_GPIO_PIN0_WAKEUP_ENABLE;
+    *pin_reg = armed | lp_gpio::Pin0::REG_GPIO_PIN0_EDGE_WAKEUP_CLR;
+    *pin_reg = armed;
+}
+
+/// The pads whose wake-up condition was met, as a bitmap.
+///
+/// This is the LP GPIO block's own status, the one
+/// [`Pmu::wakeup_lp_gpio`](crate::pmu::Pmu::wakeup_lp_gpio) leaves behind and the
+/// one ESP-IDF's `esp_sleep_get_gpio_wakeup_status` reads. The HP pads' level
+/// detector is a different block with a different status register: that one
+/// latches into `GPIO_STATUS`, which
+/// [`Pin::interrupt_status`](crate::gpio::Pin::interrupt_status) reads, and it
+/// leaves this register clear.
+pub fn wakeup_status() -> u16 {
+    gpio().status.read_bits() as u16
+}
+
+/// Drops the status bits a previous wake left behind.
+pub(crate) fn clear_wakeup_status() {
+    gpio().status_w1tc.write_bits(u16::MAX as u32);
 }

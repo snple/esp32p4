@@ -27,7 +27,9 @@ USB、网络、DMA、PWM 和定时器。
 | `uart_wake` | 浅睡被 **UART 自己的边沿计数器**唤醒：LP 核驱动 LP pad GPIO4，板上 GPIO4–GPIO5 短接，GPIO5 经 GPIO 矩阵接进 `UART0_RXD`，`set_wakeup_edges(100)` 后 `wake cause 0x100`（约 400 ms），另 arm `TIMER0` 做兜底。**只能浅睡**——UART 在 `PD_TOP` 里，深睡掉电 |
 | `lp_self_sleep` | LP 核自己请求入睡（`PMU_LP_CPU_PWR1.SLEEP_REQ`），HP 侧 `trigger_lp_core()` 把它叫回来：入睡时心跳冻结、状态 `Sleeping`；触发后 LP 镜像**从入口重启**（`boots 1 → 2`），而不是续跑 |
 | `deep_sleep_lp_wake` | 深睡只被 LP 核唤醒：没有定时器、没有引脚，LP 镜像等 500 ms 后写 `PMU_HP_LP_CPU_COMM.LP_TRIGGER_HP`，唤醒原因是 `0x2` |
-| `lp_pin_wake` | 深睡被**真实的 LP 引脚边沿**唤醒：HP 把 LP GPIO0 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x1`（不需要跳线） |
+| `lp_pin_wake` | 深睡被**真实的 LP 引脚电平**唤醒：HP 把 LP GPIO8 配成输出并 arm `EXT_IO` 高电平，LP 镜像 500 ms 后拉高它，唤醒原因 `0x1000`、`pins_woken()==0x100`（不需要跳线；用 8 号脚是为了同时证明位图是 `u16`） |
+| `lp_gpio_wake` | 深睡被 **LP GPIO 自己的边沿检测器**唤醒（`Wakeup::LP_GPIO`）：`wakeup_lp_gpio(1<<8, PositiveEdge)` + `DeepSleep::with_lp_peripherals()`，LP 镜像拉高 LP GPIO8，唤醒原因 `0x200`、`lp_gpio::wakeup_status()==0x100` |
+| `gpio_wake` | **浅睡**被 **HP GPIO 的逐脚电平检测器**唤醒（`Wakeup::HP_GPIO`）：LP 核驱动 GPIO4、板上 GPIO4–GPIO5 短接，GPIO5 作普通 HP 输入，`wakeup_gpio(1<<5, 1<<5)` 后原因 `0x4`、`GPIO_STATUS` 的 bit5 置位 |
 | `sleep_current` | 测待机电流用：几乎全部时间在睡，每轮醒一次打印复位原因与唤醒原因；`MODE` 可选关域深睡 / 保域深睡 / 浅睡 / 常亮，用来对比。**测量时必须拔掉控制台**——挂着 USB Serial/JTAG 时主机每次打开端口都会以 `rst:0x17` 复位芯片，把睡眠截断 |
 | `psram` | 初始化封装内 PSRAM，整体作为全局堆使用 |
 | `psram_split` | 把 PSRAM 分成「cached 全局堆 + uncached DMA 池」两部分 |
@@ -2438,6 +2440,23 @@ XTAL/PLL 保持供电和全部断电两种配置都验证过（后者同时验�
   睡眠电流高得多。**注意：各个域单独生效与否还没有独立测量过**，只有"全保"和"全关"两档
   上过板。
 - **唤醒仍然是核复位**：`deep_sleep` 不返回到调用点，保域只是让内容留下来。
+
+**引脚唤醒有两条路，别混用**（TRM 第 11 章「GPIO 唤醒」）：
+
+| 唤醒源 | 寄存器 | 条件 | 能结束哪种睡眠 | 状态在哪 |
+|--------|--------|------|----------------|----------|
+| `Wakeup::EXT_IO` | `PMU_EXT_WAKEUP_SEL/LV/ST` | 电平，逐脚选高/低 | 深睡、浅睡 | `pins_woken()`（16 位） |
+| `Wakeup::LP_GPIO` | `LP_GPIO_PINn.WAKEUP_ENABLE/INT_TYPE` | 边沿 + 电平 | 深睡 | `lp_gpio::wakeup_status()` |
+| `Wakeup::HP_GPIO` | `GPIO_PINn.WAKEUP_ENABLE/INT_TYPE` | 只电平（4/5） | **只有浅睡** | `GPIO_STATUS`（`Pin::interrupt_status()`） |
+
+- `Pmu::wakeup_pins(pins: u16, high: u16)` 是 `EXT_IO`：管脚 0–15、只能电平，
+  `pins_woken()` 回读也升到 16 位（`pins 0x100` 就是 8 号脚）。
+- `Pmu::wakeup_lp_gpio(pins: u16, trigger: InterruptType)` 是深睡里唯一支持**边沿**的
+  pad 源。TRM 要求 LP 外设域不掉电，所以配 `DeepSleep::with_lp_peripherals()`
+  （本板实测不带它也能唤醒，按文档写更稳）。**`INT_TYPE = 0` 等于没开检测器** ——
+  先 `lp_gpio::arm_wakeup_output()` 再 arm `LP_GPIO` 是以前失败的原因。
+- `Pmu::wakeup_gpio(pins: u64, high: u64)` 是 `HP_GPIO`：管脚 0–54、只能电平，只对浅睡
+  有效（HP 掉电后没有东西拿来比较）。两条 pad 路都需要 LP IO 时钟，驱动会替你打开。
 
 为待机电流做的三处取舍（都与 IDF 的深睡预设一致）：
 

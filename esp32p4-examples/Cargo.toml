@@ -354,6 +354,16 @@ path = "src/lp_pin_wake.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "lp_gpio_wake"
+path = "src/lp_gpio_wake.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "gpio_wake"
+path = "src/gpio_wake.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "deep_sleep_lp_wake"
 path = "src/deep_sleep_lp_wake.rs"
 required-features = ["defmt"]

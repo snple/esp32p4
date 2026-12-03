@@ -1,18 +1,27 @@
-//! Deep sleep ended by a *real* LP pin edge.
+//! Deep sleep ended by a *real* LP pin level, on a pad past the low byte.
 //!
-//! The HP core configures LP pad GPIO0 as an output the LP core can drive, arms
+//! The HP core configures LP pad GPIO8 as an output the LP core can drive, arms
 //! `Wakeup::EXT_IO` on it at the high level, starts an LP image and sleeps. The
 //! image waits half a second and drives the pad high; the wake logic compares the
-//! pad's level while the HP domain is gone, and that edge ends the sleep.
+//! pad's level while the HP domain is gone, and that level change ends the sleep.
 //!
-//! The earlier `deep_sleep` runs armed `EXT_IO` but nothing ever moved a pin, so
-//! this closes the one wake source that had only been proven "armed".
+//! The pad is deliberately GPIO8: `EXT_IO` has one bit per LP pad and the
+//! driver's bitmap is a `u16`, so a pad above 7 exercises the widened mask and
+//! shows up as `pins 0x100` rather than `0x1`.
+//!
+//! An RTC-timer wake is armed as well, so a pad that never moves ends in a
+//! report instead of a board that never comes back — the RTC watchdog has never
+//! been observed to fire in a deep sleep on this die.
+//!
+//! The console re-enumerates across the sleep, so the report below is printed by
+//! the boot *after* the wake and the host has to attach first; run it under
+//! `espflash monitor` and expect the "connecting" line before the report.
 //!
 //! ```text
-//! cargo run --bin lp_pin_wake
+//! cargo run --release --bin lp_pin_wake
 //! -->
-//! reset Some(PowerDown), wake cause 0x1000, pins 0x1
-//! the LP core drove pad 0 high after 68000 ticks
+//! deep sleeping on pad 8 at the high level; the LP core drives it in 500 ms
+//! reset Some(CorePmuPowerDown), wake cause 0x1000, pins 0x100 — the pad woke it
 //! ```
 
 #![no_std]
@@ -32,18 +41,19 @@ use esp32p4_hal::lp_gpio;
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::pmu::{DeepSleep, Pmu, Wakeup};
-use esp32p4_hal::system::{Cpu, ResetReason, reset_reason};
+use esp32p4_hal::system::{Cpu, reset_reason};
 use esp32p4_hal::usb_serial_jtag::UsbSerialJtag;
 use esp32p4_lp::abi::{LP_SHARED_ADDR, LpShared};
 use esp32p4_lp::{Config, LpClockSource, LpCore};
 
 const LP_WAKE: &[u8] = include_bytes!(concat!(env!("ESP32P4_LP_IMAGES"), "/lp_pin_wake.elf"));
 
-/// The pad the LP core drives, and the one `EXT_IO` watches.
-const PIN: u8 = 0;
+/// The pad the LP core drives, and the bit `EXT_IO` watches.
+const PIN: u8 = 8;
 /// How long the LP core waits before it moves the pad.
 const WAKE_DELAY_MS: u32 = 500;
-const WATCHDOG_SECONDS: u32 = 5;
+/// Escape hatch: how long the timer is given before it ends the sleep itself.
+const FALLBACK_SECONDS: u32 = 5;
 
 #[main]
 fn main() -> ! {
@@ -59,12 +69,14 @@ fn main() -> ! {
     let shared = unsafe { LpShared::at(LP_SHARED_ADDR) };
     disarm_rtc_watchdog();
 
+    // `Pmu::deep_sleep` leaves a bit in `LP_STORE8` (the word the ROM reads to
+    // recognise the deep-sleep wake path); only a real sleep wake set it, so it
+    // is what makes the status registers below trustworthy.
     let lp_sys = unsafe { &*esp32p4_hal::pac::LP_SYS::PTR };
     let woke = lp_sys.lp_store8.read_bits() & 1 != 0;
     lp_sys.lp_store8.modify_bits(|v| v & !1);
-    let reset = reset_reason(Cpu::ProCpu);
-    if woke || reset == Some(ResetReason::SysRwdg) {
-        report_wake(dp.PMU, dp.LP_TIMER, &clocks, &shared, &mut serial);
+    if woke {
+        report_wake(&shared, &mut serial);
     }
 
     // The pad the wake logic watches: an LP output, starting low.
@@ -91,46 +103,41 @@ fn main() -> ! {
     let (_, _, pmu_regs) = lp.release();
     let pmu = Pmu::init(pmu_regs, dp.LP_TIMER, &clocks);
 
-    // Level-triggered on the high level: the pad is low now, so the edge the LP
-    // core makes is what ends the sleep.
+    // Level-triggered on the high level: the pad is low now, so the level change
+    // the LP core makes is what ends the sleep.
     pmu.wakeup_pins(1 << PIN, 1 << PIN);
-    arm_rtc_watchdog(pmu.timer_hz().saturating_mul(WATCHDOG_SECONDS));
+    pmu.wakeup_timer(u64::from(FALLBACK_SECONDS) * 1_000_000);
     let _ = writeln!(
         serial,
         "deep sleeping on pad {PIN} at the high level; the LP core drives it in {WAKE_DELAY_MS} ms"
     );
     delay::delay_ms(300);
     shared.set_arg0(pmu.timer_hz() / 1_000 * WAKE_DELAY_MS);
-    pmu.deep_sleep(Wakeup::EXT_IO, DeepSleep::new().keep_watchdog_running());
+    shared.set_arg1(1 << PIN);
+    pmu.deep_sleep(Wakeup::EXT_IO | Wakeup::TIMER0, DeepSleep::new());
 }
 
-fn report_wake(
-    pmu_block: esp32p4_hal::pac::PMU,
-    timer: esp32p4_hal::pac::LP_TIMER,
-    clocks: &ClockTree,
-    shared: &LpShared,
-    serial: &mut UsbSerialJtag,
-) -> ! {
-    let pmu = Pmu::init(pmu_block, timer, clocks);
-    delay::delay_ms(1_500);
-    let cause = pmu.wake_cause();
+fn report_wake(shared: &LpShared, serial: &mut UsbSerialJtag) {
+    let pmu = unsafe { &*esp32p4_hal::pac::PMU::PTR };
+    let cause = pmu.slp_wakeup_status0.read_bits()
+        & esp32p4_hal::pac::pmu::SlpWakeupStatus0::WAKEUP_CAUSE_MASK;
+    let pins = pmu.ext_wakeup_st.read_bits() as u16;
+    let by_pad = cause & Wakeup::EXT_IO.bits() != 0 && pins == 1 << PIN;
     let _ = writeln!(
         serial,
-        "reset {:?}, wake cause {:#x}, pins {:#x}",
+        "reset {:?}, wake cause {cause:#x}, pins {pins:#x} — {}",
         reset_reason(Cpu::ProCpu),
-        cause.bits(),
-        pmu.pins_woken()
+        if by_pad {
+            "the pad woke it"
+        } else {
+            "FAIL: the timer ended it"
+        }
     );
-    if reset_reason(Cpu::ProCpu) == Some(ResetReason::SysRwdg) {
-        let _ = writeln!(serial, "the watchdog ended it: the pad was never driven");
-        park();
-    }
     let _ = writeln!(
         serial,
         "the LP core drove pad {PIN} high after {} ticks",
         shared.slot(2)
     );
-    park();
 }
 
 fn park() -> ! {
@@ -160,29 +167,5 @@ fn disarm_rtc_watchdog() {
         wdt.config0.modify_bits(|v| v & !(1 << 31));
         wdt.wprotect.write_bits(0);
         wdt.int_clr.write_bits(u32::MAX);
-    }
-}
-
-fn arm_rtc_watchdog(ticks: u32) {
-    use esp32p4_hal::pac::{LP_AON_CLKRST, LP_WDT};
-
-    unsafe {
-        (&*LP_AON_CLKRST::PTR)
-            .lp_aonclkrst_lp_rst_en
-            .modify_bits(|v| {
-                v & !esp32p4_hal::pac::lp_aon_clkrst::LpAonclkrstLpRstEn::LP_AONCLKRST_RST_EN_LP_WDT
-            });
-        let wdt = &*LP_WDT::PTR;
-        wdt.wprotect.write_bits(0x50d8_3aa1);
-        wdt.date
-            .modify_bits(|v| v | esp32p4_hal::pac::lp_wdt::Date::CLK_EN);
-        wdt.config0
-            .write_bits((1 << 31) | (3 << 28) | (3 << 13) | (1 << 11) | (1 << 10));
-        // The hold value counts at 1/2^(1 + `EFUSE_WDT_DELAY_SEL`) of the slow clock
-        // (TRM: `startup_timeout = value * 2^(sel+1)`; this die has sel = 0).
-        wdt.config1.write_bits(ticks >> 1);
-        wdt.wprotect.write_bits(0);
-        wdt.int_clr.write_bits(u32::MAX);
-        wdt.feed.write_bits(esp32p4_hal::pac::lp_wdt::Feed::FEED);
     }
 }

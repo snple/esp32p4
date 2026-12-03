@@ -1,9 +1,13 @@
-//! Drives an LP pad after a delay, so the HP core's `EXT_IO` wake has a real
-//! edge to see.
+//! Drives an LP pad after a delay, so the HP core's pad wake has a real level
+//! change to see.
 //!
 //! The HP side configures the pad (`esp32p4_hal::lp_gpio::arm_wakeup_output`)
-//! and arms `Wakeup::EXT_IO` on it, then sleeps. This image waits `arg0` RTC
-//! ticks and drives the pad high through `LP_GPIO_OUT_W1TS`.
+//! and arms a pad wake source on it, then sleeps. This image waits `arg0` RTC
+//! ticks and drives the pads in `arg1` high, then holds them there.
+//!
+//! `arg1` is a one-hot LP GPIO mask, so the same image serves a deep sleep's
+//! `EXT_IO` comparator, the LP GPIO block's own edge detector and a light
+//! sleep's HP GPIO level detector.
 //!
 //! | Slot | Meaning |
 //! |------|---------|
@@ -30,16 +34,18 @@ pub extern "C" fn main() -> ! {
     let start = timer.now();
     shared.set_slot(0, start as u32);
 
-    while shared.arg0() == 0 {
+    while shared.arg0() == 0 || shared.arg1() == 0 {
         core::hint::spin_loop();
     }
     let ticks = shared.arg0() as u64;
+    let pads = shared.arg1();
     while timer.now().wrapping_sub(start) < ticks {
         core::hint::spin_loop();
     }
 
-    // SAFETY: a fixed register in the always-on block; bit 0 is pad GPIO0.
-    unsafe { (LP_GPIO_OUT_W1TS as *mut u32).write_volatile(1) };
+    // SAFETY: a fixed register in the always-on block; the HP side configured
+    // these pads as LP outputs.
+    unsafe { (LP_GPIO_OUT_W1TS as *mut u32).write_volatile(pads) };
     let fired = timer.now();
     shared.set_slot(1, fired as u32);
     shared.set_slot(2, fired.wrapping_sub(start) as u32);

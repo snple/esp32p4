@@ -27,18 +27,24 @@
 //! [`Wakeup`] is a bitmask that mirrors the hardware: the same bits select a
 //! source in `PMU_SLP_WAKEUP_CNTL2` and report it in `PMU_SLP_WAKEUP_STATUS0`,
 //! so what a sleep returns can be compared with what was armed. This driver
-//! sets up the two sources that need nothing but the PMU:
+//! sets up every source that needs nothing but the PMU and the pads themselves:
 //!
 //! - [`Wakeup::TIMER0`] — `RTC_TIMER` comparator 0. [`Pmu::wakeup_timer`] arms
 //!   it from a duration and [`Pmu::wakeup_timer_ticks`] from raw ticks.
-//! - [`Wakeup::EXT_IO`] — LP pins 0–7. [`Pmu::wakeup_pins`] arms them; the pads
-//!   themselves are `esp32p4-lp`'s `LpPin`, which has to put them into input
-//!   mode first.
+//! - [`Wakeup::EXT_IO`] — LP pins 0–15, a level comparator in the always-on
+//!   domain. [`Pmu::wakeup_pins`] arms them; the pads themselves are
+//!   `esp32p4-lp`'s `LpPin`, which has to put them into input mode first.
+//! - [`Wakeup::LP_GPIO`] — the LP GPIO block's own per-pad edge/level detector.
+//!   [`Pmu::wakeup_lp_gpio`] arms it; this is the deep-sleep source that accepts
+//!   edges.
+//! - [`Wakeup::HP_GPIO`] — the HP GPIO block's per-pad level detector.
+//!   [`Pmu::wakeup_gpio`] arms it, and it only reaches a light sleep: with the
+//!   HP domain powered down there is nothing left to compare.
 //!
-//! The other sources (HP UART, LP UART, HP GPIO, USB, SDIO, touch, LP core)
-//! need their own peripheral armed as well. They are listed so a cause can be
-//! decoded, and so a caller can add the missing piece itself; a sleep that
-//! enables only those never wakes up.
+//! The other sources (HP UART, LP UART, USB, SDIO, touch, LP core) need their
+//! own peripheral armed as well. They are listed so a cause can be decoded, and
+//! so a caller can add the missing piece itself; a sleep that enables only those
+//! never wakes up.
 //!
 //! # Example
 //!
@@ -198,6 +204,8 @@ use esp32p4_pac::{
 };
 
 use crate::clock::{ClockTree, Pll, RootSource, SocDividers};
+use crate::gpio::InterruptType;
+use crate::lp_gpio;
 use crate::ramfunc;
 
 /// Bits of `PMU_SLP_WAKEUP_CNTL2` / `PMU_SLP_WAKEUP_STATUS0` (TRM table 16.3-1).
@@ -240,12 +248,10 @@ impl Wakeup {
     /// The LP GPIO peripheral: a pad edge or level, watched from the always-on
     /// domain.
     ///
-    /// TRM 10.4.6.2 is the one place that describes a pad waking a deep sleep:
-    /// `LP_GPIO_PINn.WAKEUP_ENABLE` plus `INT_TYPE`, valid while the LP
-    /// peripheral domain is not power-gated. It is the documented source for
-    /// this, but on this board it has **not** been observed to wake a sleep
-    /// yet — see the roadmap's `pmu` notes — so [`EXT_IO`](Self::EXT_IO) stays
-    /// the verified path.
+    /// TRM chapter 11 ("LP GPIO 唤醒") is the one place that describes a pad
+    /// waking a deep sleep: `LP_GPIO_PINn.WAKEUP_ENABLE` plus `INT_TYPE`. Arm it
+    /// with [`Pmu::wakeup_lp_gpio`], which sets both — an enable without an
+    /// `INT_TYPE` is a condition the hardware ignores.
     pub const LP_GPIO: Self = Self(1 << 9);
     /// LP UART.
     ///
@@ -811,16 +817,18 @@ impl<'d> Pmu<'d> {
         self.timer.int_clr.write_bits(u32::MAX);
     }
 
-    /// Arms [`Wakeup::EXT_IO`] for LP pins 0–7.
+    /// Arms [`Wakeup::EXT_IO`] for the LP pins in `pins`.
     ///
     /// `pins` is the bitmap of pins that may wake the chip and `high` is the
     /// bitmap of those that wake on a high level; a pin in `pins` but not in
-    /// `high` wakes on a low level. A zero `pins` disables the source.
+    /// `high` wakes on a low level. A zero `pins` disables the source. There are
+    /// 16 LP pads, so the bitmap is a `u16`; the register has room for 32 but
+    /// only these 16 bits are wired up.
     ///
     /// The pads have to be inputs already: `esp32p4-lp`'s `LpPin` puts them into
     /// that state and enables the input path. A pin driven by the LP GPIO
     /// matrix keeps its level, which is what makes it a wake-up source at all.
-    pub fn wakeup_pins(&self, pins: u8, high: u8) {
+    pub fn wakeup_pins(&self, pins: u16, high: u16) {
         let pmu = &self.pmu;
         pmu.ext_wakeup_sel.write_bits(u32::from(pins));
         pmu.ext_wakeup_lv.write_bits(u32::from(pins & high));
@@ -835,8 +843,107 @@ impl<'d> Pmu<'d> {
     /// The LP pins that woke the chip, as a bitmap. Only meaningful when
     /// [`Wakeup::EXT_IO`] is among the causes.
     #[inline]
-    pub fn pins_woken(&self) -> u8 {
-        self.pmu.ext_wakeup_st.read_bits() as u8
+    pub fn pins_woken(&self) -> u16 {
+        self.pmu.ext_wakeup_st.read_bits() as u16
+    }
+
+    /// Arms [`Wakeup::LP_GPIO`]: the LP GPIO block's own detector on a pad.
+    ///
+    /// This is the pad wake the reference manual gives for a **deep** sleep
+    /// (chapter 11, "LP GPIO 唤醒"): each pad has a `WAKEUP_ENABLE` and an
+    /// `INT_TYPE` in the LP GPIO block, it accepts edges as well as levels, and
+    /// the manual makes it conditional on the LP peripheral domain being
+    /// powered — so [`DeepSleep::with_lp_peripherals`] is the safe pairing.
+    /// Measured on this board (`lp_gpio_wake`): the detector also fires from a
+    /// plain deep sleep, with `LP_SLEEP_LP_DIG_POWER` reading back
+    /// `0x80000000`, which the manual does not explain; the driver takes the
+    /// documented route rather than rely on it.
+    ///
+    /// An `INT_TYPE` of zero means "no condition", so a pad armed through
+    /// [`lp_gpio::arm_wakeup_output`] — which only sets the enable bit for the
+    /// `EXT_IO` comparator — does *not* wake anything until this call gives it
+    /// one. That, not the domain, is what the earlier attempts at this source
+    /// were missing.
+    ///
+    /// [`Wakeup::HP_GPIO`] is the other way round: it needs the HP domain alive
+    /// and only works from a light sleep.
+    ///
+    /// The pad's electrical side is the caller's: it has to be an input
+    /// (`lp_gpio::arm_wakeup_output` leaves a driven output that also works,
+    /// because the detector reads the pad's level, not its direction).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `pins` names a pad above 15.
+    pub fn wakeup_lp_gpio(&self, pins: u16, trigger: InterruptType) {
+        lp_gpio::enable_wakeup_sampling();
+        for pin in 0..lp_gpio::COUNT {
+            if pins & (1 << pin) != 0 {
+                lp_gpio::configure_wakeup(pin, trigger);
+            }
+        }
+        // A latch another session left behind reads as if this sleep had fired.
+        lp_gpio::clear_wakeup_status();
+    }
+
+    /// Arms [`Wakeup::HP_GPIO`]: the HP GPIO block's per-pad level detector.
+    ///
+    /// `pins` is the bitmap of pads that may wake the chip and `high` the bitmap
+    /// of those that wake on a high level; a pad in `pins` but not in `high`
+    /// wakes on a low level. A zero `pins` disables the source.
+    ///
+    /// TRM chapter 11 is explicit that this one only reaches a light sleep:
+    /// while the HP system is merely clock-gated the detector compares the pad
+    /// against `GPIO_PINn.INT_TYPE`, and with the HP domain powered down there is
+    /// nothing left to compare. A deep sleep needs [`wakeup_lp_gpio`] or
+    /// [`wakeup_pins`].
+    ///
+    /// The pad still has to be an HP GPIO input: the detector samples what the
+    /// GPIO peripheral sees, so a pad the LP matrix owns does not reach it.
+    ///
+    /// Afterwards, `GPIO_STATUS`/`GPIO_STATUS1` say which pads met the
+    /// condition — [`Pin::interrupt_status`](crate::gpio::Pin::interrupt_status)
+    /// reads one — and this call clears those bits before arming. The LP GPIO
+    /// block's own status ([`lp_gpio::wakeup_status`]) is a different register
+    /// and stays clear on this path.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `pins` names a pad above 54.
+    pub fn wakeup_gpio(&self, pins: u64, high: u64) {
+        assert!(pins >> 55 == 0, "the HP GPIO block only has pads 0..=54");
+        // The detector counts on the LP IO clock even for the HP pads' path,
+        // and it is off by default (`rtc_io_ll.h`: "LP_IO Wake-up function does
+        // not depend on LP_IO Matrix, but uses its clock to sample").
+        lp_gpio::enable_wakeup_sampling();
+        for pin in 0..55u32 {
+            if pins & (1 << pin) == 0 {
+                continue;
+            }
+            let level = if high & (1 << pin) != 0 {
+                InterruptType::HighLevel
+            } else {
+                InterruptType::LowLevel
+            };
+            // SAFETY: `GPIO_PINn` is `PIN0` plus 4 * n, and the block has a
+            // register for every pad up to 54.
+            let pin_reg = unsafe {
+                let base = esp32p4_pac::GPIO::PTR as *mut u8;
+                &mut *(base.add(GPIO_PIN_BASE + 4 * pin as usize) as *mut u32)
+            };
+            let type_bits = (level as u32) << esp32p4_pac::gpio::Pin0::INT_TYPE_OFFSET;
+            let value = *pin_reg;
+            *pin_reg = (value
+                & !(esp32p4_pac::gpio::Pin0::INT_TYPE_MASK
+                    | esp32p4_pac::gpio::Pin0::WAKEUP_ENABLE_MASK))
+                | type_bits
+                | esp32p4_pac::gpio::Pin0::WAKEUP_ENABLE;
+        }
+        // The pads' own status latch is what reports this wake afterwards, so a
+        // bit another session left behind would read as if this sleep had fired.
+        let gpio = unsafe { &*esp32p4_pac::GPIO::PTR };
+        gpio.status_w1tc.write_bits(pins as u32);
+        gpio.status1_w1tc.write_bits((pins >> 32) as u32);
     }
 
     /// The sources that woke the chip.
@@ -1620,6 +1727,8 @@ const LP_FIB_SEL_SWITCH: u32 = 0xef;
 /// the v3 dies added, and the PAC's register map predates it, so it is reached
 /// by offset like `PMU_DCM_CTRL` above.
 const PMU_POWER_PD_HP_CPU_CNTL_OFFSET: usize = 0x218;
+/// `GPIO_PIN0` is at `0x74` in the HP GPIO block, one word per pad.
+const GPIO_PIN_BASE: usize = 0x74;
 
 /// Drops the force overrides the reset values put on the power domains.
 ///
