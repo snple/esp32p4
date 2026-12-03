@@ -1299,8 +1299,7 @@ dma.copy(MemChannel::Ch1, &src, &mut dst, &descriptors).unwrap();
   12 字节描述符在奇数下标（`+12`）上会被引擎判成 `DSCR_ERR`——SPI 收发的第一个测试就是这样
   挂住的。`Descriptor` 因此带 `align(8)` 并补到 16 字节（第 4 个字不用），同一条描述符链
   两个控制器都能跑；AHB 侧回归通过（`uart_dma`、`dma_mem2mem` 逐字节校验，`i2s` 的
-  DMA 数据校验也通过；`i2s` 示例里 `stream` 那一项是早就存在的时基问题，见
-  [roadmap](roadmap.md)）；
+  DMA 数据校验也通过）；
 - **描述符要用非缓存别名访问**：P4 的片内 SRAM（`0x4FF0_0000`）和 PSRAM
   （`0x4800_0000`）都过 cache，CPU 写进缓存里的描述符引擎读不到 —— 实测引擎直接回
   `DescriptorError`。`Chain::mount` 因此用 `+0x4000_0000` 的直通别名（
@@ -1310,7 +1309,7 @@ dma.copy(MemChannel::Ch1, &src, &mut dst, &descriptors).unwrap();
   一致），描述符与缓冲区都要落在里面。直通别名（`0x8FF0_0000`、`0x8800_0000`）在窗口外，
   引擎会拒绝，所以 DMA 缓冲区放片内 SRAM 或 cached PSRAM 窗口。片内 SRAM 的读写
   `copy` 已经处理好 cache；cached PSRAM 虽然引擎能写对，但本仓库的 `cache` 维护还回读不到
-  引擎写的数据（见 [roadmap](roadmap.md)），暂按片内 SRAM 使用。
+  引擎写的数据，暂按片内 SRAM 使用。
 - **AXI 侧有两个窗口**：`AXI_DMA` 分别校验片内（`0x4FC0_0000..0x4FFC_0000`）与片外
   （`0x4000_0000..0x4C00_0000`）两段地址，`AxiDma::init` 按参考驱动的值写好；另外
   `MISC_CONF.CLK_EN` 必须置位，否则总线时钟开着、通道寄存器仍读回全 0；
@@ -1341,8 +1340,8 @@ dma.tx_channel::<1>().set_weight(1);
 - 权重 `1..=15`；不启用时引擎回到 `set_priority` 的 0–5 优先级仲裁；
 - `enable_weighted_arbitration` 会设置时间片、把 ESP-IDF 里与权重配套的 "opt" 位清零并打开
   `WEIGHT_EN.TX/RX`；`set_weight` 自己也会清对应方向的 "opt" 位；
-- **只有 v3.0+ 支持**。更早的 die 上打开全局 `WEIGHT_EN` 会让所有传输永远不完成——这正是
-  roadmap 原先在 v1.3 上记录的现象。驱动现在先读 eFuse，旧 die 返回
+- **只有 v3.0+ 支持**。更早的 die 上打开全局 `WEIGHT_EN` 会让所有传输永远不完成（v1.3
+  上实测记录过）。驱动现在先读 eFuse，旧 die 返回
   `Error::UnsupportedRevision`，不会把引擎卡死。
 
 示例 [`dma_weight`](../esp32p4-examples/src/dma_weight.rs) 让两个通道对各拷 8 × 4095 字节，
@@ -2999,6 +2998,17 @@ LP I2C 最初在地址字节后停住，根因在命令列表而不是电气：`
 驱动复制时抄反成了 2/3），并且 STOP 后还要一条 `END`，否则状态机会继续执行陈旧的
 命令槽。改正后 100 kHz 下用内部上拉就能与 HP 从机对通。
 
+**LP UART 不能当深睡唤醒源**（三轮上板）。阈值回读正确（`SLEEP_CONF2` 低 10 位 = 10）、
+边沿放慢到 60 ms 一个共 125 个、FIFO 每次读空、LP 核确实在跑，`LP_UART.INT_RAW` 的
+bit19（`WAKEUP`）**从头到尾没置位**，每次都是 `TIMER0` 兜底。同一块板 HP UART 的同类
+计数器在浅睡里正常，所以是 LP UART 的活跃边沿计数器不产生唤醒请求。深睡唤醒用
+`EXT_IO` / `LP_GPIO` / `LP_CORE_WAKEUP` / `TIMER0`。
+
+**没有睡眠唤醒桩这种东西**：P4 的 ROM 没有那套钩子，醒了只能让复位向量从 LP SRAM
+`0x50108000` 起跑。仓库里曾实现过一个几百字节、无栈的桩并上板通过，但它被 LP 核完全
+覆盖（LP 核在睡眠里能跑完整程序、够得着 LP 外设与共享内存），两者还抢同一个入口，所以
+已删除；需要时从 git 历史取回（`fc99555` `a86c753` `1b64b29` `47cb3ad` `09ae0b9`）。
+
 ### LP ADC
 
 [`adc`](../esp32p4-lp/src/lp/adc.rs) 在 LP 核里驱动两个低功耗 SAR 控制器，两条路径：
@@ -3235,3 +3245,28 @@ lp.load_elf(include_bytes!("../my-lp.elf"))?;  // 复制 SHF_ALLOC 段
 ```
 
 `LpCore::load` 也接受已经拍平的二进制，二者选一即可。库本身不含任何预编译固件。
+
+## 板级调试须知
+
+这一节是"板子上才看得出来"的东西，与具体外设无关。构建与日志的注意事项见
+[构建与烧写](#构建与烧写)与 [USB Serial/JTAG](#usb-serialjtag)（`--release`、有没有读者、
+`monitor --no-reset`、别脉冲 `RST_EN_USB_DEVICE`）。
+
+- **跨复位取证只能放 LP SRAM 或常电域寄存器**：`0x4FFA0000`、`0x4FFADDC0` 连软复位都留不住，
+  `.persist`（NOLOAD）会被引导器清零。要在 HP RAM 里放标记，地址得选在镜像之上、
+  `0x4FFAB2C0`（二阶段 bootloader 的暂存区）之下 —— `0x4FF60000` 实测可用 —— 而且
+  **必须 `cache::writeback`**：普通 store 只落在 L1 D-cache 里，睡眠/复位后读回的是 L2 里的
+  旧内容。
+- **"睡死"可以自救**：`LightSleep::keep_watchdog_running()` 加上 LP SRAM 里的轮次记录，能让
+  睡死变成 3 s 后自己复位、下一次启动认出是哪一轮死的并跳过，全程不用按 BOOT+RST。
+
+**不必做的事**（都试过或核对过，结论明确）：
+
+- **flash deep power-down**：深睡已把 flash 的 LDO 通道关掉（`SLP_MEM_DBIAS[3]=0`），比 DPD
+  更彻底；浅睡时代码还在 flash 里跑，本来也不能进 DPD。
+- **`MEM_DSLP`（内存 deep-sleep 模式）**：只在"HP 域保电、内存保数据但不可访问"这一档有意
+  义，而这一档就是 `keep_hp_domains()`；省下的漏电在 11 mA 的板级本底下量不出来。
+- **GPIO 软隔离 / 睡眠态 pad 配置**：P4 rev≥3 不需要（IDF 未定义
+  `SOC_GPIO_NEED_SOFT_ISOLATE_DURING_PD`）。
+- **`PMU_RF_PWC.MSPI_PHY_XPD`**：它是 MPLL 的供电开关（IDF 在 `clk_ll_mpll_enable/disable`
+  里成对操作），PSRAM/MPLL 路径已经置位，不需要 MPLL 的程序也不该为它多耗电。

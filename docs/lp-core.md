@@ -139,17 +139,17 @@ HP 保持上电，LP 作为低功耗协处理器：
 
 这是 MVP 的目标模式，也是验证启动链最便宜的路径。
 
-### 3.2 独立模式（后做）
+### 3.2 独立模式（已打通）
 
 HP 进入 Deep-sleep/掉电，LP 独立处理唤醒事件：
 
 - LP 只能用 LP 域资源：LP SRAM、LP 外设、LP 引脚。
-- 需要 PMU 保持 LP 域上电、配置唤醒源，必要时用 PAU 备份寄存器。
-- 需要 LP 引脚模型和 LP UART/I2C/ADC 等外设。
-- 需要处理深睡时钟源（XTAL 可能关闭）。
+- PMU 保持 LP 域上电、配置唤醒源，必要时用 PAU 备份寄存器。
+- 用的是 LP 引脚模型与 LP UART/I2C/I2S/ADC/TIMER/WDT 等外设。
+- 深睡时钟源（XTAL 关闭）由 `Pmu` 处理：入睡前把 `LP_FAST_CLK` 切到 RC_FAST。
 
-独立模式依赖 [`roadmap.md`](roadmap.md) 中的 PMU/PAU 与 LP 引脚阶段，因此排在
-协处理器模式之后。
+这条路径已由四个示例覆盖：`deep_sleep_lp_wake`（LP 在 HP 深睡期间跑完并触发唤醒）、
+`lp_pin_wake`、`lp_gpio_wake`（LP 引脚作为唤醒源）、`lp_self_sleep`（HP 叫回入睡的 LP 核）。
 
 ## 4. 启动、镜像与内存布局
 
