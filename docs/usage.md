@@ -10,7 +10,7 @@ USB、网络、DMA、PWM 和定时器。
 | `blink` | GPIO2 每 500 ms 翻转一次 |
 | `gpio_interrupt` | GPIO3 下降沿中断（`GPIO_INTR0` + CPU 线 21）翻转 GPIO2 |
 | `gpio_pads` | 打印若干焊盘的直接 IO MUX 功能，演示 `set_mux_function`/`mux_function` 往返 |
-| `efuse` | 打印芯片版本、MAC、Flash/PSRAM 参数，并用版本号配置时钟树 |
+| `efuse` | 打印芯片版本、MAC、Flash/PSRAM 参数，以及安全相关的熔丝（安全启动与摘要吊销、Flash 加密与 `SPI_BOOT_CRYPT_CNT`、六个密钥块的用途/是否可读/是否已烧、HUK 生成状态、JTAG/下载/打印开关），并用版本号配置时钟树 |
 | `mmu` | 把 PSRAM 物理页 0 映射到 MMU 表项 512，验证 cached/uncached 别名 |
 | `clock` | 打印时钟树与 CPLL/SPLL 状态，并对照 `SYSTIMER`（晶振）和 APB 实测 CPU 频率与 `PLL_F80M` |
 | `tcm` | 用 `#[tcmfunc]`/`#[ramfunc]` 把代码放进 8 KB scratchpad / SRAM，并打印落点 |

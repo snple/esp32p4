@@ -14,9 +14,23 @@
 //! - Factory MAC address
 //! - Flash type/page size/ECC/power-up delay (BLOCK0)
 //! - PSRAM capacity/vendor and package/temperature codes (BLOCK1)
+//! - The security fuses: secure boot and its key digest revocation, flash
+//!   encryption and its crypt count, what each of the six key blocks is for
+//!   ([`KeyPurpose`]), the HUK generation state, and the JTAG/download/print
+//!   switches - [`Efuse::secure_boot_enabled`], [`Efuse::key_purpose`] and
+//!   friends
+//! - [`Efuse::block`] hands out any of the eleven blocks' words raw, which is
+//!   what a key digest or an HMAC key would be read through
 //! - [`ClockTree::init_from_efuse`](crate::clock::ClockTree::init_from_efuse) and
 //!   [`PsramConfig::from_efuse`](crate::psram::PsramConfig::from_efuse) use the
 //!   version to pick their defaults
+//!
+//! # Read protection
+//!
+//! `RD_DIS` can make BLOCK4..BLOCK10 unreadable; the hardware then returns
+//! zeroes, which look exactly like an unburned block. [`Efuse::block_readable`]
+//! is the honest answer, so a caller that cares must ask it before trusting a
+//! zero word.
 //!
 //! # Example
 //!
@@ -155,6 +169,96 @@ pub enum FlashType {
 ///
 /// Create once with [`Efuse::init`]; all methods take `&self`, so a stolen
 /// handle can also read the latched registers from an interrupt.
+/// What a key block is for, as the four-bit `KEY_PURPOSE_n` field encodes it.
+///
+/// ESP-IDF's list goes up to 18, but a `KEY_PURPOSE_n` field is four bits wide,
+/// so anything above [`KeyPurpose::XtsAes128PsramKey`] cannot be programmed on
+/// this chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum KeyPurpose {
+    /// Free for software to use.
+    User,
+    /// ECDSA private key on P-256.
+    EcdsaP256,
+    /// First half of an XTS-AES-256 flash/PSRAM key.
+    XtsAes256Key1,
+    /// Second half of an XTS-AES-256 flash/PSRAM key.
+    XtsAes256Key2,
+    /// Whole XTS-AES-128 key.
+    XtsAes128Key,
+    /// HMAC key for the downstream (block-to-block) mode, all users.
+    HmacDownAll,
+    /// HMAC key that gates JTAG.
+    HmacDownJtag,
+    /// HMAC key for the digital-signature peripheral.
+    HmacDownDigitalSignature,
+    /// HMAC key for the upstream (software) mode.
+    HmacUp,
+    /// Secure boot key digest slot 0.
+    SecureBootDigest0,
+    /// Secure boot key digest slot 1.
+    SecureBootDigest1,
+    /// Secure boot key digest slot 2.
+    SecureBootDigest2,
+    /// Key manager initial key.
+    KeyManagerInit,
+    /// First half of a PSRAM-only XTS-AES-256 key.
+    XtsAes256PsramKey1,
+    /// Second half of a PSRAM-only XTS-AES-256 key.
+    XtsAes256PsramKey2,
+    /// Whole PSRAM-only XTS-AES-128 key.
+    XtsAes128PsramKey,
+}
+
+impl KeyPurpose {
+    /// Decodes a `KEY_PURPOSE_n` field.
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::User,
+            1 => Self::EcdsaP256,
+            2 => Self::XtsAes256Key1,
+            3 => Self::XtsAes256Key2,
+            4 => Self::XtsAes128Key,
+            5 => Self::HmacDownAll,
+            6 => Self::HmacDownJtag,
+            7 => Self::HmacDownDigitalSignature,
+            8 => Self::HmacUp,
+            9 => Self::SecureBootDigest0,
+            10 => Self::SecureBootDigest1,
+            11 => Self::SecureBootDigest2,
+            12 => Self::KeyManagerInit,
+            13 => Self::XtsAes256PsramKey1,
+            14 => Self::XtsAes256PsramKey2,
+            _ => Self::XtsAes128PsramKey,
+        }
+    }
+}
+
+/// Blocks the controller latches, and where each one starts in the read
+/// registers.
+///
+/// BLOCK0 and BLOCK1 are six words (`WR_DIS` + five `RD_REPEAT_DATA`, and the
+/// MAC/system words), the rest are eight. The offsets come from ESP-IDF's
+/// `range_read_addr_blocks`; they run on contiguously.
+pub const BLOCK_COUNT: usize = 11;
+const BLOCK_LAYOUT: [(usize, usize); BLOCK_COUNT] = [
+    (0x02c, 6),
+    (0x044, 6),
+    (0x05c, 8),
+    (0x07c, 8),
+    (0x09c, 8),
+    (0x0bc, 8),
+    (0x0dc, 8),
+    (0x0fc, 8),
+    (0x11c, 8),
+    (0x13c, 8),
+    (0x15c, 8),
+];
+
+/// First key block, which is also the first block `RD_DIS` can cover.
+const BLOCK_KEY0: usize = 4;
+
 pub struct Efuse {
     efuse: EFUSE,
 }
@@ -293,6 +397,151 @@ impl Efuse {
     #[inline]
     pub fn flash_ecc_enabled(&self) -> bool {
         self.efuse.rd_repeat_data2.flash_ecc_en()
+    }
+
+    /// One block's words as the controller latched them.
+    ///
+    /// Blocks shorter than eight words are zero-filled. Returns `None` for a
+    /// block number the chip does not have. A read-protected block reads as
+    /// zeroes - check [`block_readable`](Self::block_readable) before believing
+    /// a zero.
+    pub fn block(&self, block: usize) -> Option<[u32; 8]> {
+        let (offset, words) = *BLOCK_LAYOUT.get(block)?;
+        let mut out = [0u32; 8];
+        for (index, word) in out.iter_mut().enumerate().take(words) {
+            // SAFETY: `offset` is the block's base inside the eFuse register
+            // file and `words` is its length, both from the table above.
+            *word = unsafe {
+                core::ptr::read_volatile(
+                    (EFUSE::PTR as *const u8).add(offset + index * 4).cast::<u32>(),
+                )
+            };
+        }
+        Some(out)
+    }
+
+    /// `RD_DIS`: bit `i` makes BLOCK`4 + i` unreadable.
+    #[inline]
+    pub fn read_disabled(&self) -> u32 {
+        self.efuse.rd_repeat_data0.read_bits() & 0x7f
+    }
+
+    /// `WR_DIS`: bit `n` blocks programming the `n`-th write-protectable fuse.
+    #[inline]
+    pub fn write_disabled(&self) -> u32 {
+        self.efuse.rd_wr_dis.read_bits()
+    }
+
+    /// Whether `block` can still be read.
+    ///
+    /// Only BLOCK4..BLOCK10 can be read-protected; every other block is always
+    /// readable and this returns `true`.
+    #[inline]
+    pub fn block_readable(&self, block: usize) -> bool {
+        if block < BLOCK_KEY0 {
+            return true;
+        }
+        let bit = block - BLOCK_KEY0;
+        bit >= 7 || self.read_disabled() & (1 << bit) == 0
+    }
+
+    /// What key block `key` (0..=5, which is BLOCK4..BLOCK9) is reserved for.
+    #[inline]
+    pub fn key_purpose(&self, key: usize) -> Option<KeyPurpose> {
+        if key >= 6 {
+            return None;
+        }
+        let bit = 88 + key * 4;
+        let word = match bit / 32 {
+            2 => self.efuse.rd_repeat_data1.read_bits(),
+            3 => self.efuse.rd_repeat_data2.read_bits(),
+            _ => return None,
+        };
+        let code = ((word >> (bit % 32)) & 0xf) as u8;
+        Some(KeyPurpose::from_code(code))
+    }
+
+    /// Whether secure boot is enabled.
+    #[inline]
+    pub fn secure_boot_enabled(&self) -> bool {
+        (self.efuse.rd_repeat_data2.read_bits() >> 20) & 1 != 0
+    }
+
+    /// Whether secure boot uses SHA-384 rather than SHA-256.
+    #[inline]
+    pub fn secure_boot_sha384(&self) -> bool {
+        (self.efuse.rd_repeat_data4.read_bits() >> 19) & 1 != 0
+    }
+
+    /// Whether secure boot key digest `slot` (0..=2) was revoked.
+    #[inline]
+    pub fn secure_boot_key_revoked(&self, slot: usize) -> Option<bool> {
+        if slot >= 3 {
+            return None;
+        }
+        Some((self.efuse.rd_repeat_data1.read_bits() >> (21 + slot)) & 1 != 0)
+    }
+
+    /// Whether flash encryption is on.
+    ///
+    /// `SPI_BOOT_CRYPT_CNT` is the switch and it flips meaning with an odd
+    /// number of bits: 0, 3 and 7 say off, 1 says on, and so on.
+    #[inline]
+    pub fn flash_encryption_enabled(&self) -> bool {
+        self.flash_crypt_count() & 1 != 0
+    }
+
+    /// The raw `SPI_BOOT_CRYPT_CNT` field, which counts how often encryption was
+    /// toggled.
+    #[inline]
+    pub fn flash_crypt_count(&self) -> u32 {
+        (self.efuse.rd_repeat_data1.read_bits() >> 18) & 0x7
+    }
+
+    /// `HUK_GEN_STATE`: the bits that say whether the key manager may generate a
+    /// HUK. An odd number of them set means the generate mode is invalid.
+    #[inline]
+    pub fn huk_gen_state(&self) -> u32 {
+        (self.efuse.rd_repeat_data0.read_bits() >> 26) & 0x1f
+    }
+
+    /// Whether the JTAG pads are disabled for good (`DIS_PAD_JTAG`).
+    #[inline]
+    pub fn pad_jtag_disabled(&self) -> bool {
+        (self.efuse.rd_repeat_data0.read_bits() >> 19) & 1 != 0
+    }
+
+    /// Whether the USB Serial/JTAG port can no longer switch to JTAG
+    /// (`DIS_USB_JTAG`).
+    #[inline]
+    pub fn usb_jtag_disabled(&self) -> bool {
+        (self.efuse.rd_repeat_data0.read_bits() >> 9) & 1 != 0
+    }
+
+    /// `SOFT_DIS_JTAG`: odd values disable JTAG in a way the HMAC block can undo.
+    #[inline]
+    pub fn soft_jtag_disable_bits(&self) -> u32 {
+        (self.efuse.rd_repeat_data0.read_bits() >> 16) & 0x7
+    }
+
+    /// Whether "direct boot" (running an image straight from flash without a
+    /// second-stage bootloader) is disabled (`DIS_DIRECT_BOOT`).
+    #[inline]
+    pub fn direct_boot_disabled(&self) -> bool {
+        (self.efuse.rd_repeat_data3.read_bits() >> 1) & 1 != 0
+    }
+
+    /// Whether the ROM's security download mode is enabled
+    /// (`ENABLE_SECURITY_DOWNLOAD`).
+    #[inline]
+    pub fn security_download_enabled(&self) -> bool {
+        (self.efuse.rd_repeat_data3.read_bits() >> 5) & 1 != 0
+    }
+
+    /// `UART_PRINT_CONTROL`: 0/1/2/3 as the manual defines them.
+    #[inline]
+    pub fn uart_print_control(&self) -> u32 {
+        (self.efuse.rd_repeat_data3.read_bits() >> 6) & 0x3
     }
 
     /// Flash power-up wait time in milliseconds.
