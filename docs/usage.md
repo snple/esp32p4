@@ -3046,6 +3046,36 @@ let hz = clocks.lp_slow_timer_hz();               // 32768
 后面的检查仍是 0% 误差。没有晶振的板子切过去会数到 0 个 tick，示例据此打印
 `no crystal on this board` 并切回。
 
+### 有源晶振（外部 32 kHz 时钟输入）
+
+有源晶振（自带振荡电路、直接输出 32.768 kHz 方波）走的是第三个源：`OSC_SLOW_CLK`，
+从 **`XTAL_32K_N`（GPIO0）** 输入。手册在"配置这个 GPIO"之后还要求配 Hold，对应：
+
+```rust
+clocks.enable_lp_slow_osc(&dp.PMU, &dp.LP_IO_MUX);
+clocks.set_lp_slow_source(LpSlowSource::OscSlow);
+```
+
+- **片上振荡器必须先关**（`PMU.HP_SLEEP_LP_CK_POWER.XPD_XTAL32K` = 0），否则它和外部
+  电路会同时驱动 GPIO0。若之前用过内部晶体，断供电后它还会余振一会儿，隔几毫秒再
+  `set_lp_slow_source` 更稳妥。
+- **pad 0 要打开输入（`LP_IO_MUX.PAD0.REG_PAD0_FUN_IE`）并开 hold**
+  （`LP_IO_MUX.LP_PAD_HOLD` bit0）。信号从 pad 的模拟通路直接进 mux，不经过 IO MUX 的
+  功能选择；hold 是为了让 pad 在睡眠中不被改。
+- **与 `enable_lp_slow_xtal32k` 互斥**——两者配的是同一对引脚（GPIO0/GPIO1）。用有源晶振
+  时 GPIO1 空着。
+- **无法校准**：片上校准单元是拿某个时钟去比 40 MHz 晶振，而这个源本身就是慢时钟。
+  `lp_slow_timer_hz()` 只能报名义值 `OSC_SLOW_HZ`（32768），精度等于振荡器自己的精度。
+  这也是 ESP-IDF 在 P4 上不支持它的原因——它的 `clk_ll_rtc_slow_set_src` 注释写着
+  "osc_slow clock can not be calibrated to get its actual frequency"。
+- **未上板验证**：本板 GPIO0/GPIO1 上焊的是无源晶体，要验有源晶振得改板。自测办法同上面
+  那段探测：切到 `OscSlow` 后数 100 ms 的 tick，再看要不要切回。
+
+主晶振（40 MHz）一侧没有"有源"这个选项：`ClockTree` 只认 `XTAL_HZ = 40 MHz` 这一个常量，
+`PMU` 的 `HP_ACTIVE_XPD_XTAL` 也已经由 `Pmu::init` 写好，所以软件不需要区分晶振还是
+有源时钟。能不能直接把方波送进 `XTAL_P` 是电气问题，TRM 只写了"40 MHz external crystal
+clock"，没有给输入电平和耦合方式的依据。
+
 **中断路径没有验证**：在这块板子上，只要一个外部中断被 CPU 接受，核就停在陷阱入口
 （`systimer` 的 `alarm` 示例一样），细节与已排除的项见
 [boot.md](boot.md#已知问题外部中断停在陷阱入口)。驱动的 `claim_interrupt()`/`release_interrupt()`

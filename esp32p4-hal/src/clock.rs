@@ -62,7 +62,7 @@ use core::ops::Deref;
 
 use esp32p4_pac::lp_aon_clkrst::LpAonclkrstXtal32k;
 use esp32p4_pac::pmu::{HpSleepLpCkPower, ImmHpCkPower};
-use esp32p4_pac::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU, hp_sys_clkrst, pmu};
+use esp32p4_pac::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU, hp_sys_clkrst, lp_io_mux, pmu};
 
 use crate::efuse::chip_version;
 use crate::regi2c::{self, cpll, spll};
@@ -438,6 +438,9 @@ pub struct ClockTree {
 
 /// Timer group 0's calibration source select for `RC_SLOW`.
 const CAL_RC_SLOW: u32 = 8;
+
+/// `LP_IO_MUX.LP_PAD_HOLD`'s bit for pad 0, which is `XTAL_32K_N` (GPIO0).
+const LP_PAD0_HOLD: u32 = 1 << 0;
 
 /// How long the `LP_SLOW_CLK` mux takes to change, in microseconds.
 ///
@@ -1031,6 +1034,42 @@ impl ClockTree {
     /// Whether the crystal's supply is on.
     pub fn lp_slow_xtal32k_enabled(&self, pmu: &pmu::RegisterBlock) -> bool {
         pmu.hp_sleep_lp_ck_power.read_bits() & HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K != 0
+    }
+
+    /// Routes an external 32 kHz clock - an active oscillator - into `LP_SLOW_CLK`.
+    ///
+    /// The signal enters on `XTAL_32K_N`, which is GPIO0, and reaches the mux
+    /// over the pad's analogue tap, so the IO MUX function select plays no part.
+    /// Two things do, and the manual names both:
+    ///
+    /// - the on-chip 32 kHz oscillator has to be off, or it drives the same node
+    ///   as the external circuit;
+    /// - the pad is an input, and its hold is enabled so it does not move during
+    ///   a sleep.
+    ///
+    /// Afterwards [`set_lp_slow_source`](Self::set_lp_slow_source) with
+    /// [`LpSlowSource::OscSlow`] switches the timer over. Its accuracy is the
+    /// oscillator's: [`lp_slow_timer_hz`](Self::lp_slow_timer_hz) reports
+    /// [`OSC_SLOW_HZ`] and the on-chip calibration unit cannot help - it measures
+    /// a clock *against* the crystal, and this source replaces the slow one it
+    /// would be compared with.
+    ///
+    /// This and [`enable_lp_slow_xtal32k`](Self::enable_lp_slow_xtal32k) are
+    /// mutually exclusive: both configure what sits on GPIO0/GPIO1.
+    pub fn enable_lp_slow_osc(&self, pmu: &pmu::RegisterBlock, io_mux: &lp_io_mux::RegisterBlock) {
+        pmu.hp_sleep_lp_ck_power
+            .modify_bits(|v| v & !HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K);
+        io_mux
+            .pad0
+            .modify_bits(|v| v | lp_io_mux::Pad0::REG_PAD0_FUN_IE);
+        io_mux.lp_pad_hold.modify_bits(|v| v | LP_PAD0_HOLD);
+    }
+
+    /// Releases the external clock input: drops pad 0's hold so the pad can move
+    /// again. The pad stays an input; switch the source away before using it for
+    /// anything else.
+    pub fn disable_lp_slow_osc(&self, io_mux: &lp_io_mux::RegisterBlock) {
+        io_mux.lp_pad_hold.modify_bits(|v| v & !LP_PAD0_HOLD);
     }
 
     /// Select the source of `LP_FAST_CLK`.
