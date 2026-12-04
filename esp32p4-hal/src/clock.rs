@@ -60,8 +60,9 @@
 use core::cell::Cell;
 use core::ops::Deref;
 
-use esp32p4_pac::pmu::ImmHpCkPower;
-use esp32p4_pac::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU, hp_sys_clkrst};
+use esp32p4_pac::lp_aon_clkrst::LpAonclkrstXtal32k;
+use esp32p4_pac::pmu::{HpSleepLpCkPower, ImmHpCkPower};
+use esp32p4_pac::{HP_SYS_CLKRST, LP_AON_CLKRST, PMU, hp_sys_clkrst, pmu};
 
 use crate::efuse::chip_version;
 use crate::regi2c::{self, cpll, spll};
@@ -437,6 +438,12 @@ pub struct ClockTree {
 
 /// Timer group 0's calibration source select for `RC_SLOW`.
 const CAL_RC_SLOW: u32 = 8;
+
+/// How long the `LP_SLOW_CLK` mux takes to change, in microseconds.
+///
+/// ESP-IDF's `rtc_clk_slow_src_set` waits this long for every source; the mux is
+/// in the always-on domain and is not synchronised to the CPU clock.
+const SLOW_CLK_SWITCH_US: u32 = 300;
 
 impl ClockTree {
     /// Take both clock controllers.
@@ -967,12 +974,63 @@ impl ClockTree {
 
     /// Select the source of `LP_SLOW_CLK`.
     ///
-    /// The LP watchdog counts on this clock, so its timeout changes with the
-    /// source.
+    /// The LP watchdog and the RTC timer count on this clock, so their rates
+    /// change with the source. Switching to [`LpSlowSource::Xtal32k`] needs the
+    /// crystal powered first - see [`enable_lp_slow_xtal32k`](Self::enable_lp_slow_xtal32k).
     pub fn set_lp_slow_source(&self, src: LpSlowSource) {
         self.lp
             .lp_aonclkrst_lp_clk_conf
             .write_lp_aonclkrst_slow_clk_sel(src.select());
+        // The mux sits in the always-on domain and changes asynchronously; this
+        // is the wait ESP-IDF's `rtc_clk_slow_src_set` applies to every source.
+        crate::delay::delay_us(SLOW_CLK_SWITCH_US);
+    }
+
+    /// Powers the external 32.768 kHz crystal and configures its bias network.
+    ///
+    /// The crystal sits on `XTAL_32K_P` / `XTAL_32K_N`, which are GPIO1 and
+    /// GPIO0: those pads belong to the oscillator while it runs, so nothing else
+    /// may drive them. `pmu` is the PMU's register block
+    /// ([`Pmu::regs`](crate::pmu::Pmu::regs)) because the supply bit lives there,
+    /// not in the clock tree.
+    ///
+    /// The bias values are the ones ESP-IDF uses for a crystal (`DAC = 3`,
+    /// `DRES = 3`, `DGM = 3`, `DBUF = 1`); the clock enable
+    /// `HP_XTAL_32K_CLK_EN` is already on out of reset, so only the supply and
+    /// the bias network are written here.
+    ///
+    /// Power has to settle before anything counts on it: a 32 kHz crystal takes
+    /// milliseconds to start, and there is no "stable" bit to poll. The example
+    /// measures the result instead - switch the source, count for 100 ms and
+    /// compare against 3277 ticks.
+    pub fn enable_lp_slow_xtal32k(&self, pmu: &pmu::RegisterBlock) {
+        self.lp.lp_aonclkrst_xtal32k.modify_bits(|v| {
+            (v & !(LpAonclkrstXtal32k::LP_AONCLKRST_DAC_XTAL32K_MASK
+                | LpAonclkrstXtal32k::LP_AONCLKRST_DRES_XTAL32K_MASK
+                | LpAonclkrstXtal32k::LP_AONCLKRST_DGM_XTAL32K_MASK
+                | LpAonclkrstXtal32k::LP_AONCLKRST_DBUF_XTAL32K))
+                | (3 << LpAonclkrstXtal32k::LP_AONCLKRST_DAC_XTAL32K_OFFSET)
+                | (3 << LpAonclkrstXtal32k::LP_AONCLKRST_DRES_XTAL32K_OFFSET)
+                | (3 << LpAonclkrstXtal32k::LP_AONCLKRST_DGM_XTAL32K_OFFSET)
+                | LpAonclkrstXtal32k::LP_AONCLKRST_DBUF_XTAL32K
+        });
+        pmu.hp_sleep_lp_ck_power
+            .modify_bits(|v| v | HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K);
+    }
+
+    /// Switches the crystal's supply off.
+    ///
+    /// Switch `LP_SLOW_CLK` away from [`LpSlowSource::Xtal32k`] first: with the
+    /// supply gone and the mux still pointing at it, the RTC timer and the LP
+    /// watchdog stop counting.
+    pub fn disable_lp_slow_xtal32k(&self, pmu: &pmu::RegisterBlock) {
+        pmu.hp_sleep_lp_ck_power
+            .modify_bits(|v| v & !HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K);
+    }
+
+    /// Whether the crystal's supply is on.
+    pub fn lp_slow_xtal32k_enabled(&self, pmu: &pmu::RegisterBlock) -> bool {
+        pmu.hp_sleep_lp_ck_power.read_bits() & HpSleepLpCkPower::HP_SLEEP_XPD_XTAL32K != 0
     }
 
     /// Select the source of `LP_FAST_CLK`.

@@ -3014,6 +3014,38 @@ rtc.alarm0.clear();
 250010 µs）；两个同时武装时 150 ms / 450 ms 各自命中；两次 `trigger_log()` 后 `BUF1`
 等于上一次的 `BUF0`；`disarm()` 同时清掉锁存标志。
 
+### 换成外部 32.768 kHz 晶振
+
+板上焊了 32.768 kHz 晶振时，可以把它接到 `LP_SLOW_CLK` 上——RTC 定时器与 LP 看门狗都改用
+它计数，前者也就不再需要校准：
+
+```rust
+clocks.enable_lp_slow_xtal32k(&dp.PMU);          // 配偏置网络 + 上电
+clocks.set_lp_slow_source(LpSlowSource::Xtal32k); // 切源，内部等 300 µs
+let hz = clocks.lp_slow_timer_hz();               // 32768
+```
+
+- **引脚是固定的**：`XTAL_32K_P` = GPIO1、`XTAL_32K_N` = GPIO0。振荡器工作时这两个 pad
+  归它所有，不能再作他用。
+- **上电位不在时钟树里**：晶振的供电是 `PMU.HP_SLEEP_LP_CK_POWER.XPD_XTAL32K`，所以
+  `enable_lp_slow_xtal32k` 要一个 `&PMU`（`Pmu::regs()` 可以给）。偏置网络
+  `XTAL32K.DAC/DRES/DGM/DBUF` 取 ESP-IDF 给晶振的 `3/3/3/1`；时钟使能
+  `HP_XTAL_32K_CLK_EN` 复位值就是 1，不用碰。
+- **没有"起振完成"状态位**：32 kHz 晶振起振要毫秒级，判断办法只能是切过去数一段时间的
+  tick。切源本身要等 300 µs（always-on 域的 mux 是异步的，与 ESP-IDF 的
+  `rtc_clk_slow_src_set` 一致）。
+- **切回之前先切源**：`disable_lp_slow_xtal32k()` 只断供电，如果 mux 还指着它，RTC 定时器
+  和看门狗会停数。
+- **深睡会替它保电**：`Pmu::deep_sleep` 看着 `lp_slow_source()`，源是 `Xtal32k` 时把
+  `HP_SLEEP_XPD_XTAL32K` 写进睡眠配置（既有的那半段代码），所以用一个"两秒"的定时唤醒
+  不会因为晶振掉电而睡死。
+- **校准自动失效**：`calibrate_lp_slow()` 只在源是 `RcSlow` 时做事，晶振是精确的。
+
+实测（`rtc_timer` 示例开头那段探测）：切换后 100 ms 数到 **3278 个 tick（32780 Hz）**，
+与 32768 差 0.04%（量化误差来自 100 ms 的测量窗口）；切回 `RC_SLOW` 并重新校准后，
+后面的检查仍是 0% 误差。没有晶振的板子切过去会数到 0 个 tick，示例据此打印
+`no crystal on this board` 并切回。
+
 **中断路径没有验证**：在这块板子上，只要一个外部中断被 CPU 接受，核就停在陷阱入口
 （`systimer` 的 `alarm` 示例一样），细节与已排除的项见
 [boot.md](boot.md#已知问题外部中断停在陷阱入口)。驱动的 `claim_interrupt()`/`release_interrupt()`

@@ -33,7 +33,7 @@ defmt::timestamp!("{=u64:us}", esp32p4_hal::delay::micros());
 
 use core::fmt::Write;
 
-use esp32p4_hal::clock::ClockTree;
+use esp32p4_hal::clock::{ClockTree, LpSlowSource};
 use esp32p4_hal::delay;
 use esp32p4_hal::efuse::Efuse;
 use esp32p4_hal::machine_timer::MachineTimer;
@@ -53,6 +53,30 @@ fn main() -> ! {
     let efuse = Efuse::init(dp.EFUSE);
     let clocks = ClockTree::init_from_efuse(dp.HP_SYS_CLKRST, dp.LP_AON_CLKRST, &efuse);
     let _machine_timer = MachineTimer::init(clocks.cpu_hz());
+
+    // 0. The external 32.768 kHz crystal, if this board carries one. No register
+    //    says whether it is there, so the source is switched and the rate
+    //    measured - a board without a crystal counts zero ticks and is switched
+    //    back. This runs before the calibration because `TIMG0` can only be given
+    //    to `calibrate_lp_slow` once.
+    clocks.enable_lp_slow_xtal32k(&dp.PMU);
+    clocks.set_lp_slow_source(LpSlowSource::Xtal32k);
+    let switched = rtc.ticks();
+    delay::delay_ms(100);
+    let xtal_ticks = rtc.ticks() - switched;
+    clocks.set_lp_slow_source(LpSlowSource::RcSlow);
+    clocks.disable_lp_slow_xtal32k(&dp.PMU);
+    let _ = writeln!(
+        serial,
+        "xtal32k    {} ticks in 100 ms ({} Hz) - {}",
+        xtal_ticks,
+        xtal_ticks * 10,
+        if (3_200..=3_350).contains(&xtal_ticks) {
+            "present\r\n"
+        } else {
+            "no crystal on this board\r\n"
+        }
+    );
 
     // `RC_SLOW` runs about 16% below its nameplate; calibrating against the
     // crystal is what makes the conversion below mean anything.
