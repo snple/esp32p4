@@ -6,27 +6,12 @@
 像样的固件**。新模块遵循 [`style-guide.md`](style-guide.md)（第 2、4、6、9、11、13 节），
 骨架、所有权模型与验证流程和既有模块一致（见[第 5 节](#5-完成标准)）。
 
-## 1. 现状
+## 1. 缺口一览
 
-基础、通信、外设、系统四类模块（时钟/复位/中断/GPIO、UART/I2C/SPI/SD/TWAI/EMAC/USB、
-ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 AES/SHA 与 flash 读写
-（含全 32 MiB，见 §2.2）**已实现**；LP 域除触摸与 brownout 外也已打通（LP 核、引脚模型、UART/I2C/I2S/ADC/TIMER/WDT、TRNG、VAD，以及浅睡/
-深睡/关域三档睡眠）。除下表两处外，全部上过板并留有实测输出。
-
-代码已写但**还没上板**的只有两处，都卡在外部条件上：
-
-| 模块 | 状态 | 缺什么条件 |
-|------|------|-----------|
-| `parlio` | 驱动与内部回环示例已就位，只过了 `cargo check`/`clippy` | 一条上板实测 |
-| `usb` 主机等时 | `IsoPipe`、`HCCHAR.EPTYPE_ISO`、按帧对齐都已写 | 一台带等时端点的设备（UAC 声卡/麦克风、UVC 摄像头） |
-
-设备侧等时已可用并验证过（`usb_uac2` 声卡实测不丢包），但服务间隔不能小于 1 ms：核每
-两个微帧才收一包，125/250 µs 实测掉到一半/七成。
-
-另一个不在 HAL 模块之列、但已经通则的交付物是 **`esp32p4-boot`**（用 Rust 重写的二级
-bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能从它手里正常启动；分区表
-md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩下的是写 `otadata`
-（含 rollback）与 >16 MiB 镜像，见 [§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
+缺口按来源分四类：[§2.1](#21-已有驱动功能不全) 驱动在但功能不全、[§2.2](#22-完全没有驱动)
+完全没有驱动、[§2.3](#23-rust-二级-bootloaderesp32p4-boot) `esp32p4-boot` 余下的功能、
+[§2.4](#24-寄存器表pac-缺块暂无法驱动) 上游寄存器表缺块。每项都注明了卡在什么条件上——
+外部硬件、上游 PAC，或者只是一次上板实测；**没有条件的那几项才是现在就能动的。**
 
 ## 2. 缺口
 
@@ -35,15 +20,14 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 | 模块 | 缺什么 | 前置条件 |
 |------|--------|----------|
 | `sdhost` | SDIO（CMD52/53 + 卡中断） | 一块 SDIO 外设卡。卡槽里的存储卡不算：它的 CSD 命令类 `0x5b5` 没有 I/O 模式类，`CMD5` 也没有 I/O 电压窗口；P4 自身没有 SDIO 从设备控制器 |
-| `sdhost` | MMC 8 位、卡检测/写保护引脚 | 8 位卡与对应走线；检测引脚要板上有该信号（CMD6 高速模式 40 MHz 与 CSD 写保护位已完成） |
+| `sdhost` | MMC 8 位、卡检测/写保护引脚 | 8 位卡与对应走线；检测引脚要板上有该信号（高速模式 40 MHz 与 CSD 写保护位不在其中） |
 | `i2s` | PDM2PCM 接收 | 真麦克风或同步时钟。自发自收时两端异步、帧边界对不上（推测，未验证） |
 | `emac` | MII 接口（现只 RMII）、TX/RX 校验和卸载、PTP 时间戳 | — |
-| `usb` | 主机等时传输的**上板验证** | 等时设备 |
-| `parlio` | 上板验证；`TX_CS_CFG` 的延迟配置未暴露 | — |
+| `usb` | 主机等时的上板验证（`IsoPipe`、`HCCHAR.EPTYPE_ISO`、按帧对齐已写，示例在内部回环上过了）；设备侧服务间隔不能小于 1 ms——核每两个微帧才收一包，125/250 µs 实测掉到一半/七成（1 ms 下 `usb_uac2` 不丢包） | 一台带等时端点的设备（UAC 声卡/麦克风、UVC 摄像头） |
+| `parlio` | 内部回环示例已就位（只过了 `cargo check`/`clippy`），缺一次上板实测；`TX_CS_CFG` 的延迟配置未暴露 | — |
 | `aes` | 多块一次搬完的 DMA 链式模式、GCM、CFB8、XTS_AES | — |
 | `sha` | 多块一次搬完的 DMA 模式（现在每块一次触发）；SHA-512/*t* 要先算初始哈希 | — |
 | `comparator` | 比较本身未验证：配置回读全部通过，但缺两个可调的外部电压 | `ANACOM0/1` 的焊盘是 GPIO51–54，本板四根都接以太网 PHY（51 是 PHY 的复位） |
-| `pmu` | `PD_TOP` 关电的浅睡 | **不做**。rev3 上这条路强制连带关 CPU，要做先搬 IDF 的 CPU 保留帧（`rvsleep-frames`）与 MSPI 修补；结论与实测见 usage.md 的「寄存器保留」一节 |
 
 ### 2.2 完全没有驱动
 
@@ -59,11 +43,6 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 |------|--------|----------|
 | DS、HMAC | `DS` / `HMAC` | 密钥只能来自 eFuse 或 key manager，eFuse 烧写那条链路先要有 |
 | key manager | `LP_HUK` | 同上：HUK 在 eFuse 里 |
-
-`RSA`（大数乘法/模乘/模幂）、`ECC`（P-192/P-256/P-384 的点乘/点加/验证/模运算）、`ECDSA`
-（这块在 P4 上只做验签，公钥由软件给，**不需要烧熔丝**）与软件 `HMAC`（跑在 SHA 加速器
-上，RFC 4231 全过）已可用，见 [usage.md](usage.md) 的「RSA 加速器」「ECC 加速器」
-「ECDSA 验签」「HMAC」四节。
 
 **通信与存储**：
 
@@ -90,27 +69,11 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 以及自定义启动流程（恢复模式/多 app）。代码在 `esp32p4-boot/`，构建/烧写/回退与实测细节见
 [boot.md §8](boot.md#8-rust-版二级-bootloaderesp32p4-boot)。
 
-它放在 `0x4FFADFC0`（应用 `RAM` 的上界），镜像只有 RAM 段，ROM 直接拷入执行；日志走 ROM 的
-`ets_printf`，因此不依赖自己的时钟/USB 初始化。
+已经打通的是"接得住应用"这一段：时钟树、L2 cache、MMU、看门狗、分区表与表尾 md5、
+按 `otadata` 选槽与回退、按键强制 `factory`、全镜像 SHA-256、段映射与 RAM 拷贝、交接给
+`_start`，全部上过板（六个 OTA 场景见 boot.md §8）。
 
-| 步骤 | 状态 |
-|------|------|
-| ROM 加载镜像并跳入（3 个 RAM 段） | ✅ 实测 |
-| 关 ROM 为 flash boot 开的看门狗（三个都要先解锁再清） | ✅ 实测，不清则 0.6 s 后 `HP_SYS_HP_WDT_RESET` |
-| 超级看门狗（SWD）自动喂狗 | ✅ 实测，不设则约 3.5 s 周期性复位 |
-| 时钟树：CPLL 400 / SPLL 480 / CPU 100 MHz | ✅ 实测，读回一致 |
-| L2 cache 128 KB、MMU 页表、cache 开关 | ✅ 实测，寄存器与 IDF bootloader 一致 |
-| 读 `0x8000` 分区表、校验表尾 md5 | ✅ 实测 |
-| 按 `otadata` 选 OTA 槽，选中槽为空时按 IDF 顺序回退 | ✅ 实测，六个场景见 boot.md §8 |
-| 按住 GPIO3 开机强制 `factory` | ✅ 板上按键实测 |
-| 全镜像 SHA-256 与尾部摘要比对 | ✅ 实测 |
-| flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅ 实测 |
-| 交接给应用 `_start` | ✅ 实测：`flash` 例程跑完 11 项检查，USB 心跳例程持续输出 |
-
-镜像要用 `esptool elf2image --flash-mode dio --flash-freq 40m --flash-size 32MB`
-生成：ROM 按 bootloader 镜像头配置 flash 与 cache，`esp32p4-boot` 之后不再重配。
-
-剩下的功能（不是"交接"的缺口）：
+剩下三件：
 
 - 写 `otadata`：现在只读，`ota_state` 的 rollback（应用确认镜像后写回）随之没有；
 - 用 4 字节读把 >16 MiB 的 app 镜像也接上（驱动已能读写全 32 MiB，缺的是把段头读取和
@@ -135,19 +98,21 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 ## 3. 关键依赖
 
-- **加密套件 + eFuse 编程 + TRNG** → TLS 与安全启动。TRNG、AES、SHA 已完成，eFuse 编程是这条链的缺口。
+- **一次 eFuse 真烧** → DS、HMAC 外设、key manager，以及安全启动整条链。写路径已就位，
+  缺的是一个愿意花掉密钥块的场合。
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
-- **可程控电源** → brownout/VBAT 的验证。本板缺这个条件（VBAT 拉不低、DC-DC 输入不可控），这两项因此只能写驱动、不能给结论。
+- **可程控电源** → brownout/VBAT 的验证。本板缺这个条件（VBAT 拉不低、DC-DC 输入不可控），
+  这两项因此只能写驱动、不能给结论。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
-- **IDF bootloader 在跳转前的寄存器基准** → 已拿到（时钟树、L2 cache、MMU 都对比过），
-  `esp32p4-boot` 的交接因此通了；后续换 die 或换 cache 大小时还要再取一次。
+- **换 die 或换 cache 大小时重新取一次 IDF bootloader 跳转前的寄存器基准** →
+  `esp32p4-boot` 的时钟树/MMU 对照。
 
 ## 4. 推荐节奏
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | HMAC 外设 / DS / key manager | 各自示例：标准向量 + 与软件实现互验（RSA、ECC、ECDSA 验签、软件 HMAC 已完成） |
-| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 余下的功能（写 `otadata`/rollback、>16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
+| 1 | HMAC 外设 / DS / key manager | 各自示例：标准向量 + 与软件实现互验 |
+| 2 | eFuse 编程；`esp32p4-boot` 余下的功能（写 `otadata`/rollback、>16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
@@ -192,3 +157,5 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
   `multicore_queue` 用一百万条消息验证过。需要维护的只有 I-cache，而它只在"一个核写的
   字节被另一个核当指令取"时才用得上（动态补丁、LP 固件加载），目前没有这种用例；
   真要写代码给另一个核执行，用 `cache::suspend`/`resume` 兜底即可。
+- **`PD_TOP` 关电的浅睡**：rev3 上这条路强制连带关 CPU，要做先搬 IDF 的 CPU 保留帧
+  （`rvsleep-frames`）与 MSPI 修补；结论与实测见 usage.md 的「寄存器保留」一节。
