@@ -67,6 +67,7 @@ const TIMER_MS: u64 = 5_000;
 /// repository arms the RWDT.
 const LP_WDT: usize = 0x5011_6000;
 const WDT_WPROTECT: usize = LP_WDT + 0x18;
+#[allow(clippy::identity_op)]
 const WDT_CONFIG0: usize = LP_WDT + 0x00;
 const WDT_CONFIG1: usize = LP_WDT + 0x04;
 const WDT_FEED: usize = LP_WDT + 0x14;
