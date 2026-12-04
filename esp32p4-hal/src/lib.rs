@@ -189,6 +189,7 @@ pub mod clock;
 pub mod comparator;
 pub mod delay;
 pub mod dma;
+pub mod ecc;
 pub mod efuse;
 pub mod emac;
 pub mod etm;

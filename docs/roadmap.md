@@ -58,10 +58,10 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 | 模块 | PAC 块 | 前置条件 |
 |------|--------|----------|
 | DS、ECDSA、HMAC | `DS` / `ECDSA` / `HMAC` | 密钥只能来自 eFuse 或 key manager，eFuse 烧写那条链路先要有 |
-| ECC | `ECC` | 无，参数可来自软件 |
 | key manager | `LP_HUK` | 同上：HUK 在 eFuse 里 |
 
-`RSA`（大数乘法/模乘/模幂）已可用，见 [usage.md](usage.md) 的「RSA 加速器」一节。
+`RSA`（大数乘法/模乘/模幂）与 `ECC`（P-192/P-256/P-384 的点乘/点加/验证/模运算）已可用，
+见 [usage.md](usage.md) 的「RSA 加速器」「ECC 加速器」两节。
 
 **通信与存储**：
 

@@ -53,6 +53,10 @@ path = "src/gpio_pads.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "ecc"
+path = "src/ecc.rs"
+
+[[bin]]
 name = "efuse"
 path = "src/efuse.rs"
 required-features = ["defmt"]

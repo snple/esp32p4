@@ -79,6 +79,7 @@ USB、网络、DMA、PWM 和定时器。
 | `aes` | AES 加速器：FIPS-197 单块、SP 800-38A 的 ECB/CBC/CFB128/OFB/CTR（128/256 位密钥）共 14 项对上 `openssl` 生成的期望值，再量 1000 块的吞吐 |
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
 | `rsa` | RSA 加速器：1024 位（e=65537）/2048 位（满长指数）/4096 位模幂、2048 位模乘、1024×1024 乘法共 5 项对上主机 `pow()`，再在 100 与 400 MHz 两档对比常数时间开关的耗时 |
+| `ecc` | ECC 加速器：P-192/P-256/P-384 三条曲线上各验 `1*G`、`2*G`、随机 `k*G`、`G+2G`、曲线内/外点的验证、`A*B mod n`、`A/B mod n`、以及 Jacobian 点乘用块自己的模运算换回仿射坐标，共 24 项对上主机实现 |
 | `flash` | Flash 读写：探测 id/容量、扇区与块擦除、300 字节跨页写、整 4 KiB 扇区往返、读 app 镜像头，并用主机侧 `espflash read-flash` 复核同一份数据 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
@@ -2765,6 +2766,39 @@ rsa.multiply(&x, &y, &mut wider);                    // Z = X*Y，结果两倍�
 余下没做：DS（数字签名）与 ECDSA 的私钥、HMAC 的密钥都只能来自 eFuse 或 key manager
 （`SET_PARA_KEY` 只收 eFuse 块号，块内没有软件密钥寄存器），本板 eFuse 未烧，所以这三个
 要等密钥烧写那条链路；ECC 的点乘参数可以来自软件，是下一个能直接上板验证的。
+
+## ECC 加速器
+
+[`ecc::Ecc`](../esp32p4-hal/src/ecc.rs) 用 ECC 块算 P-192/P-256/P-384 三条 NIST 曲线上的
+点乘、点加、点验证和四个模运算。操作数是 32 位小端字，长度按曲线取 6/8/12 个字：
+
+```rust
+let ecc = Ecc::init(dp.ECC, &dp.HP_SYS_CLKRST, &dp.HP_SYS);
+let mut qx = [0u32; 8];
+let mut qy = [0u32; 8];
+ecc.point_mul(Curve::P256, &k, &gx, &gy, &mut qx, &mut qy);        // Q = k*P（仿射）
+ecc.point_mul_jacobian(Curve::P256, &k, &gx, &gy, &mut qx, &mut qy, &mut qz);
+ecc.point_add(Curve::P256, &px, &py, &qx, &qy, &qz, &mut rx, &mut ry);
+ecc.verify(Curve::P256, &x, &y);                                   // Option<bool>
+ecc.mod_mul(Curve::P256, ModBase::N, &a, &b, &mut out);
+```
+
+- **寄存器映射按 rev3.0 起的布局**：`k`/`PX`/`PY`/`QX`/`QY`/`QZ` 六块各 48 字节，从
+  `0x100` 起每 `0x30` 一块。手册与 PAC 里的 `0x100/0x120/0x140…`、32 字节一块是 rev3.0
+  **之前**的映射，所以驱动按偏移直接读写存储器，不走 PAC 的 `px_mem0…7`。
+- **`CONF` 也自己拼**：`START` 在 bit0、`KEY_LENGTH` 在 `[3:2]`、`MOD_BASE` 在 bit4、
+  `WORK_MODE` 在 `[8:5]`、`SECURITY_MODE` 在 bit9、`VERIFICATION_RESULT` 在 bit29；PAC 那个
+  只有一位的 `key_length` 同样是旧映射。
+- **模运算的结果不在同一个地方**：模加/模减的结果在 `PX`，模乘/模除的在 `PY`（IDF 的
+  `ecc_hal_read_mod_op_result` 也是这么读的）。
+- **标量长度要正好等于曲线的字数**：多传会直接被驱动拒绝，少传则按无符号整数补齐。
+- **`SECURITY_MODE` 默认开**：点乘时间与标量无关（抗侧信道），代价是慢一点；
+  `set_constant_time(false)` 关掉。
+- **`init` 还要给存储器上电**：rev3.0 起 `HP_SYS.ECC_PD_CTRL` 有独立电源开关，IDF 的
+  `ecc_ll_power_up` 会清 `ECC_MEM_PD`/`FORCE_PD`，这里照做。
+
+实测（`ecc` 示例，三条曲线各 8 项、共 24 项全过，期望值由主机上的曲线实现生成）：一次
+`k*G`（常数时间开）在 100 MHz 下 P-192 13.5 ms、P-256 28.3 ms、P-384 90.5 ms。
 
 ## 模拟电压比较器（ANACOM）
 
