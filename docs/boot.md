@@ -335,6 +335,24 @@ espflash read-flash 0x2000 0x6000 idf_bootloader.bin   # 先备份
 espflash write-bin 0x2000 idf_bootloader.bin           # 恢复
 ```
 
+`espflash flash`（以及 `esp32p4-examples/.cargo/config.toml` 里 `cargo run` 用的
+runner）**总是**把 espflash 内置的那份 bootloader 写到 `0x2000`，没有选项换成别的；
+只有 `espflash save-image` 有 `--bootloader`。所以用过一次 `cargo run`，`0x2000`
+就又变回 IDF 那份——启动日志里 `load:0x4ffb60d0 / 0x4ffab2c0 / 0x4ffadfc0`、
+`entry 0x4ffab2ca` 和那句 `ESP-IDF v6.1 2nd stage bootloader` 就是它（本仓库这份是
+`0x4ffadfc0 / 0x4ffae400 / 0x4ffb6000`，`entry 0x4ffae400`）。
+
+要把应用和这份 bootloader 一起写进去，让 `save-image` 合成一个镜像再一次写完，
+中间不需要复位：
+
+```bash
+espflash save-image --chip esp32p4 --merge --skip-padding \
+    --bootloader target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin \
+    --flash-mode dio --flash-freq 40mhz --flash-size 32mb \
+    target/riscv32imafc-unknown-none-elf/release/blink flash.bin
+espflash write-bin 0x2000 flash.bin     # bootloader + 分区表 + 应用
+```
+
 ### 还缺的
 
 - 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
