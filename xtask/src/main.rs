@@ -5,7 +5,9 @@
 //! Available commands:
 //! - `gen-pac`: Generate PAC files from the YAML register map
 //! - `svd-to-yaml`: Convert a CMSIS-SVD file into the YAML register map
+//! - `boot-image`: Turn a bare-metal ELF into the image the ROM loads at 0x2000
 
+mod boot_image;
 mod generator;
 mod svd_parser;
 mod types;
@@ -47,6 +49,21 @@ enum Commands {
         check: bool,
     },
 
+    /// Build the image the mask ROM loads from flash 0x2000
+    ///
+    /// The same bytes `esptool elf2image` would write: a 24-byte header, the
+    /// segments, a checksum byte on a 16-byte boundary and the SHA-256 of it
+    /// all. Segments have to be in RAM; flash segments are esptool's job.
+    BootImage {
+        /// ELF to convert (default: the release build of `esp32p4-boot`)
+        #[arg(short, long)]
+        elf: Option<PathBuf>,
+
+        /// Output path (default: the ELF's path with `.bin`)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     /// Convert a CMSIS-SVD file into the YAML register map
     ///
     /// The checked-in esp32p4.yaml is the source of truth; this is only needed
@@ -74,6 +91,7 @@ fn main() -> Result<()> {
             no_check,
             check,
         } => gen_pac(yaml, output, no_check, check),
+        Commands::BootImage { elf, output } => boot_image(elf, output),
         Commands::SvdToYaml { svd, output } => svd_to_yaml(svd, output),
     }
 }
@@ -147,6 +165,21 @@ fn gen_pac(
 
     println!("✓ PAC compiles successfully!");
 
+    Ok(())
+}
+
+fn boot_image(elf: Option<PathBuf>, output: Option<PathBuf>) -> Result<()> {
+    let elf = elf.unwrap_or_else(|| {
+        workspace_root().join("target/riscv32imafc-unknown-none-elf/release/esp32p4-boot")
+    });
+    anyhow::ensure!(
+        elf.exists(),
+        "ELF not found: {} (build it with `cargo build -p esp32p4-boot --release \
+         --target riscv32imafc-unknown-none-elf` first)",
+        elf.display()
+    );
+
+    boot_image::build(&elf, output)?;
     Ok(())
 }
 

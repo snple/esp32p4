@@ -18,7 +18,7 @@
 | [`esp32p4-usb`](esp32p4-usb/) | **USB 栈**：DWC OTG 全速/高速控制器的设备模式与主机模式驱动（slave 模式、轮询）；协议层全部在跨仓库共享的 [`usb-stack`](../../rp2350/usb-stack)（设备状态机、标准请求、class、主机枚举与控制/bulk/interrupt 传输、HID 键盘） |
 | [`esp32p4-lp`](esp32p4-lp/) | **LP 核**：LP 启动代码/向量表/trap、LP GPIO/ADC/温度传感器与信箱、模拟 I2C 的 LP 侧实现、共享内存 ABI，以及 HP 侧 `LpCore`/`LpMailbox`；LP 固件放在 [`esp32p4-lp-examples`](esp32p4-lp-examples/)（独立 workspace，目标 riscv32imac），编 HP 代码时自动构建 |
 | [`esp32p4-examples`](esp32p4-examples/) | 示例：GPIO2 blink、UART 回环、I2C 扫描、SPI 主机/从机自检与 SPI DMA、PARL_IO 内部回环、SD 卡读写、ADC 单次与扫描采样、GDMA 存储到存储拷贝、PSRAM 初始化与分区、USB Serial/JTAG、USB CDC、UAC 2.0 声卡、USB HID 主机 |
-| [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac`（从 `esp32p4.yaml` 生成 PAC）、`cargo xtask svd-to-yaml`（由厂商 SVD 重建 YAML） |
+| [`xtask`](xtask/) | 构建辅助：`cargo xtask gen-pac`（从 `esp32p4.yaml` 生成 PAC）、`cargo xtask svd-to-yaml`（由厂商 SVD 重建 YAML）、`cargo xtask boot-image`（把裸机 ELF 转成 ROM 在 `0x2000` 加载的镜像） |
 
 依赖方向是单向的：`macro` / `rt` → `pac` → `esp32p4` / `esp32p4-usb` → `examples`；
 `esp32p4-lp` 只依赖 `pac`。
