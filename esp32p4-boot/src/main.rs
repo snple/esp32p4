@@ -820,9 +820,11 @@ fn main() -> ! {
     log_hex(b"  starting the application at ", entry);
 
     // SAFETY: the image was verified, its segments are in place, and interrupts
-    // are masked by `_start`, which the entry point points at.
+    // are masked by `_start`, which the entry point points at. Going through
+    // `usize` keeps this compiling on a host, where a function pointer is wider
+    // than the 32-bit entry the image carries.
     unsafe {
-        let start: extern "C" fn() -> ! = transmute(entry);
+        let start: extern "C" fn() -> ! = transmute(entry as usize);
         start()
     }
 }
