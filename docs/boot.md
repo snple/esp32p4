@@ -485,6 +485,28 @@ bootloader 原来只检查 `load + len > 0x4ffc0000`，所以 `load = 0` 的段�
 `skipped segment N` 后跳过。diagnostics 上这两行日志现在是三段式：
 `copied` / `skipped` / `mapped`。
 
+### 已知问题：外部中断停在陷阱入口
+
+**现象**：任何外部中断只要被 CPU 接受，核就停住。可复现的最小形态是把一个比较器武装好
+再打开全局中断；应用在此之前的所有输出都正常，之后一句都没有。`alarm`（`SYSTIMER` 的
+alarm 中断）一样，所以与 `RTC_TIMER` 无关。
+
+**已经排除的**（都用 probe-rs 读了寄存器）：
+
+- 源与路由：矩阵 `LP_TIMER_REG_0_INT_MAP` 读回路由到的线正确，`INT_STATUS` 里该源为 1；
+- CLIC：`clicintip[37]` = 1、`clicintie[37]` = 1、`clicintattr[37]` = `0xc0`（machine、
+  正电平、共享入口）、`clicintctl[37]` = `0x1f`（level 0），`mthreshold` 为 0；
+- `Level`：换到 1 一样；
+- 浮点：应用里 `1.5 * 2` 能算能打印，说明 `mstatus.FS` 与 FPU 本身是好的；
+- 段与代码：RAM 里 `_start_trap` 的字节与 ELF 一致，`mtvec` 对齐到 64 字节；
+- 处理器状态：`TRAP_CAUSE` 读到 0（没有走异常分支），`IRQ_EPOCH` 读到 0（没进
+  `dispatch`），而栈底之上的 `.bss`（`_stack_end` 以下 340 字节处）却被写入了递增的
+  计数——像是陷阱入口在保存现场时把栈一路推了下去。
+
+**下一步**：在 `_start_trap` 里加一个 `#[unsafe(no_mangle)]` 的入口计数与 `mepc` 记录
+（现在这两个值在 RAM 里，probe-rs 能读），先把"进没进陷阱入口"和"第几条指令出错"分开；
+也可以先把 `SAVE_FP` 关掉，一次排除 20 条浮点保存。
+
 ### 还缺的
 
 - 写 `otadata`：现在只读，`otadata` 要靠主机或应用写；OTA 的 rollback（应用确认镜像后

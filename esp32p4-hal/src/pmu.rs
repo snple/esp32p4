@@ -195,19 +195,14 @@
 //! contrast, survives both the sleep and the reset that ends it, which is why
 //! the `deep_sleep_lp` example keeps its record there.
 
-use esp32p4_pac::{
-    LP_AON_CLKRST, LP_TIMER, PMU, cache,
-    lp_aon_clkrst::LpAonclkrstLpClkPoEn,
-    lp_sys,
-    lp_timer::{MainBuf0High, MainBuf0Low, Tar0High, Tar0Low, Tar1High, Tar1Low, Update},
-    pmu,
-};
+use esp32p4_pac::{LP_AON_CLKRST, LP_TIMER, PMU, cache, lp_sys, pmu};
 
 use crate::clock::{ClockTree, Pll, RootSource, SocDividers};
 use crate::gpio::InterruptType;
 use crate::lp_gpio;
 use crate::ramfunc;
 use crate::regi2c;
+use crate::rtc_timer::RtcTimer;
 
 /// Bits of `PMU_SLP_WAKEUP_CNTL2` / `PMU_SLP_WAKEUP_STATUS0` (TRM table 16.3-1).
 ///
@@ -622,7 +617,7 @@ impl DeepSleep {
 /// The power management unit and the RTC timer it wakes up from.
 pub struct Pmu<'d> {
     pmu: PMU,
-    timer: LP_TIMER,
+    timer: RtcTimer,
     clocks: &'d ClockTree,
     /// `LP_FAST_CLK` mux value to put back after a sleep that moved it.
     saved_fast: core::cell::Cell<u32>,
@@ -658,20 +653,9 @@ impl<'d> Pmu<'d> {
         // and the reset values do not provide.
         apply_analog_defaults();
 
-        // The RTC timer and the LP pads sit behind the LP bus clock, which
-        // nothing switches on for them.
-        let aon = &unsafe { &*LP_AON_CLKRST::PTR }.lp_aonclkrst_lp_clk_po_en;
-        aon.modify_bits(|v| {
-            v | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_LP_BUS_OEN
-                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_AON_SLOW_OEN
-                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_AON_FAST_OEN
-                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_SLOW_OEN
-                | LpAonclkrstLpClkPoEn::LP_AONCLKRST_CLK_FAST_OEN
-        });
-
-        timer
-            .date
-            .modify_bits(|v| v | esp32p4_pac::lp_timer::Date::CLK_EN);
+        // The LP bus clock the RTC timer sits behind is switched on by the timer's
+        // own `init`, together with the block's `DATE.CLK_EN`.
+        let timer = RtcTimer::init(timer, unsafe { &*LP_AON_CLKRST::PTR });
 
         // The state machine applies the `HP_ACTIVE` configuration again when it
         // comes back, so that configuration has to describe the state the chip
@@ -724,7 +708,9 @@ impl<'d> Pmu<'d> {
     pub unsafe fn steal(clocks: &'d ClockTree) -> crate::Steal<Self> {
         crate::Steal(Self {
             pmu: unsafe { PMU::steal() },
-            timer: unsafe { LP_TIMER::steal() },
+            timer: RtcTimer::init(unsafe { LP_TIMER::steal() }, unsafe {
+                &*LP_AON_CLKRST::PTR
+            }),
             clocks,
             saved_fast: core::cell::Cell::new(0),
             last_sleep_interrupt: core::cell::Cell::new(0),
@@ -759,18 +745,17 @@ impl<'d> Pmu<'d> {
         self.clocks.lp_slow_timer_hz()
     }
 
+    /// The `RTC_TIMER` block, for the parts a wake-up does not use: the second
+    /// comparator's own interrupt, the timestamp log, the overflow flag.
+    #[inline]
+    pub fn rtc_timer(&self) -> &RtcTimer {
+        &self.timer
+    }
+
     /// The `RTC_TIMER` count.
-    ///
-    /// `BUF0` is a snapshot that only moves on the `UPDATE` command, so every
-    /// read latches it first.
+    #[inline]
     pub fn timer_ticks(&self) -> u64 {
-        self.timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
-        for _ in 0..8 {
-            core::hint::spin_loop();
-        }
-        let low = self.timer.main_buf0_low.read_bits() & MainBuf0Low::MAIN_TIMER_BUF0_LOW_MASK;
-        let high = self.timer.main_buf0_high.read_bits() & MainBuf0High::MAIN_TIMER_BUF0_HIGH_MASK;
-        (u64::from(high) << 32) | u64::from(low)
+        self.timer.ticks()
     }
 
     /// Arms [`Wakeup::TIMER0`] `micros` microseconds from now.
@@ -793,55 +778,21 @@ impl<'d> Pmu<'d> {
     }
 
     /// Arms [`Wakeup::TIMER1`] `ticks` `LP_SLOW_CLK` cycles from now.
+    #[inline]
     pub fn wakeup_timer1_ticks(&self, ticks: u64) {
-        let target = self.timer_ticks().wrapping_add(ticks);
-        let timer = &self.timer;
-        timer
-            .tar1_high
-            .modify_bits(|v| v & !Tar1High::MAIN_TIMER_TAR_EN1);
-        timer
-            .tar1_low
-            .write_bits(target as u32 & Tar1Low::MAIN_TIMER_TAR_LOW1_MASK);
-        timer
-            .tar1_high
-            .write_bits((target >> 32) as u32 & Tar1High::MAIN_TIMER_TAR_HIGH1_MASK);
-        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
-        timer
-            .tar1_high
-            .modify_bits(|v| v | Tar1High::MAIN_TIMER_TAR_EN1);
-        timer.int_clr.write_bits(u32::MAX);
+        self.timer.alarm1.arm_after(ticks);
     }
 
     /// Disarms comparator 1.
+    #[inline]
     pub fn cancel_timer1(&self) {
-        self.timer
-            .tar1_high
-            .modify_bits(|v| v & !Tar1High::MAIN_TIMER_TAR_EN1);
-        self.timer.int_clr.write_bits(u32::MAX);
+        self.timer.alarm1.disarm();
     }
 
     /// Arms [`Wakeup::TIMER0`] `ticks` `LP_SLOW_CLK` cycles from now.
+    #[inline]
     pub fn wakeup_timer_ticks(&self, ticks: u64) {
-        let target = self.timer_ticks().wrapping_add(ticks);
-        let timer = &self.timer;
-        // Disarm first: writing the low word of a live comparator can make it
-        // match a target it never had.
-        timer
-            .tar0_high
-            .modify_bits(|v| v & !Tar0High::MAIN_TIMER_TAR_EN0);
-        timer
-            .tar0_low
-            .write_bits(target as u32 & Tar0Low::MAIN_TIMER_TAR_LOW0_MASK);
-        timer
-            .tar0_high
-            .write_bits((target >> 32) as u32 & Tar0High::MAIN_TIMER_TAR_HIGH0_MASK);
-        timer.update.write_bits(Update::MAIN_TIMER_UPDATE);
-        timer
-            .tar0_high
-            .modify_bits(|v| v | Tar0High::MAIN_TIMER_TAR_EN0);
-        // Comparator 0 latches its flag when it matches; a stale one would be
-        // read as a wake-up that never happened.
-        timer.int_clr.write_bits(u32::MAX);
+        self.timer.alarm0.arm_after(ticks);
     }
 
     /// Whether comparator 0 has matched since the last [`wakeup_timer`](Self::wakeup_timer).
@@ -850,15 +801,13 @@ impl<'d> Pmu<'d> {
     /// not need this flag.
     #[inline]
     pub fn timer_fired(&self) -> bool {
-        self.timer.int_raw.read_bits() & esp32p4_pac::lp_timer::IntRaw::SOC_WAKEUP_INT_RAW != 0
+        self.timer.alarm0.pending()
     }
 
     /// Disarms [`Wakeup::TIMER0`].
+    #[inline]
     pub fn cancel_timer(&self) {
-        self.timer
-            .tar0_high
-            .modify_bits(|v| v & !Tar0High::MAIN_TIMER_TAR_EN0);
-        self.timer.int_clr.write_bits(u32::MAX);
+        self.timer.alarm0.disarm();
     }
 
     /// Arms [`Wakeup::EXT_IO`] for the LP pins in `pins`.
@@ -1214,8 +1163,7 @@ impl<'d> Pmu<'d> {
         pmu.hp_sleep_backup.modify_bits(|v| {
             (v & !(pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_MASK
                 | pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_EN))
-                | (backup_to_memory
-                    << pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_OFFSET)
+                | (backup_to_memory << pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_MODE_OFFSET)
                 | pmu::HpSleepBackup::HP_ACTIVE2SLEEP_BACKUP_EN
         });
         // Restore: the entry the always-on copy names, in the other direction.
@@ -1578,18 +1526,17 @@ impl<'d> Pmu<'d> {
 
         // HP power: nothing is switched off unless asked, and the DC-DC switch
         // stays closed.
-        pmu.hp_sleep_dig_power
-            .write_bits(
-                if config.power_down_cnnt {
-                    pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
-                } else {
-                    0
-                } | if config.power_down_top {
-                    pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
-                } else {
-                    0
-                },
-            );
+        pmu.hp_sleep_dig_power.write_bits(
+            if config.power_down_cnnt {
+                pmu::HpSleepDigPower::HP_SLEEP_PD_CNNT_PD_EN
+            } else {
+                0
+            } | if config.power_down_top {
+                pmu::HpSleepDigPower::HP_SLEEP_PD_TOP_PD_EN
+            } else {
+                0
+            },
+        );
         // Every functional clock stops; the root clock is gated through
         // `sysclk` below. The diagnostic mode keeps all of them instead.
         pmu.hp_sleep_icg_hp_func.write_bits(0);

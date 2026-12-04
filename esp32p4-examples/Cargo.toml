@@ -349,6 +349,11 @@ path = "src/rng.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "rtc_timer"
+path = "src/rtc_timer.rs"
+required-features = ["defmt"]
+
+[[bin]]
 name = "rmt"
 path = "src/rmt.rs"
 required-features = ["defmt"]

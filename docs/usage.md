@@ -80,6 +80,7 @@ USB、网络、DMA、PWM 和定时器。
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
 | `rsa` | RSA 加速器：1024 位（e=65537）/2048 位（满长指数）/4096 位模幂、2048 位模乘、1024×1024 乘法共 5 项对上主机 `pow()`，再在 100 与 400 MHz 两档对比常数时间开关的耗时 |
 | `ecc` | ECC 加速器：P-192/P-256/P-384 三条曲线上各验 `1*G`、`2*G`、随机 `k*G`、`G+2G`、曲线内/外点的验证、`A*B mod n`、`A/B mod n`、以及 Jacobian 点乘用块自己的模运算换回仿射坐标，共 24 项对上主机实现 |
+| `rtc_timer` | RTC timer：48 位计数与机器定时器比对（校准后 0% 误差）、100 次连读单调、两个比较器各 250 ms 轮询命中、双目标 150/450 ms 交叠、时间戳双缓冲、disarm 与溢出标志，最后每秒打印 uptime |
 | `ecdsa` | ECDSA 验签：三条曲线上各验一份好签名与八份坏签名（`z`/`r`/`s` 各翻一位、公钥换成 `2G`、`r=0`、`s=0`、`r=n`、`s=n`），共 27 项对上主机实现，并量每次验签耗时。**公钥由软件给，不碰 eFuse** |
 | `hmac` | HMAC（在 SHA 加速器上实现）：RFC 4231 的七个用例 × SHA-1/224/256/384/512 共 35 个已知答案，再用 1/3/7 字节分片喂同一条消息，共 38 项 |
 | `efuse_burn` | eFuse 烧写路径的空跑：预留密钥块用途、写一块密钥、读回、撞"不能把 1 写回 0"的检查，最后确认 11 个块的硬件读寄存器一个字节都没变（**需要 `--features efuse-burn`，且全程不武装真烧**） |
@@ -2955,6 +2956,7 @@ comparator.clear();
 | [`systimer`](../esp32p4-hal/src/systimer.rs) | `SYSTIMER` COMP0 / COMP1 / COMP2 | 同上 | 绝对 deadline（一次性）与固定周期闹钟，带中断 |
 | [`machine_timer`](../esp32p4-hal/src/machine_timer.rs) | CLINT `mtime` / `mtimecmp`（每核一个） | 一个 CPU 周期 | `Delay` 睡眠的唤醒源；也可自己拿来做每核 tick |
 | [`timer`](../esp32p4-hal/src/timer/mod.rs) | `TIMG0` / `TIMG1`，各 2 路 + 1 个 MWDT | 可配预分频，默认 1 µs | `TimerGroup0/1` → `Timer00/01/10/11` 通用计数器 + `Watchdog0/1` 看门狗 |
+| [`rtc_timer`](../esp32p4-hal/src/rtc_timer.rs) | `RTC_TIMER`（`LP_TIMER` 块） | `LP_SLOW_CLK`，本板约 113 kHz | 48 位、**睡眠与复位都不清零**的计数；两个比较器（也是 PMU 的定时唤醒源）；事件时间戳 |
 
 `time` 只读计数器，永远自由运行（计数器的启动也是按需的：第一次读 tick 时自己打开时钟门，
 所以 `Instant::now()` / `delay::micros()` 在任何驱动存在之前就可用）。**它没有任何写副作用，
@@ -2966,6 +2968,56 @@ comparator.clear();
   时序（`regi2c` 上电、PSRAM PHY 稳定、温度传感器建立时间等）用它——在寄存器序列中间把核
   停下来没有意义；
 - **`Delay::sleep_*`**：较长的等待，用 `wfi` 把核停下来。
+
+### RTC timer：唯一跨睡眠的时间基准
+
+[`rtc_timer::RtcTimer`](../esp32p4-hal/src/rtc_timer.rs) 是 `LP_TIMER` 块的驱动，也是
+[`Pmu`](../esp32p4-hal/src/pmu.rs) 内部持有的那一个（`pmu.rtc_timer()` 可以拿回来用）。
+它数 `LP_SLOW_CLK`，在浅睡、深睡和除 LP 系统上电复位以外的任何复位中都继续走：
+
+```rust
+let rtc = RtcTimer::init(dp.LP_TIMER, &dp.LP_AON_CLKRST);
+let hz = clocks.lp_slow_timer_hz();            // 校准后的真实频率
+let now = rtc.ticks();                          // 48 位计数
+let us = RtcTimer::ticks_to_micros(now, hz);
+
+rtc.alarm0.arm_after(RtcTimer::micros_to_ticks(250_000, hz));
+while !rtc.alarm0.pending() { core::hint::spin_loop(); }
+rtc.alarm0.clear();
+```
+
+- **两个比较器是两个类型**：`rtc.alarm0` / `rtc.alarm1`，每个只碰自己的 `TARx` 与中断线，
+  与 [`systimer`](../esp32p4-hal/src/systimer.rs) 的 `alarm0/1/2` 同一个形状。没有运行时
+  的 `Comparator` 分支，`unsafe { Alarm0::steal() }` 也能把寄存器访问交给中断处理函数。
+
+- **`init` 要两样时钟**：块在 `LP_AON_CLKRST.LP_CLK_PO_EN` 的总线/慢速门后面，自己还有
+  `DATE.CLK_EN`；两样都不开时寄存器读回全零。`Pmu::init` 以前替它做这件事，现在由
+  `RtcTimer::init` 自己做，`Pmu::init` 把它包了一层。
+- **一次读数约 200 µs，不是指令级的**：`BUF0` 只在 `UPDATE` 命令后更新，命令跨到
+  always-on 域，要等一个 `LP_SLOW_CLK` 周期（本板 8.8 µs）；而 `UPDATE` 的触发位是
+  write-one-to-act，**连着写两次 1 不会产生第二个动作**，必须先写 0、隔一个总线周期再写 1。
+  驱动因此在"值变了"上等待而不是数固定循环——之前按 CPU 周期数等 8 次，读到的其实是上一个
+  快照，间隔 100 ms 的两次读数看起来只差 100 ms，但放在中断里 re-arm 就会把 target 设到过去。
+- **比较器命中后不自动重载**：`pending()` 是锁存标志，`clear()` 清它、`disarm()` 清它并
+  关掉比较器；周期性的用法要在处理函数里重新 `arm_after()`。
+- **两个比较器各自一条中断线**：`CMP0`/溢出在 `LP_TIMER_REG_0_INTR`，`CMP1`/LP 侧溢出在
+  `LP_TIMER_REG_1_INTR`，矩阵里是 `Interrupt::LP_TIMER0/1`。`claim_interrupt()` 会把整条线
+  的源一起应答（overflow 与匹配共线），`alarm0.claim_interrupt()` / `release_interrupt()`。
+- **两个 `BUF` 是最新与上一次的触发时间**：`trigger_log()` 用软件打点，`log_event()` 打开
+  系统复位 / CPU stall / 晶振上下电的时间戳；`logged()` 返回 `(BUF0, BUF1)`，新的触发把
+  `BUF0` 推给 `BUF1`。
+- **换算必须用 `lp_slow_timer_hz()`**：`RC_SLOW` 的名义值是 136 kHz，本板实测
+  113.4–113.5 kHz（低 16%）。不校准就用名义值，100 ms 会走成 83.5 ms。
+
+实测（`rtc_timer` 示例，全部轮询、不依赖中断）：`ticks()` 与机器定时器比 100 ms 差 0%
+（100071 µs vs 100188 µs）；100 次连读单调；比较器 0、1 各自 250 ms 命中（250019 /
+250010 µs）；两个同时武装时 150 ms / 450 ms 各自命中；两次 `trigger_log()` 后 `BUF1`
+等于上一次的 `BUF0`；`disarm()` 同时清掉锁存标志。
+
+**中断路径没有验证**：在这块板子上，只要一个外部中断被 CPU 接受，核就停在陷阱入口
+（`systimer` 的 `alarm` 示例一样），细节与已排除的项见
+[boot.md](boot.md#已知问题外部中断停在陷阱入口)。驱动的 `claim_interrupt()`/`release_interrupt()`
+已经写好，等那个问题解决后再上板。
 
 ### `SYSTIMER` 是全芯片共享的：为什么睡眠不用它
 

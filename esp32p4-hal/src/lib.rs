@@ -217,6 +217,7 @@ pub mod pvt;
 pub mod regi2c;
 pub mod reset;
 pub mod rmt;
+pub mod rtc_timer;
 pub mod rng;
 pub mod rsa;
 pub mod sdhost;
