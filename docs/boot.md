@@ -376,6 +376,32 @@ espflash save-image --chip esp32p4 --merge --skip-padding \
 espflash write-bin 0x2000 flash.bin     # bootloader + 分区表 + 应用
 ```
 
+### probe-rs 也会写 bootloader，而且擦得更狠
+
+`probe-rs download` / `probe-rs run` 对 ESP 目标的默认 `--binary-format` 是 `idf`
+（probe-rs-espressif 的 target yaml 里写死），走的是 espflash 的
+`IdfBootloaderFormat`：**bootloader + 分区表 + 应用**三段，分别落到 `0x2000`、
+`0x8000`、应用分区的偏移。不指定 bootloader 时用它内置的那份
+`esp32p4-v3-bootloader.bin`（22864 字节），实测刷完回读 `0x2000` 是
+`e9 03 02 1f ca c2 fa 4f`（入口 `0x4ffac2ca`，就是 IDF 那份），本仓库的镜像
+（`… 00 e4 fa 4f`，入口 `0x4ffae400`）被覆盖。
+
+要保留自己的那份，就用同名的选项：
+
+```bash
+probe-rs download --chip esp32p4 \
+    --idf-bootloader target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin \
+    target/riscv32imafc-unknown-none-elf/release/blink
+```
+
+分区表与落点用 `--idf-partition-table <CSV>`、`--idf-target-app-partition <标签>`；
+不带它们时写的是 espflash 默认那张三项的表。
+
+还有一点比 bootloader 更容易踩：它**先把 `0x2000` 到应用末尾整段擦掉**再写三段。
+实测在 `0x9000` 放 1 KB 的 `0xA5` 标记，`probe-rs download` 之后读回全 `0xFF`，
+`otadata`（本仓库布局的 `0xD000`）里的 `seq` 也被清空——所以 `nvs`/`otadata`
+这些夹在中间的分区会一起没，别把它当成"只写应用"。
+
 ### 串口没输出时，先怀疑 USB 端点，不是交接
 
 症状：`espflash monitor` 只看到 ROM 与本 bootloader 的日志，应用一句没有，紧接着
