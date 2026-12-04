@@ -176,3 +176,7 @@ PROVIDE(Cache_WriteBack_Addr = 0x4fc003f4);
 PROVIDE(Cache_WriteBack_Invalidate_Addr = 0x4fc003fc);
 PROVIDE(Cache_Disable_L2_Cache = 0x4fc00500);
 PROVIDE(Cache_Enable_L2_Cache = 0x4fc00504);
+PROVIDE(Cache_Set_L2_Cache_Mode = 0x4fc003d4);
+PROVIDE(Cache_Invalidate_All = 0x4fc00404);
+PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);
+PROVIDE(Cache_Enable_L1_DCache = 0x4fc004f4);
