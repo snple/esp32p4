@@ -335,15 +335,35 @@ espflash read-flash 0x2000 0x6000 idf_bootloader.bin   # 先备份
 espflash write-bin 0x2000 idf_bootloader.bin           # 恢复
 ```
 
-`espflash flash`（以及 `esp32p4-examples/.cargo/config.toml` 里 `cargo run` 用的
-runner）**总是**把 espflash 内置的那份 bootloader 写到 `0x2000`，没有选项换成别的；
-只有 `espflash save-image` 有 `--bootloader`。所以用过一次 `cargo run`，`0x2000`
-就又变回 IDF 那份——启动日志里 `load:0x4ffb60d0 / 0x4ffab2c0 / 0x4ffadfc0`、
-`entry 0x4ffab2ca` 和那句 `ESP-IDF v6.1 2nd stage bootloader` 就是它（本仓库这份是
-`0x4ffadfc0 / 0x4ffae400 / 0x4ffb6000`，`entry 0x4ffae400`）。
+`espflash flash` **默认**写它内置的那份 bootloader（按 die 版本挑
+`esp32p4-v0`/`esp32p4-v3`），所以 `cargo run` 一次就把 `0x2000` 换回 IDF 那份——启动
+日志里 `load:0x4ffb60d0 / 0x4ffab2c0 / 0x4ffadfc0`、`entry 0x4ffab2ca` 和那句
+`ESP-IDF v6.1 2nd stage bootloader` 就是它（本仓库这份是 `0x4ffadfc0 / 0x4ffae400 /
+0x4ffb6000`，`entry 0x4ffae400`）。
 
-要把应用和这份 bootloader 一起写进去，让 `save-image` 合成一个镜像再一次写完，
-中间不需要复位：
+`espflash flash` 有 `--bootloader <FILE>`，它把给的文件**原样**写到 `0x2000`（实测
+4.7.0：回读与 `esp32p4-boot.bin` 逐字节相同，启动日志显示上面那组段地址与
+`esp32p4-boot: second stage, in Rust`）：
+
+```bash
+espflash flash --chip esp32p4 \
+    --bootloader target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin \
+    target/riscv32imafc-unknown-none-elf/release/blink
+```
+
+会用到 `cargo run` 的话，把同一个选项加进 runner
+（[esp32p4-examples/.cargo/config.toml](../esp32p4-examples/.cargo/config.toml)），
+路径相对该 crate 目录，且 `esp32p4-boot.bin` 要先由 `cargo xtask boot-image` 生成：
+
+```toml
+runner = "espflash flash --chip esp32p4 --bootloader ../target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin --monitor --log-format defmt"
+```
+
+注意它仍会写**自己的分区表**（`nvs`/`phy_init`/`factory@0x10000`），除非用
+`--partition-table <CSV>` 指定；应用的落点也由那张表决定。
+
+另一种做法是自己合成一个镜像，一次写完 bootloader + 分区表 + 应用（不需要先有
+espflash 的默认布局，也不用连着写两次）：
 
 ```bash
 espflash save-image --chip esp32p4 --merge --skip-padding \
