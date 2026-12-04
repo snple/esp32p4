@@ -464,6 +464,27 @@ ota_1,    app,  ota_1,    0x410000, 0x200000,
 `ota_1` 头被擦 → `no app image in slot 2` 后落到 `ota_0`；按住按键 + `seq=2` →
 `recovery button held: forcing factory`。
 
+### `espflash` 会在段表里插一个零地址段
+
+症状：某个应用的启动日志停在 `copied segment 00000001`，后面什么都没有，也没有
+`cannot copy segment`。同一个 bootloader 换别的应用就正常。
+
+原因在应用镜像的段表。`espflash` 为不占满段头的 RAM 段补了一个 **`load = 0`** 的填充段，
+例如 `rtc_timer` 的一个构建：
+
+```text
+seg 0: load 0x40000020 len 0x604   (flash)
+seg 1: load 0x4ff20000 len 0x1b8   (RAM)
+seg 2: load 0x00000000 len 0xc     (padding)
+seg 3: load 0x40000800 len 0x5068  (flash)
+```
+
+bootloader 原来只检查 `load + len > 0x4ffc0000`，所以 `load = 0` 的段被当成普通 RAM 段
+拷到**地址 0**——那是 ROM，写下去核就停了。现在的判断是：段必须在应用 RAM
+（`0x4ff20000..0x4ffc0000`）里才拷贝，既不在 flash 窗口也不在 RAM 的段打印
+`skipped segment N` 后跳过。diagnostics 上这两行日志现在是三段式：
+`copied` / `skipped` / `mapped`。
+
 ### 还缺的
 
 - 写 `otadata`：现在只读，`otadata` 要靠主机或应用写；OTA 的 rollback（应用确认镜像后

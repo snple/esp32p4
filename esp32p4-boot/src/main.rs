@@ -110,6 +110,13 @@ const SEGMENT_HEADER_BYTES: u32 = 8;
 /// The cache window the bootloader maps the image into.
 const FLASH_WINDOW: u32 = 0x4000_0000;
 const FLASH_WINDOW_END: u32 = 0x4400_0000;
+/// Start of the application's RAM, the lowest address a segment may be copied to.
+///
+/// Below it are the ROM and the peripherals, above it (from `0x4ffadfc0`) this
+/// bootloader.
+const RAM_START: u32 = 0x4ff2_0000;
+/// End of the application's RAM, where [`RAM_START`]'s window stops.
+const RAM_END: u32 = 0x4ffc_0000;
 /// MMU page size, and the `SPI_MMU_ITEM_CONTENT` valid bit.
 const MMU_PAGE: u32 = 0x10000;
 const MMU_VALID: u32 = 1 << 12;
@@ -638,7 +645,7 @@ fn unmap_all() {
 
 /// Copies a RAM segment to where the application expects it.
 fn copy_segment(flash: &Flash, image: u32, segment: &Segment) -> bool {
-    if segment.load + segment.len > 0x4ffc_0000 {
+    if !(RAM_START..RAM_END).contains(&segment.load) || segment.load + segment.len > RAM_END {
         return false;
     }
     let mut buffer = [0u8; CHUNK];
@@ -771,7 +778,14 @@ fn main() -> ! {
     let entry = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
 
     for (index, segment) in segments[..count].iter().enumerate() {
-        if segment.load >= FLASH_WINDOW && segment.load < FLASH_WINDOW_END {
+        if (FLASH_WINDOW..FLASH_WINDOW_END).contains(&segment.load) {
+            continue;
+        }
+        if !(RAM_START..RAM_END).contains(&segment.load) {
+            // `espflash` pads the segment table with a zero-address entry when a
+            // RAM segment's data does not fill its header; the entry carries a
+            // few bytes of alignment and copying it would write to address 0.
+            log_hex(b"  skipped segment ", index as u32);
             continue;
         }
         if !copy_segment(&flash, app.offset, segment) {
