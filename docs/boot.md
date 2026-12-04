@@ -254,36 +254,86 @@ for i in range(segcount):
 `0x4FFADFC0`（正是应用 `RAM` 的上界），所以两者内存永不重叠；整份镜像只有 RAM
 段，ROM 直接拷进去执行。
 
-已完成并上板实测（日志走 ROM 的 `ets_printf`，不依赖自己的时钟/USB 初始化）：
+已完成并上板实测（v3.2 die，日志走 ROM 的 `ets_printf`，不依赖自己的时钟/USB
+初始化）：
 
-- ROM 加载本镜像（3 个 RAM 段）并跳入；
-- 关闭 ROM 为 flash boot 打开的看门狗保护（`LP_WDT`/`TIMG0` 的
-  `WDT_FLASHBOOT_MOD_EN`，不清就会 `HP_SYS_HP_WDT_RESET`）；
-- 读 `0x8000` 分区表、选 `factory`（无则第一个 OTA 槽）；
-- 读段头、算全镜像 SHA-256 与尾部摘要比对（**通过**，实测 `0x5138` 字节镜像）；
-- 把两个 flash 段映射进 cache 窗口（entry 0 = flash 页 1），两个 RAM 段拷到
-  目标地址。
+| 步骤 | 结果 |
+|------|------|
+| ROM 加载本镜像（3 个 RAM 段）并跳入 | ✅ |
+| 关 ROM 为 flash boot 打开的看门狗（`TIMG0`/`TIMG1`/`LP_WDT`） | ✅ 见下 |
+| 超级看门狗（SWD）自动喂狗 | ✅ 见下 |
+| 时钟树：CPLL 400 MHz、SPLL 480 MHz、CPU 100 MHz | ✅ 读回 `cpu 100 / cpll 400 / spll 480` |
+| L2 cache 128 KB + MMU 页表 + cache 开关 | ✅ 与 IDF bootloader 交出的寄存器一致 |
+| 读 `0x8000` 分区表、选 `factory`（无则第一个 OTA 槽） | ✅ |
+| 全镜像 SHA-256 与尾部摘要比对 | ✅ |
+| flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅（映射期间停 L2） |
+| 交接给应用 `_start` | ✅ `flash` 例程、USB 心跳例程都跑通 |
 
-**未通**：跳到应用 `entry` 后死机/复位，应用最早的串口输出是乱码 —— 说明 IDF
-bootloader 在跳转前还做了我们没做的事，首猜是 **CPU/flash 时钟树**（乱码很像
-分频不对），其次是**应用 `memory.x` 假设的 L2 cache 128 KB 布局**。
+### 交接失败过的地方（按发现顺序）
 
-在此之前板上保留 IDF 的那一份：
+1. **看门狗没真正关掉**。`TIMG0_WDTCONFIG0` 的 `WDT_FLASHBOOT_MOD_EN` 是写保护的：
+   不先写 `WDTWPROTECT` 的 key `0x50D8_3AA1`，那次 clear 会被硬件丢掉。仅清
+   `WDT_EN` 也不够——flashboot 位本身就能让看门狗继续跑，应用起来约 0.6 s
+   （25 000 000 个 40 MHz tick）后被 `HP_SYS_HP_WDT_RESET` 复位。TIMG0、TIMG1、
+   `LP_WDT` 三个都要先解锁再清。IDF 的 `bootloader_config_wdt` 就是这么做。
+2. **超级看门狗（SWD）没人喂**。RTC 看门狗关掉之后 `LP_WDT` 的 SWD 仍在计数，
+   不设 `SWD_CONFIG.SWD_AUTO_FEED_EN` 就会周期性复位（实测约 3.5 s，表现为 USB
+   设备反复重新枚举）。IDF 由 `bootloader_super_wdt_auto_feed()` 打开自动喂狗，
+   应用不负责这件事。
+3. **时钟树**。ROM 交出来时 CPU 跑 40 MHz 晶振、两个 PLL 都没开，所以应用里任何
+   `PLL_F80M`（UART）、48 MHz（USB PHY）来源的时钟都是死的。半合用的做法是
+   `ClockTree` 把 CPLL 设 400、SPLL 设 480、CPU 设 100 MHz。
+4. **L2 cache 大小**。L2MEM 和 L2 cache 共用 768 KB，切多少给 cache 决定应用
+   `RAM` 从哪开始；`esp32p4-examples/memory.x` 假定 IDF 的 128 KB
+   （`0x4FF0_0000`..`0x4FF2_0000`）。改 MMU 之前按 IDF 的
+   `set_cache_and_start_app` 停 L2、刷掉整段窗口的 cache line、装映射、再开 L2。
+5. **`ets_printf` 只吃 C 字符串**。分区标签是 16 字节定长数组，不给它补 NUL
+   就会顺着 `.rodata` 一路打印下去（表现为多行日志被拼成一行乱码）。
+
+### 一个 warm reset 的坑
+
+复位**不会**清 `LP_AON_CLKRST` 里的 `ROOT_CLK` 选择。只要之前任一程序把
+`ROOT_CLK` 切到 CPLL，下一次启动 `root_source()` 就已经是 CPLL，而
+`set_pll_frequency(Cpll, …)` 在这种情况下会 panic（它拒绝在 CPLL 正供根时钟时
+重新调它）。bootloader 要先切回晶振、把分频链置 1，再重新配 PLL。
+
+### 镜像头的 flash 模式要跟 IDF 那份一致
+
+ROM 按 **bootloader 镜像头**里的 `spi_mode`/`spi_size`/`spi_speed` 配置 flash 与
+cache，而 `esp32p4-boot` 之后不再重配。`esptool elf2image` 默认写 QIO，实测这种
+镜像交出去后应用虽然能跑（flash 侧写测试的指纹能写进去），但应用自己的 USB 串口
+时有时无；改成与 IDF bootloader 相同的 **DIO / 40 MHz / 32 MB** 后稳定。所以：
+
+```bash
+cargo build -p esp32p4-boot --target riscv32imafc-unknown-none-elf --release
+esptool --chip esp32p4 elf2image --flash-mode dio --flash-freq 40m \
+    --flash-size 32MB -o boot.bin \
+    target/riscv32imafc-unknown-none-elf/release/esp32p4-boot
+espflash write-bin 0x2000 boot.bin
+```
+
+`espflash save-image` 不适用：镜像里没有 app descriptor，它拒绝转换。
+另外必须用 `--release`：`esp32p4-boot` 的代码段挤在 32 KB 的 RAM 区里，debug 版链接不进
+（改动前就已经如此，`cargo check --workspace` 不受影响）。
+
+### 烧写前要知道的一件事
+
+应用一旦初始化 USB-Serial/JTAG 并正常跑起来，`espflash` 的复位握手就进不去
+（板子没有独立的 USB-UART 桥），只能断一次电。验证时先在 RAM 里留一条退路，或者
+把 IDF bootloader 备份好：
 
 ```bash
 espflash read-flash 0x2000 0x6000 idf_bootloader.bin   # 先备份
 espflash write-bin 0x2000 idf_bootloader.bin           # 恢复
 ```
 
-构建与烧写（bootloader 全在 RAM，`espflash save-image` 因找不到 appdesc 拒绝，
-所以用 IDF 自带的 esptool 转镜像）：
+### 还缺的
 
-```bash
-cargo build -p esp32p4-boot --target riscv32imafc-unknown-none-elf
-esptool --chip esp32p4 elf2image -o boot.bin \
-    target/riscv32imafc-unknown-none-elf/release/esp32p4-boot
-espflash write-bin 0x2000 boot.bin
-```
+- 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
+- 用 4 字节读支持 >16 MiB 的 app 镜像（本 bootloader 自己用 `Flash` 驱动，已经能
+  读全 32 MiB，缺的是把段头/cache 窗口这条链也换掉）；
+- `MMU_LL_END_DROM_ENTRY` 那一页（IDF 用来让应用找到自己所在的 boot 分区）现在
+  没有映射——本仓库的应用不读它，接 `esp_partition` 时要补。
 
 ## 9. 换 die 版本或 bootloader
 

@@ -23,9 +23,9 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 设备侧等时已可用并验证过（`usb_uac2` 声卡实测不丢包），但服务间隔不能小于 1 ms：核每
 两个微帧才收一包，125/250 µs 实测掉到一半/七成。
 
-另一个不在 HAL 模块之列、但已经开了头的交付物是 **`esp32p4-boot`**（用 Rust 重写的二级
-bootloader）：上板跑到"交接到应用"的前一步，卡在应用跳转后复位，缺口见
-[§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
+另一个不在 HAL 模块之列、但已经通则的交付物是 **`esp32p4-boot`**（用 Rust 重写的二级
+bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能从它手里正常启动，剩下的
+是恢复模式/OTA/>16 MiB 这些功能，见 [§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
 
 ## 2. 缺口
 
@@ -89,24 +89,30 @@ bootloader）：上板跑到"交接到应用"的前一步，卡在应用跳转�
 
 | 步骤 | 状态 |
 |------|------|
-| ROM 加载镜像并跳入（3 个 RAM 段） | ✅ 实测 `entry 0x4ffae400` |
-| 关 ROM 为 flash boot 开的看门狗（`LP_WDT`/`TIMG0` 的 `WDT_FLASHBOOT_MOD_EN`） | ✅ 实测，不清则 `HP_SYS_HP_WDT_RESET` |
+| ROM 加载镜像并跳入（3 个 RAM 段） | ✅ 实测 |
+| 关 ROM 为 flash boot 开的看门狗（三个都要先解锁再清） | ✅ 实测，不清则 0.6 s 后 `HP_SYS_HP_WDT_RESET` |
+| 超级看门狗（SWD）自动喂狗 | ✅ 实测，不设则约 3.5 s 周期性复位 |
+| 时钟树：CPLL 400 / SPLL 480 / CPU 100 MHz | ✅ 实测，读回一致 |
+| L2 cache 128 KB、MMU 页表、cache 开关 | ✅ 实测，寄存器与 IDF bootloader 一致 |
 | 读 `0x8000` 分区表、选 `factory`（无则首个 OTA 槽） | ✅ 实测 |
-| 全镜像 SHA-256 与尾部摘要比对 | ✅ 实测（`0x5138` 字节镜像通过） |
-| flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅ 实测（段 0/2 映射，段 1/3 拷贝） |
-| 交接给应用 `_start` | ❌ 跳转后立即复位，应用最早的串口输出是乱码 |
+| 全镜像 SHA-256 与尾部摘要比对 | ✅ 实测 |
+| flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅ 实测 |
+| 交接给应用 `_start` | ✅ 实测：`flash` 例程跑完 11 项检查，USB 心跳例程持续输出 |
 
-缺的顺序（按推测可能性）：
+镜像要用 `esptool elf2image --flash-mode dio --flash-freq 40m --flash-size 32MB`
+生成：ROM 按 bootloader 镜像头配置 flash 与 cache，`esp32p4-boot` 之后不再重配。
 
-1. **CPU/flash 时钟树**：乱码这个形态指向分频不对；需要在 IDF bootloader 启动时读同一颗片子的
-   时钟寄存器做基准，再在 `esp32p4-boot` 里复刻。
-2. **L2 cache 布局**：应用 `memory.x` 假设 128 KB L2 cache 占 `0x4FF0_0000..0x4FF2_0000`，
-   IDF bootloader 负责按 die 版本切好，我们还没做。
-3. 之后再补：按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、用 4 字节读支持 >16 MiB 镜像、
-   分区表 md5 校验。
+剩下的功能（不是"交接"的缺口，是自定义启动流程还没做）：
 
-回退：`espflash write-bin 0x2000 idf_bootloader.bin`（先 `espflash read-flash 0x2000 0x6000`
-备份），见 boot.md §8。
+- 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
+- 用 4 字节读把 >16 MiB 的 app 镜像也接上（驱动已能读写全 32 MiB，缺的是把段头读取和
+  cache 窗口这条链换掉）；
+- `MMU_LL_END_DROM_ENTRY` 那一页（IDF 让应用据此找到自己的 boot 分区），接
+  `esp_partition` 前要补。
+
+回退：`espflash write-bin 0x2000 idf_bootloader.bin`（先 `espflash read-flash 0x2000
+0x6000` 备份）。注意应用一旦正常占用 USB-Serial/JTAG，`espflash` 的复位握手就进不去，
+只能断电重启。
 
 ### 2.4 寄存器表/PAC 缺块，暂无法驱动
 
@@ -125,15 +131,15 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 - **一块 SDIO 卡** → `sdhost` 的 I/O 模式；**一台等时设备** → `usb` 主机侧收尾。
 - **可程控电源** → brownout/VBAT 的验证。本板缺这个条件（VBAT 拉不低、DC-DC 输入不可控），这两项因此只能写驱动、不能给结论。
 - **PMS/APM 进 PAC** → 权限控制，也是安全启动分区保护的前提。
-- **IDF bootloader 的时钟配置基准** → `esp32p4-boot` 交接失败的最后一环：先量出 IDF 在跳转前
-  留下的 CPU/flash 分频与 L2 cache 配置，才能决定我们该复刻还是该交给应用自己配。
+- **IDF bootloader 在跳转前的寄存器基准** → 已拿到（时钟树、L2 cache、MMU 都对比过），
+  `esp32p4-boot` 的交接因此通了；后续换 die 或换 cache 大小时还要再取一次。
 
 ## 4. 推荐节奏
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 收尾（时钟树 + L2 cache + 恢复模式 + OTA） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
+| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 余下的功能（恢复模式 + OTA + >16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
