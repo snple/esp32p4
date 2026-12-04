@@ -264,7 +264,10 @@ for i in range(segcount):
 | 超级看门狗（SWD）自动喂狗 | ✅ 见下 |
 | 时钟树：CPLL 400 MHz、SPLL 480 MHz、CPU 100 MHz | ✅ 读回 `cpu 100 / cpll 400 / spll 480` |
 | L2 cache 128 KB + MMU 页表 + cache 开关 | ✅ 与 IDF bootloader 交出的寄存器一致 |
-| 读 `0x8000` 分区表、选 `factory`（无则第一个 OTA 槽） | ✅ |
+| 读 `0x8000` 分区表、校验它的 md5 | ✅ 表尾的 `0xEBEB` 条目覆盖它前面的所有条目 |
+| 按 `otadata` 选 OTA 槽（两份 select 条目取有效且 `seq` 大的） | ✅ 六个场景见下 |
+| 按住 GPIO3 开机 → 忽略 `otadata`，强制 `factory` | ✅ 板上按键实测 |
+| 选中槽是空的 → 按 IDF 的顺序回退（低槽 → factory → 高槽） | ✅ `no app image in slot 2` 后落到 `ota_0` |
 | 全镜像 SHA-256 与尾部摘要比对 | ✅ |
 | flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅（映射期间停 L2） |
 | 交接给应用 `_start` | ✅ `flash` 例程、USB 心跳例程都跑通 |
@@ -398,9 +401,47 @@ starting the application at 40000500
 824.861018 [DEBUG] tick 1
 ```
 
+### 启动哪个 app
+
+选择顺序与 ESP-IDF 的 `bootloader_utility_load_boot_image` 一样，只是没有
+rollback/抗回滚那部分：
+
+1. 分区表：`0x8000` 起最多 `0xC00` 字节，`0x50AA` 是条目、`0xEBEB` 是 md5 条目（覆盖它
+   前面的所有字节）、`0xFFFF`+`0xFF`/`0xFF` 是结束条目。md5 对不上就停在这里，不猜。
+2. `otadata`（type `data`、subtype `ota`）里两份 32 字节的 `esp_ota_select_entry_t`，
+   相隔一个 4 KB 扇区：`ota_seq`(4) + `seq_label`(20) + `ota_state`(4) + `crc`(4)。
+   有效的条件是 `ota_seq != 0xFFFFFFFF`、`ota_state` 不是 `INVALID`/`ABORTED`，且
+   `crc` 等于 ROM 的 `crc32_le(0xFFFFFFFF, &ota_seq, 4)`——只覆盖 `ota_seq` 四个字节，
+   这是 IDF v6 的写法（`esp_rom_crc32_le` 是 zlib 那套「进来先取反、出去再取反」的语义，
+   所以它的值不等于 `zlib.crc32`）。
+3. 槽位：`1 + (ota_seq - 1) % 槽数`，0 号是 `factory`。没有可用的 `otadata` 就先用
+   `factory`；再往下按「低槽 → factory → 高槽」的顺序试，第一个镜像头（`0xE9`）有效的
+   才加载。
+4. 按键（GPIO3，按下为低）开机时跳过第 2、3 步，直接走 `factory`：更新永远不会写它，
+   所以这是把板子拉回来的那条路。没有 `factory` 时仍会退到 `ota_0`。
+
+上板验证用的布局（`espflash flash --partition-table ota.csv …`，两个 app 分别是
+`blink` 与 `clock`）：
+
+```csv
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x4000,
+otadata,  data, ota,      0xd000,   0x2000,
+phy_init, data, phy,      0xf000,   0x1000,
+factory,  app,  factory,  0x10000,  0x200000,
+ota_0,    app,  ota_0,    0x210000, 0x200000,
+ota_1,    app,  ota_1,    0x410000, 0x200000,
+```
+
+实测：`otadata` 全空 → `factory`；`seq=2` → `ota_1`（跑 `clock`）；`seq=1` → `ota_0`；
+第一份 CRC 坏、第二份好 → 仍按 `seq=2` 走 `ota_1`；两份都坏 → `factory`；`seq=2` 但
+`ota_1` 头被擦 → `no app image in slot 2` 后落到 `ota_0`；按住按键 + `seq=2` →
+`recovery button held: forcing factory`。
+
 ### 还缺的
 
-- 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
+- 写 `otadata`：现在只读，`otadata` 要靠主机或应用写；OTA 的 rollback（应用确认镜像后
+  改 `ota_state`）也随之没有；
 - 用 4 字节读支持 >16 MiB 的 app 镜像（本 bootloader 自己用 `Flash` 驱动，已经能
   读全 32 MiB，缺的是把段头/cache 窗口这条链也换掉）；
 - `MMU_LL_END_DROM_ENTRY` 那一页（IDF 用来让应用找到自己所在的 boot 分区）现在

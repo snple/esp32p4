@@ -24,8 +24,9 @@ ADC/TSENS/I2S/PWM 家族、DMA/多核/PSRAM/PMU/PAU/TRNG/PVT）、加密类的 A
 两个微帧才收一包，125/250 µs 实测掉到一半/七成。
 
 另一个不在 HAL 模块之列、但已经通则的交付物是 **`esp32p4-boot`**（用 Rust 重写的二级
-bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能从它手里正常启动，剩下的
-是恢复模式/OTA/>16 MiB 这些功能，见 [§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
+bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能从它手里正常启动；分区表
+md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩下的是写 `otadata`
+（含 rollback）与 >16 MiB 镜像，见 [§2.3](#23-rust-二级-bootloaderesp32p4-boot)。
 
 ## 2. 缺口
 
@@ -94,7 +95,9 @@ bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能�
 | 超级看门狗（SWD）自动喂狗 | ✅ 实测，不设则约 3.5 s 周期性复位 |
 | 时钟树：CPLL 400 / SPLL 480 / CPU 100 MHz | ✅ 实测，读回一致 |
 | L2 cache 128 KB、MMU 页表、cache 开关 | ✅ 实测，寄存器与 IDF bootloader 一致 |
-| 读 `0x8000` 分区表、选 `factory`（无则首个 OTA 槽） | ✅ 实测 |
+| 读 `0x8000` 分区表、校验表尾 md5 | ✅ 实测 |
+| 按 `otadata` 选 OTA 槽，选中槽为空时按 IDF 顺序回退 | ✅ 实测，六个场景见 boot.md §8 |
+| 按住 GPIO3 开机强制 `factory` | ✅ 板上按键实测 |
 | 全镜像 SHA-256 与尾部摘要比对 | ✅ 实测 |
 | flash 段映射进 cache 窗口、RAM 段拷贝到目标地址 | ✅ 实测 |
 | 交接给应用 `_start` | ✅ 实测：`flash` 例程跑完 11 项检查，USB 心跳例程持续输出 |
@@ -102,9 +105,9 @@ bootloader）：时钟树、L2 cache、看门狗都已上板打通，应用能�
 镜像要用 `esptool elf2image --flash-mode dio --flash-freq 40m --flash-size 32MB`
 生成：ROM 按 bootloader 镜像头配置 flash 与 cache，`esp32p4-boot` 之后不再重配。
 
-剩下的功能（不是"交接"的缺口，是自定义启动流程还没做）：
+剩下的功能（不是"交接"的缺口）：
 
-- 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
+- 写 `otadata`：现在只读，`ota_state` 的 rollback（应用确认镜像后写回）随之没有；
 - 用 4 字节读把 >16 MiB 的 app 镜像也接上（驱动已能读写全 32 MiB，缺的是把段头读取和
   cache 窗口这条链换掉）；
 - `MMU_LL_END_DROM_ENTRY` 那一页（IDF 让应用据此找到自己的 boot 分区），接
@@ -139,7 +142,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 | 阶段 | 内容 | 验收 |
 |------|------|------|
 | 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
-| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 余下的功能（恢复模式 + OTA + >16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
+| 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 余下的功能（写 `otadata`/rollback、>16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
 | 5 | 按需：I3C、GPIO_SD、BITSCRAMBLER、TRACE、ASSIST_DEBUG、AXI_ICM、PMS/APM | 有明确用例再做 |
