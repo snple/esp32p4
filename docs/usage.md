@@ -80,6 +80,8 @@ USB、网络、DMA、PWM 和定时器。
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
 | `rsa` | RSA 加速器：1024 位（e=65537）/2048 位（满长指数）/4096 位模幂、2048 位模乘、1024×1024 乘法共 5 项对上主机 `pow()`，再在 100 与 400 MHz 两档对比常数时间开关的耗时 |
 | `ecc` | ECC 加速器：P-192/P-256/P-384 三条曲线上各验 `1*G`、`2*G`、随机 `k*G`、`G+2G`、曲线内/外点的验证、`A*B mod n`、`A/B mod n`、以及 Jacobian 点乘用块自己的模运算换回仿射坐标，共 24 项对上主机实现 |
+| `ecdsa` | ECDSA 验签：三条曲线上各验一份好签名与八份坏签名（`z`/`r`/`s` 各翻一位、公钥换成 `2G`、`r=0`、`s=0`、`r=n`、`s=n`），共 27 项对上主机实现，并量每次验签耗时。**公钥由软件给，不碰 eFuse** |
+| `hmac` | HMAC（在 SHA 加速器上实现）：RFC 4231 的七个用例 × SHA-1/224/256/384/512 共 35 个已知答案，再用 1/3/7 字节分片喂同一条消息，共 38 项 |
 | `efuse_burn` | eFuse 烧写路径的空跑：预留密钥块用途、写一块密钥、读回、撞"不能把 1 写回 0"的检查，最后确认 11 个块的硬件读寄存器一个字节都没变（**需要 `--features efuse-burn`，且全程不武装真烧**） |
 | `flash` | Flash 读写：探测 id/容量、扇区与块擦除、300 字节跨页写、整 4 KiB 扇区往返、读 app 镜像头，并用主机侧 `espflash read-flash` 复核同一份数据 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
@@ -2764,9 +2766,9 @@ rsa.multiply(&x, &y, &mut wider);                    // Z = X*Y，结果两倍�
 100 MHz 下分别是 10.3 ms、1.34 s、10.4 s、28 ms、0.21 ms；把 CPU 提到 400 MHz 后 2048 位
 模幂仍是 1.32 s——**RSA 块的时钟不跟 CPU 走**，那 1.3 s 是块本身的吞吐。
 
-余下没做：DS（数字签名）与 ECDSA 的私钥、HMAC 的密钥都只能来自 eFuse 或 key manager
-（`SET_PARA_KEY` 只收 eFuse 块号，块内没有软件密钥寄存器），本板 eFuse 未烧，所以这三个
-要等密钥烧写那条链路；ECC 的点乘参数可以来自软件，是下一个能直接上板验证的。
+余下没做：DS（数字签名）与 HMAC 外设的密钥都只能来自 eFuse 或 key manager
+（`SET_PARA_KEY` 只收 eFuse 块号，块内没有写密钥的寄存器），本板 eFuse 未烧，这两个要等
+密钥烧写那条链路。ECDSA 是例外——本芯片那块只做验签，公钥由软件给、私钥用不到，见下一节。
 
 ## ECC 加速器
 
@@ -2800,6 +2802,63 @@ ecc.mod_mul(Curve::P256, ModBase::N, &a, &b, &mut out);
 
 实测（`ecc` 示例，三条曲线各 8 项、共 24 项全过，期望值由主机上的曲线实现生成）：一次
 `k*G`（常数时间开）在 100 MHz 下 P-192 13.5 ms、P-256 28.3 ms、P-384 90.5 ms。
+
+## ECDSA 验签
+
+[`ecdsa::Ecdsa`](../esp32p4-hal/src/ecdsa.rs) 是安全这一块里**唯一不需要烧熔丝就能上板
+验证的**：手册给这个模块只列了一个工作模式 `Signature Verify`（`WORK_MODE = 0`），私钥
+根本不参与，`z`、`(r, s)`、公钥 `(Qx, Qy)` 五个输入全部由软件写入：
+
+```rust
+let ecdsa = Ecdsa::init(dp.ECDSA, &dp.HP_SYS_CLKRST);
+// z 是哈希按曲线位数左截断后的值，小端字
+ecdsa.verify(Curve::P256, &z, &r, &s, &qx, &qy);   // Option<bool>
+```
+
+- **流程照手册的五个阶段走**：写 `CONF`（曲线 + `SOFTWARE_SET_Z`）→ `START` → 轮询
+  `STATE` 到 LOAD → 写 `Z`/`R`/`S`/`Qx`/`Qy` → `LOAD_DONE` → 轮询回 IDLE → 读
+  `RESULT.OPERATION_RESULT`。
+- **`r`/`s` 不用自己范围检查**：0 和 ≥ 曲线的阶 `n` 都被硬件判为无效，直接返回 `false`。
+- **又是 rev3 的寄存器图**：五块操作数存储器在 `0x3e0/0x410/0x440/0x470/0x4a0`，各 48
+  字节（`32-ECDSA-latest` 手册与 IDF 的 `register/hw_ver3` 一致）；PAC 是旧图（`r_mem`
+  在 `0xa00`、只有 8 个字）。`CONF` 也不能走 PAC：rev3 在 bit4 插了 `SOFTWARE_SET_K`，
+  `SOFTWARE_SET_Z` 因此挪到了 bit5。
+- **它会占用 ECC 与 MPI，并在结束时把它们复位**：所以 `init` 要把 ECDSA、ECC、RSA 三个
+  时钟都打开、三个复位都放出来。实测把 `Ecc::set_constant_time(false)` 之后再跑一次验签，
+  `SECURITY_MODE` 从 `false` 回到了复位默认的 `true`（示例最后打印的那行）——ECC/MPI 的
+  寄存器状态不会跨过验签留着。本驱动每次调用都重写 `CONF`，所以现有 API 不受影响，但自己
+  保存这两个块寄存器状态的代码要当心。
+- **P-384 需要 rev ≥ 3.0 的 die**，和 ECC 块的条件一样。
+
+实测（`ecdsa` 示例，三条曲线各 9 项、共 27 项全过；期望值由主机上的一份 Python 曲线实现
+生成，签名在拷进来之前先在那里自验过）：一份好签名，加上 `z`/`r`/`s` 各翻一位、公钥换成
+`2G`、`r=0`、`s=0`、`r=n`、`s=n` 八份坏签名。100 MHz 下一次验签 P-192 29.2 ms、
+P-256 60.4 ms、P-384 193.2 ms。跑完 `espflash board-info` 仍是 `Flags: 0x00000000`、
+`Key Purposes: [0, 0, 0, 0, 0, 0, 19]`——**熔丝一个位都没动**。
+
+## HMAC
+
+HMAC 外设用不了：它没有写密钥的寄存器，`SET_PARA_KEY` 只接受 eFuse 块号。所以
+[`hmac::Hmac`](../esp32p4-hal/src/hmac.rs) 是在 SHA 加速器上做那两遍哈希
+（`H((K ^ opad) || H((K ^ ipad) || message))`）——既是应用现在就能用的 HMAC，也是将来烧了
+密钥之后校验 HMAC 外设的对照基准。
+
+```rust
+let sha = Sha::init(dp.SHA, &dp.HP_SYS_CLKRST);
+let mut hmac = Hmac::new(&sha, Hash::Sha256, b"key");
+hmac.update(b"message");
+let mut digest = [0u8; MAX_DIGEST_BYTES];
+hmac.finish(&mut digest);
+```
+
+- **长密钥先哈希、短密钥补零到块的 64 / 128 字节**（SHA-1/224/256 一块 64 字节，
+  SHA-384/512 一块 128 字节），这是 RFC 2104 的规矩，补到摘要长度是常见错误。
+- **一次只能有一条消息**：它借的是 SHA 块的 `H_MEM`，所以同一个 `Sha` 上不能并发开
+  两个 `Hmac`（和 `Hasher` 的限制一样）。
+
+实测（`hmac` 示例）：RFC 4231 的七个用例 × 五种哈希（SHA-1/224/256/384/512）共 35 个已知
+答案全过，其中用例 6、7 的密钥比块长、必须先哈希；再把用例 2 按 1、3、7 字节分片喂进去，
+与一次性算出的结果一致——**38/38**。
 
 ## eFuse
 

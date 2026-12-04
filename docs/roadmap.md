@@ -57,11 +57,13 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 
 | 模块 | PAC 块 | 前置条件 |
 |------|--------|----------|
-| DS、ECDSA、HMAC | `DS` / `ECDSA` / `HMAC` | 密钥只能来自 eFuse 或 key manager，eFuse 烧写那条链路先要有 |
+| DS、HMAC | `DS` / `HMAC` | 密钥只能来自 eFuse 或 key manager，eFuse 烧写那条链路先要有 |
 | key manager | `LP_HUK` | 同上：HUK 在 eFuse 里 |
 
-`RSA`（大数乘法/模乘/模幂）与 `ECC`（P-192/P-256/P-384 的点乘/点加/验证/模运算）已可用，
-见 [usage.md](usage.md) 的「RSA 加速器」「ECC 加速器」两节。
+`RSA`（大数乘法/模乘/模幂）、`ECC`（P-192/P-256/P-384 的点乘/点加/验证/模运算）、`ECDSA`
+（这块在 P4 上只做验签，公钥由软件给，**不需要烧熔丝**）与软件 `HMAC`（跑在 SHA 加速器
+上，RFC 4231 全过）已可用，见 [usage.md](usage.md) 的「RSA 加速器」「ECC 加速器」
+「ECDSA 验签」「HMAC」四节。
 
 **通信与存储**：
 
@@ -144,7 +146,7 @@ TRM 有专门章节，但 `esp32p4.yaml` 没有对应 peripheral，PAC 里没有
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | HMAC / DS / RSA / ECC / ECDSA → key manager | 各自示例：标准向量 + 与软件实现互验 |
+| 1 | HMAC 外设 / DS / key manager | 各自示例：标准向量 + 与软件实现互验（RSA、ECC、ECDSA 验签、软件 HMAC 已完成） |
 | 2 | eFuse 编程；Flash 全片读写已完成；`esp32p4-boot` 余下的功能（写 `otadata`/rollback、>16 MiB 镜像） | 擦写回读、eFuse 位读回，并与 `espflash` 的布局一致；`esp32p4-boot` 能稳定接过应用并支持 >16 MiB 镜像 |
 | 3 | 上板补齐：`parlio`、USB 主机等时 | 内部回环逐字节校验；等时连续 2 s 不丢帧 |
 | 4 | brownout/VBAT（需要可程控电源） | 电压跌落时复位/中断，VDDBAT 欠压与充电控制 |
