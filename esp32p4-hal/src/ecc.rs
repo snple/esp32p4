@@ -75,7 +75,8 @@ impl Curve {
         }
     }
 
-    const fn field(self) -> u32 {
+    /// `CONF.ECC_CURVE`, which numbers the curves the same way the manual does.
+    pub(crate) const fn field(self) -> u32 {
         self as u32
     }
 }

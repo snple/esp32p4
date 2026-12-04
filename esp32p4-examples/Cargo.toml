@@ -60,6 +60,10 @@ name = "ecc"
 path = "src/ecc.rs"
 
 [[bin]]
+name = "ecdsa"
+path = "src/ecdsa.rs"
+
+[[bin]]
 name = "efuse_burn"
 path = "src/efuse_burn.rs"
 required-features = ["efuse-burn"]
@@ -288,6 +292,11 @@ required-features = ["defmt"]
 [[bin]]
 name = "sha"
 path = "src/sha.rs"
+required-features = ["defmt"]
+
+[[bin]]
+name = "hmac"
+path = "src/hmac.rs"
 required-features = ["defmt"]
 
 [[bin]]
