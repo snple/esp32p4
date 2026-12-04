@@ -3071,10 +3071,29 @@ clocks.set_lp_slow_source(LpSlowSource::OscSlow);
 - **未上板验证**：本板 GPIO0/GPIO1 上焊的是无源晶体，要验有源晶振得改板。自测办法同上面
   那段探测：切到 `OscSlow` 后数 100 ms 的 tick，再看要不要切回。
 
-主晶振（40 MHz）一侧没有"有源"这个选项：`ClockTree` 只认 `XTAL_HZ = 40 MHz` 这一个常量，
-`PMU` 的 `HP_ACTIVE_XPD_XTAL` 也已经由 `Pmu::init` 写好，所以软件不需要区分晶振还是
-有源时钟。能不能直接把方波送进 `XTAL_P` 是电气问题，TRM 只写了"40 MHz external crystal
-clock"，没有给输入电平和耦合方式的依据。
+### 主晶振（40 MHz）换成有源时钟
+
+**文档上支持**：datasheet 的引脚说明里 `XTAL_N`（100 脚封装的 99 号脚）写的是 "External clock
+input/output connected to chip's crystal or oscillator"，`XTAL_P` 与它成对（"P/N means
+differential clock positive/negative"）。TRM 只写"40 MHz external crystal clock"，是 datasheet
+把 oscillator 也列进来了。
+
+**软件一行都不用改**：
+
+- `PMU.HP_ACTIVE_XPD_XTAL_REG.XPD_XTAL`（bit31）已由 `Pmu::init` 打开，接有源时钟时同样要它，
+  给输入那一路供电；
+- `ClockTree` 里 40 MHz 只有一个 `XTAL_HZ` 常量，没有探测频率或判断"有没有晶体"的代码；
+- `calibrate_lp_slow()` 拿 `XTAL_HZ` 当基准量慢时钟，外来时钟确实是 40 MHz 时校准结果自然对。
+
+**没有旁路位**：TRM 和 PAC 里 40 MHz 这一路只有 `XPD_XTAL` 一位上电控制（`HP_ACTIVE`/
+`HP_SLEEP`/`LP_SLEEP`/`TIE_HIGH`/`TIE_LOW` 各一份），没有把内部反相放大器切成缓冲器、或断开
+反馈电阻的模式位。所以内部振荡器始终接在那两个脚上，"单端时钟进哪一极、要不要 AC 耦合"
+这类问题没有寄存器可调，datasheet v0.7 也没给外部时钟输入的电气参数表——只能照模块原理图或
+自己实测。
+
+**实测判据很直接**：40 MHz 不对，SPI flash 根本读不出来，bootloader 连第一行日志都打不出来；
+能跑到串口打印就说明供钟成立。想再确认精度，可以看 `lp_slow_timer_hz()` 的校准值（它是拿
+XTAL 当尺子量的，XTAL 偏了它也跟着偏）。
 
 **中断路径没有验证**：在这块板子上，只要一个外部中断被 CPU 接受，核就停在陷阱入口
 （`systimer` 的 `alarm` 示例一样），细节与已排除的项见

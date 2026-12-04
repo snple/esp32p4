@@ -68,6 +68,9 @@ use crate::efuse::chip_version;
 use crate::regi2c::{self, cpll, spll};
 
 /// Crystal frequency: the board runs a 40 MHz XTAL.
+///
+/// An active oscillator on `XTAL_N`/`XTAL_P` needs no change here - the datasheet
+/// lists that pin as "crystal or oscillator", and the clock path looks the same.
 pub const XTAL_HZ: u32 = 40_000_000;
 /// Nominal `RC_FAST_CLK` frequency.
 pub const RC_FAST_HZ: u32 = 17_500_000;
