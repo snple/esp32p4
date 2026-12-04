@@ -5,7 +5,9 @@
 //!
 //! 1. silence the watchdogs the ROM arms for the boot
 //! 2. raise the clock tree and size the caches the way an application expects
-//! 3. read the partition table at `0x8000` and pick an application partition
+//! 3. read the partition table at `0x8000`, check its md5, and pick an
+//!    application partition: the slot `otadata` points at, or `factory` when the
+//!    recovery button is held, or the first slot that holds a usable image
 //! 4. verify the image's SHA-256 against the digest appended to it
 //! 5. map the image's flash segments into the cache window and copy its RAM
 //!    segments to where they belong
@@ -20,10 +22,11 @@
 //!
 //! Measured on the board (v3.2 die): the ROM loads this image, the clock tree ends
 //! at 100 MHz from the 400 MHz CPLL with the 480 MHz SPLL running, the L2 cache is
-//! the 128 KB the application's `memory.x` assumes, the partition table parses,
-//! `factory` is chosen, the SHA-256 matches, the segments are mapped and copied,
-//! and the applications (the flash test and a USB Serial/JTAG heartbeat) run from
-//! the hand-over.
+//! the 128 KB the application's `memory.x` assumes, the partition table and its
+//! md5 parse, the slot `otadata` names is the one that runs (and the recovery
+//! button overrides it), the SHA-256 matches, the segments are mapped and copied,
+//! and the applications (the flash test, a USB Serial/JTAG heartbeat, `blink` from
+//! `ota_0` and `clock` from `ota_1`) run from the hand-over.
 //!
 //! Keep the ESP-IDF bootloader at `0x2000` reachable until a Rust one is known
 //! good on the board:
@@ -55,6 +58,7 @@ use core::mem::transmute;
 
 use esp32p4_hal::clock::{ClockTree, Pll, RootSource, SocDividers};
 use esp32p4_hal::flash::Flash;
+use esp32p4_hal::gpio::Pins;
 use esp32p4_hal::main;
 use esp32p4_hal::pac::Peripherals;
 use esp32p4_hal::regi2c;
@@ -70,6 +74,32 @@ const PARTITION_TABLE_OFFSET: u32 = 0x8000;
 const PARTITION_TABLE_BYTES: usize = 0xC00;
 /// Partition table entry magic, little-endian `0x50AA`.
 const PARTITION_MAGIC: u16 = 0x50AA;
+/// The record holding the table's md5, and the record that ends the table.
+const PARTITION_MAGIC_MD5: u16 = 0xEBEB;
+const PARTITION_MAGIC_END: u16 = 0xFFFF;
+/// Bytes in one entry, and where the digest sits inside the md5 record.
+const PARTITION_ENTRY_BYTES: usize = 32;
+const PARTITION_MD5_OFFSET: usize = 16;
+
+/// Partition types and the subtypes this bootloader looks for.
+const PART_TYPE_APP: u8 = 0;
+const PART_TYPE_DATA: u8 = 1;
+const PART_SUBTYPE_FACTORY: u8 = 0;
+const PART_SUBTYPE_OTA: u8 = 0x10;
+const OTA_SLOTS: u8 = 16;
+const PART_SUBTYPE_OTADATA: u8 = 0;
+
+/// `otadata` keeps its two select entries one flash sector apart.
+const FLASH_SECTOR_BYTES: u32 = 0x1000;
+const OTA_SELECT_BYTES: usize = 32;
+/// `esp_ota_select_entry_t.ota_seq` when the entry was never written.
+const OTA_SEQ_EMPTY: u32 = u32::MAX;
+/// `esp_ota_img_states_t` values that rule an entry out.
+const OTA_IMG_INVALID: u32 = 3;
+const OTA_IMG_ABORTED: u32 = 4;
+
+/// The button that asks for the factory image; GPIO2 next to it is the LED.
+const RECOVERY_PIN: u32 = 3;
 
 /// `esp_image_header_t.magic`.
 const IMAGE_MAGIC: u8 = 0xE9;
@@ -106,6 +136,27 @@ unsafe extern "C" {
     fn Cache_Enable_L2_Cache(autoload: u32);
     fn Cache_Enable_L1_CORE0_ICache(autoload: u32);
     fn Cache_Enable_L1_DCache(autoload: u32);
+}
+
+/// `md5_context_t` from `esp_rom_md5.h`, which the ROM sizes exactly like this.
+#[repr(C)]
+struct Md5Context {
+    state: [u32; 4],
+    bits: [u32; 2],
+    block: [u8; 64],
+}
+
+// The ROM's md5 and CRC32, the same ones ESP-IDF checks the partition table and
+// `otadata` with. They keep the bootloader from carrying two more hash cores.
+unsafe extern "C" {
+    #[link_name = "MD5Init"]
+    fn esp_rom_md5_init(context: *mut Md5Context);
+    #[link_name = "MD5Update"]
+    fn esp_rom_md5_update(context: *mut Md5Context, data: *const u8, len: u32);
+    #[link_name = "MD5Final"]
+    fn esp_rom_md5_final(digest: *mut u8, context: *mut Md5Context);
+    #[link_name = "crc32_le"]
+    fn esp_rom_crc32_le(crc: u32, data: *const u8, len: u32) -> u32;
 }
 
 /// Prints a message, taking at most 95 bytes of it.
@@ -266,42 +317,220 @@ struct Partition {
     label: [u8; 16],
 }
 
-/// Reads the partition table and picks the application to boot.
-///
-/// `factory` wins; failing that the first OTA slot. Anything else is skipped,
-/// which is what the bootloader in ESP-IDF does when it has no OTA data.
-fn find_app(table: &[u8]) -> Option<Partition> {
-    let mut ota = None;
-    let mut index = 0;
-    while (index + 1) * 32 <= table.len() {
-        let entry = &table[index * 32..index * 32 + 32];
-        index += 1;
+impl Partition {
+    /// Whether this is an application image rather than data.
+    fn is_ota_app(&self) -> bool {
+        self.kind == PART_TYPE_APP
+            && (PART_SUBTYPE_OTA..PART_SUBTYPE_OTA + OTA_SLOTS).contains(&self.subtype)
+    }
+}
 
+/// Reads one 32-byte entry out of the table.
+fn partition_entry(entry: &[u8]) -> Partition {
+    let mut label = [0u8; 16];
+    label.copy_from_slice(&entry[12..28]);
+    Partition {
+        kind: entry[2],
+        subtype: entry[3],
+        offset: u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]),
+        size: u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
+        label,
+    }
+}
+
+/// Walks the table and returns how many real entries it holds, and whether it
+/// carried an md5 to check.
+///
+/// The record whose magic is `0xFFFF` ends the table, as it does for ESP-IDF's
+/// `esp_partition_table_verify`; the md5 entry, when the writer left one, covers
+/// every byte in front of it. A table that neither ends properly nor matches its
+/// md5 is rejected instead of being half-believed.
+fn table_entries(table: &[u8]) -> Option<(usize, bool)> {
+    let mut count = 0;
+    let mut md5_seen = false;
+    let mut index = 0;
+    while (index + 1) * PARTITION_ENTRY_BYTES <= table.len() {
+        let entry = &table[index * PARTITION_ENTRY_BYTES..(index + 1) * PARTITION_ENTRY_BYTES];
         let magic = u16::from_le_bytes([entry[0], entry[1]]);
-        if magic != PARTITION_MAGIC {
-            // The md5 entry and the erased tail of the table end it.
+        if magic == PARTITION_MAGIC {
+            count += 1;
+        } else if magic == PARTITION_MAGIC_MD5 {
+            let covered = &table[..index * PARTITION_ENTRY_BYTES];
+            let digest = &entry[PARTITION_MD5_OFFSET..PARTITION_ENTRY_BYTES];
+            if md5_seen || !md5_matches(covered, digest) {
+                return None;
+            }
+            md5_seen = true;
+        } else if count > 0 && magic == PARTITION_MAGIC_END && entry[2] == 0xFF && entry[3] == 0xFF
+        {
+            return Some((count, md5_seen));
+        } else {
+            // A gap, a blank table, or an entry type this ROM never writes.
+            return None;
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Compares an md5 digest the table carries against the bytes it covers.
+fn md5_matches(data: &[u8], digest: &[u8]) -> bool {
+    let mut context = Md5Context {
+        state: [0; 4],
+        bits: [0; 2],
+        block: [0; 64],
+    };
+    let mut computed = [0u8; 16];
+    // SAFETY: the context and the digest buffer are this stack frame's, and the
+    // ROM only reads `data`.
+    unsafe {
+        esp_rom_md5_init(&mut context);
+        esp_rom_md5_update(&mut context, data.as_ptr(), data.len() as u32);
+        esp_rom_md5_final(computed.as_mut_ptr(), &mut context);
+    }
+    computed == digest
+}
+
+/// The `factory` partition, if the table has one.
+fn factory_partition(table: &[u8], count: usize) -> Option<Partition> {
+    for index in 0..count {
+        let entry = &table[index * PARTITION_ENTRY_BYTES..(index + 1) * PARTITION_ENTRY_BYTES];
+        if u16::from_le_bytes([entry[0], entry[1]]) != PARTITION_MAGIC {
             continue;
         }
-
-        let mut label = [0u8; 16];
-        label.copy_from_slice(&entry[12..28]);
-        let partition = Partition {
-            kind: entry[2],
-            subtype: entry[3],
-            offset: u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]),
-            size: u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]),
-            label,
-        };
-
-        // Application partitions: type 0, subtype 0 for factory and 0x10.. for OTA.
-        if partition.kind == 0 && partition.subtype == 0 {
+        let partition = partition_entry(entry);
+        if partition.kind == PART_TYPE_APP && partition.subtype == PART_SUBTYPE_FACTORY {
             return Some(partition);
         }
-        if partition.kind == 0 && partition.subtype == 0x10 && ota.is_none() {
-            ota = Some(partition);
+    }
+    None
+}
+
+/// How many OTA application slots the table holds.
+fn ota_count(table: &[u8], count: usize) -> u32 {
+    let mut slots = 0;
+    for index in 0..count {
+        let entry = &table[index * PARTITION_ENTRY_BYTES..(index + 1) * PARTITION_ENTRY_BYTES];
+        if u16::from_le_bytes([entry[0], entry[1]]) != PARTITION_MAGIC {
+            continue;
+        }
+        if partition_entry(entry).is_ota_app() {
+            slots += 1;
         }
     }
-    ota
+    slots
+}
+
+/// The OTA slot-th OTA partition, counting from `ota_0` upwards.
+fn ota_partition(table: &[u8], count: usize, slot: u32) -> Option<Partition> {
+    let mut seen = 0;
+    for index in 0..count {
+        let entry = &table[index * PARTITION_ENTRY_BYTES..(index + 1) * PARTITION_ENTRY_BYTES];
+        if u16::from_le_bytes([entry[0], entry[1]]) != PARTITION_MAGIC {
+            continue;
+        }
+        let partition = partition_entry(entry);
+        if !partition.is_ota_app() {
+            continue;
+        }
+        if seen == slot {
+            return Some(partition);
+        }
+        seen += 1;
+    }
+    None
+}
+
+/// The partition at `index`, where 0 is `factory` and 1.. are the OTA slots.
+fn partition_at(table: &[u8], count: usize, ota_slots: u32, index: u32) -> Option<Partition> {
+    if index == 0 {
+        factory_partition(table, count)
+    } else if index <= ota_slots {
+        ota_partition(table, count, index - 1)
+    } else {
+        None
+    }
+}
+
+/// Reads the OTA sequence number out of `otadata`, if one is valid.
+///
+/// The partition holds two `esp_ota_select_entry_t` one sector apart; the valid
+/// one with the larger `ota_seq` wins, which is how an update hands the next boot
+/// its slot. `ota_state` rules an entry out when the application reported the
+/// image broken, and `crc` covers only `ota_seq` - both as in ESP-IDF's
+/// `bootloader_common_ota_select_valid`.
+fn active_ota_seq(flash: &Flash, table: &[u8], count: usize) -> Option<u32> {
+    let mut otadata = None;
+    for index in 0..count {
+        let entry = &table[index * PARTITION_ENTRY_BYTES..(index + 1) * PARTITION_ENTRY_BYTES];
+        if u16::from_le_bytes([entry[0], entry[1]]) != PARTITION_MAGIC {
+            continue;
+        }
+        let partition = partition_entry(entry);
+        if partition.kind == PART_TYPE_DATA && partition.subtype == PART_SUBTYPE_OTADATA {
+            otadata = Some(partition);
+            break;
+        }
+    }
+    let otadata = otadata?;
+    if otadata.size < 2 * FLASH_SECTOR_BYTES {
+        return None;
+    }
+
+    let mut best = None;
+    for copy in 0..2 {
+        let mut entry = [0u8; OTA_SELECT_BYTES];
+        flash.read(otadata.offset + copy * FLASH_SECTOR_BYTES, &mut entry);
+        let seq = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let state = u32::from_le_bytes([entry[24], entry[25], entry[26], entry[27]]);
+        let crc = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
+        if seq == OTA_SEQ_EMPTY || state == OTA_IMG_INVALID || state == OTA_IMG_ABORTED {
+            continue;
+        }
+        // SAFETY: the ROM's CRC32 only reads the four bytes of `ota_seq`.
+        let computed = unsafe { esp_rom_crc32_le(u32::MAX, entry.as_ptr(), 4) };
+        if computed != crc {
+            continue;
+        }
+        if best.is_none_or(|best| seq > best) {
+            best = Some(seq);
+        }
+    }
+    best
+}
+
+/// The application slot to try first: 0 is `factory`, 1.. are the OTA slots.
+fn choose_app(ota_slots: u32, recovery: bool, seq: Option<u32>) -> u32 {
+    // The button asks for the image an update never writes, so it runs even when
+    // `otadata` points somewhere else.
+    if recovery {
+        return 0;
+    }
+    match seq {
+        // `ota_seq` counts updates rather than slots: with two slots, seq 1 and 3
+        // both land on `ota_0`, which is what ESP-IDF's `ota_seq % app_count` does.
+        Some(seq) => 1 + (seq - 1) % ota_slots.max(1),
+        // No usable `otadata`: `factory` if there is one, and the ladder moves on
+        // to `ota_0` when there is not.
+        None => 0,
+    }
+}
+
+/// Whether the partition starts with an application image header.
+fn image_magic_ok(flash: &Flash, offset: u32) -> bool {
+    let mut header = [0u8; IMAGE_HEADER_BYTES as usize];
+    flash.read(offset, &mut header);
+    header[0] == IMAGE_MAGIC
+}
+
+/// Whether the recovery button is held down at boot.
+///
+/// The pad is read once, early: the application reconfigures it later, and what
+/// matters is the state the board was switched on with.
+fn recovery_button_held(pins: &Pins) -> bool {
+    let mut button = pins.pin::<RECOVERY_PIN>();
+    button.into_input_pullup();
+    !button.get()
 }
 
 /// A segment of the application image, as it sits in flash.
@@ -449,10 +678,64 @@ fn main() -> ! {
     let flash = Flash::init(dp.SPI1);
     log_hex(b"  flash size: ", flash.size_bytes());
 
+    // The button is read before anything is loaded, and only the level it has at
+    // boot counts: it asks for the factory image, which an update never writes.
+    let pins = Pins::init(dp.GPIO, dp.IO_MUX, &hp);
+    let recovery = recovery_button_held(&pins);
+
     let mut table = [0u8; PARTITION_TABLE_BYTES];
     flash.read(PARTITION_TABLE_OFFSET, &mut table);
-    let Some(app) = find_app(&table) else {
-        log(b"  no application partition in the table\n\0");
+    let Some((entries, has_md5)) = table_entries(&table) else {
+        log(b"  the partition table or its md5 is not valid\n\0");
+        halt();
+    };
+    log_hex(b"  partitions: ", entries as u32);
+    log(b"  md5: ");
+    log(if has_md5 { b"ok\n\0" } else { b"absent\n\0" });
+
+    let ota_slots = ota_count(&table, entries);
+    log_hex(b"  ota slots: ", ota_slots);
+    let seq = active_ota_seq(&flash, &table, entries);
+    match seq {
+        Some(seq) => log_hex(b"  otadata seq: ", seq),
+        None => log(b"  no usable otadata\n\0"),
+    }
+    if recovery {
+        log(b"  recovery button held: forcing factory\n\0");
+    }
+
+    // ESP-IDF's order: the slot the choice points at, then everything below it
+    // down to `factory`, then the slots above it. A blank partition is skipped
+    // here rather than half way through loading it.
+    let start = choose_app(ota_slots, recovery, seq);
+    let mut chosen = None;
+    let mut index = start;
+    loop {
+        if let Some(partition) = partition_at(&table, entries, ota_slots, index) {
+            if image_magic_ok(&flash, partition.offset) {
+                chosen = Some(partition);
+                break;
+            }
+            log_hex(b"  no app image in slot ", index);
+        }
+        if index == 0 {
+            break;
+        }
+        index -= 1;
+    }
+    if chosen.is_none() {
+        for index in (start + 1)..=ota_slots {
+            if let Some(partition) = partition_at(&table, entries, ota_slots, index) {
+                if image_magic_ok(&flash, partition.offset) {
+                    chosen = Some(partition);
+                    break;
+                }
+                log_hex(b"  no app image in slot ", index);
+            }
+        }
+    }
+    let Some(app) = chosen else {
+        log(b"  no bootable application partition\n\0");
         halt();
     };
     log(b"  partition: ");

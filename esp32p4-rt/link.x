@@ -180,3 +180,8 @@ PROVIDE(Cache_Set_L2_Cache_Mode = 0x4fc003d4);
 PROVIDE(Cache_Invalidate_All = 0x4fc00404);
 PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);
 PROVIDE(Cache_Enable_L1_DCache = 0x4fc004f4);
+/* md5 and CRC32, which the partition table and `otadata` are checked with. */
+PROVIDE(MD5Init = 0x4fc005e0);
+PROVIDE(MD5Update = 0x4fc005e4);
+PROVIDE(MD5Final = 0x4fc005e8);
+PROVIDE(crc32_le = 0x4fc005ec);
