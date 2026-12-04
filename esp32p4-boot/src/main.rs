@@ -35,17 +35,16 @@
 //!
 //! # Building the image
 //!
-//! The image carries no app descriptor, so `espflash save-image` refuses it;
-//! `esptool` builds it. Give it the same flash mode, size and frequency as the
+//! The image carries no app descriptor, so `espflash save-image` refuses it.
+//! `cargo xtask boot-image` writes it instead - the same bytes `esptool
+//! elf2image` would - and gives it the flash mode, size and frequency of the
 //! ESP-IDF bootloader's header: the ROM configures the flash and the cache from
 //! that header, and this bootloader leaves both alone.
 //!
 //! ```text
 //! cargo build -p esp32p4-boot --target riscv32imafc-unknown-none-elf --release
-//! esptool --chip esp32p4 elf2image --flash-mode dio --flash-freq 40m \
-//!     --flash-size 32MB -o boot.bin \
-//!     target/riscv32imafc-unknown-none-elf/release/esp32p4-boot
-//! espflash write-bin 0x2000 boot.bin
+//! cargo xtask boot-image
+//! espflash write-bin 0x2000 target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin
 //! ```
 
 #![no_std]

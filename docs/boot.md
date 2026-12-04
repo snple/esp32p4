@@ -302,15 +302,23 @@ for i in range(segcount):
 ROM 按 **bootloader 镜像头**里的 `spi_mode`/`spi_size`/`spi_speed` 配置 flash 与
 cache，而 `esp32p4-boot` 之后不再重配。`esptool elf2image` 默认写 QIO，实测这种
 镜像交出去后应用虽然能跑（flash 侧写测试的指纹能写进去），但应用自己的 USB 串口
-时有时无；改成与 IDF bootloader 相同的 **DIO / 40 MHz / 32 MB** 后稳定。所以：
+时有时无；改成与 IDF bootloader 相同的 **DIO / 40 MHz / 32 MB** 后稳定。
+
+镜像由 `cargo xtask boot-image` 生成（[xtask/src/boot_image.rs](../xtask/src/boot_image.rs)），
+产物与 `esptool --chip esp32p4 elf2image --flash-mode dio --flash-freq 40m
+--flash-size 32MB` 逐字节相同（实测 v3.2，13424 字节），但不需要 Python 工具链：
 
 ```bash
 cargo build -p esp32p4-boot --target riscv32imafc-unknown-none-elf --release
-esptool --chip esp32p4 elf2image --flash-mode dio --flash-freq 40m \
-    --flash-size 32MB -o boot.bin \
-    target/riscv32imafc-unknown-none-elf/release/esp32p4-boot
-espflash write-bin 0x2000 boot.bin
+cargo xtask boot-image
+espflash write-bin 0x2000 target/riscv32imafc-unknown-none-elf/release/esp32p4-boot.bin
 ```
+
+它做的事就是写这份格式：24 字节镜像头（段数、flash 模式/尺寸/频率、入口、
+`wp_pin=0xEE`、chip id 18、版本范围、`hash_appended`）、每段 8 字节头加数据、
+一个 16 字节块末尾的 XOR 校验字节，最后是覆盖校验字节的 SHA-256。段必须是 RAM：
+落在 flash 窗口里的段会被拒绝（那需要 `elf2image` 的 MMU 页对齐与
+`.flash.appdesc` 重排，而 `esp32p4-boot` 按设计没有 flash 段）。
 
 `espflash save-image` 不适用：镜像里没有 app descriptor，它拒绝转换。
 另外必须用 `--release`：`esp32p4-boot` 的代码段挤在 32 KB 的 RAM 区里，debug 版链接不进
