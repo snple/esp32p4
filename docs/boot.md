@@ -373,6 +373,31 @@ espflash save-image --chip esp32p4 --merge --skip-padding \
 espflash write-bin 0x2000 flash.bin     # bootloader + 分区表 + 应用
 ```
 
+### 串口没输出时，先怀疑 USB 端点，不是交接
+
+症状：`espflash monitor` 只看到 ROM 与本 bootloader 的日志，应用一句没有，紧接着
+每秒一条 `Serial write timed out`；`cat /dev/ttyACM0` 读到 0 字节，连 ROM 自己的
+`rst:`/`load:` 行也可能断在 `Build:` 之后。这类"整条链路都哑了"的现象出自 CDC
+端点本身（主机在包还没被取走时关掉端口、或复位时端点状态没对齐，HAL 的
+[`usb_serial_jtag`](../esp32p4-hal/src/usb_serial_jtag.rs) 模块文档记了同一类故障），
+不是交接失败——复位 USB 侧就好，不用重烧。
+
+判断应用到底在不在跑，不用接调试器：`led.toggle()` 会把 GPIO2 设成输出并每秒翻转。
+
+```bash
+probe-rs read --chip esp32p4 b32 0x500e0020 1   # GPIO_ENABLE 的 bit2 = 1：输出已开
+probe-rs read --chip esp32p4 b32 0x500e0004 1   # 隔半秒再读一次，bit2 与上次不同即活着
+```
+
+恢复办法：`espflash … --before usb-reset`（或断一次电）。之后同一条命令能把启动日志
+和 `defmt` 的 `tick` 一起打出来：
+
+```
+starting the application at 40000500
+823.860923 [INFO ] hello from ESP32-P4 over USB Serial/JTAG
+824.861018 [DEBUG] tick 1
+```
+
 ### 还缺的
 
 - 按钮（GPIO3）恢复模式、OTA 槽按 `otadata` 挑选、分区表 md5 校验；
