@@ -185,3 +185,7 @@ PROVIDE(MD5Init = 0x4fc005e0);
 PROVIDE(MD5Update = 0x4fc005e4);
 PROVIDE(MD5Final = 0x4fc005e8);
 PROVIDE(crc32_le = 0x4fc005ec);
+/* eFuse burn path (`efuse-burn` feature): Reed-Solomon checksum and the
+ * program-register clear, the same two the IDF efuse HAL calls. */
+PROVIDE(ets_efuse_rs_calculate = 0x4fc006b4);
+PROVIDE(ets_efuse_clear_program_registers = 0x4fc0069c);

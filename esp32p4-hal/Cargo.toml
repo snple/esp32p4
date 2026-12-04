@@ -22,6 +22,14 @@ defmt = ["dep:defmt", "smoltcp?/defmt"]
 # so `espflash monitor` decodes the frames with no debug probe. Mutually
 # exclusive with any other global logger, `defmt-rtt` in particular.
 defmt-usb = ["defmt", "critical-section-impl"]
+# Compiles the eFuse burn path in: a RAM mirror of the eleven blocks, the program
+# register sequence, the Reed-Solomon checksum, and `Efuse::burn`. Even with the
+# feature on, `burn` only stages and updates the mirror until
+# `Efuse::arm_hardware_burn` is called - the second, per-boot switch - so a test
+# build cannot burn anything by accident. Fuses are one-way; do not enable this
+# on a board you care about unless you mean it.
+efuse-burn = []
+
 # Synchronous TCP/IP over the EMAC, backed by `smoltcp`: Ethernet medium,
 # IPv4, TCP/UDP/ICMP sockets, a DHCP client and a DNS client. Interrupts and
 # async are deliberately *not* involved — the stack is driven by

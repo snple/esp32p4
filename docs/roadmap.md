@@ -71,7 +71,7 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 | GPIO_SD | `GPIO_SD` | Sigma-Delta 调制 ×4 |
 | BITSCRAMBLER | `BITSCRAMBLER` | 片外存储器数据扰码 |
 | Flash 在 **cache 窗口**上的 32 位地址 | `SPI0` | 驱动的 4 字节命令（`0x13`/`0x12`/`0x21`/`0xDC` + 32 位地址相 + `CACHE_FCTRL` 的地址位）已让 CPU 能读写全 32 MiB。缺的是 **cache/XIP 侧**：MMU entry 指到物理页 `0x1FF` 读回来是页 `0xFF` 的内容，即 cache 自己的 flash 读仍是 3 字节地址；`SPI_MEM_CACHE_FCTRL.SPI_MEM_CACHE_USR_ADDR_4BYTE` 单独置位会让 cache 失步（实测两次锁板，掉电才恢复），正确组合未找到 |
-| eFuse 编程 | `EFUSE` | 读路径已完整（含密钥用途/读保护/安全开关）；写（含 RS 编码、烧写时序）未做 |
+| eFuse 编程 | `EFUSE` | 读路径完整，写路径也写好（`efuse-burn` feature + 运行时 arm 两道开关，含 RS 校验和与 `PGM_CMD` 时序），但**从未在真片上烧过**：等一个愿意花掉密钥块的场合 |
 
 **调试与监测**：
 

@@ -25,6 +25,9 @@ defmt-rtt = ["defmt", "dep:defmt-rtt"]
 # `espflash monitor` decodes the frames, so the flashing cable is all it takes.
 # Mutually exclusive with `defmt-rtt`.
 defmt-usb = ["defmt", "esp32p4-hal/defmt-usb"]
+# Compiles the eFuse burn path in, for the `efuse_burn` example. Burning still
+# needs `Efuse::arm_hardware_burn` at run time.
+efuse-burn = ["esp32p4-hal/efuse-burn"]
 # Synchronous TCP/IP over the EMAC (smoltcp), heap-free.
 net = ["esp32p4-hal/net"]
 # Same, but with the socket table allocated from the global allocator.
@@ -55,6 +58,11 @@ required-features = ["defmt"]
 [[bin]]
 name = "ecc"
 path = "src/ecc.rs"
+
+[[bin]]
+name = "efuse_burn"
+path = "src/efuse_burn.rs"
+required-features = ["efuse-burn"]
 
 [[bin]]
 name = "efuse"

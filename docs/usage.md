@@ -80,6 +80,7 @@ USB、网络、DMA、PWM 和定时器。
 | `sha` | SHA 加速器：七个模式的 `"abc"`/空串/1000 字节已知答案、两种块尺寸的填充边界、按 1/3/7/64/129 字节切片流式喂入，共 31 项对上主机 `hashlib`/OpenSSL，最后在启动时钟与 400 MHz 两档量吞吐 |
 | `rsa` | RSA 加速器：1024 位（e=65537）/2048 位（满长指数）/4096 位模幂、2048 位模乘、1024×1024 乘法共 5 项对上主机 `pow()`，再在 100 与 400 MHz 两档对比常数时间开关的耗时 |
 | `ecc` | ECC 加速器：P-192/P-256/P-384 三条曲线上各验 `1*G`、`2*G`、随机 `k*G`、`G+2G`、曲线内/外点的验证、`A*B mod n`、`A/B mod n`、以及 Jacobian 点乘用块自己的模运算换回仿射坐标，共 24 项对上主机实现 |
+| `efuse_burn` | eFuse 烧写路径的空跑：预留密钥块用途、写一块密钥、读回、撞"不能把 1 写回 0"的检查，最后确认 11 个块的硬件读寄存器一个字节都没变（**需要 `--features efuse-burn`，且全程不武装真烧**） |
 | `flash` | Flash 读写：探测 id/容量、扇区与块擦除、300 字节跨页写、整 4 KiB 扇区往返、读 app 镜像头，并用主机侧 `espflash read-flash` 复核同一份数据 |
 | `comparator` | 模拟电压比较器：`PAD_COMP0` 每个字段与 8 级内部参考阶梯的写读回环，然后实时显示边沿锁存（比较本身需要焊盘上外加电压） |
 | `pvt_dbias` | PVT 自动 DBIAS：先在外部 DC-DC 供电下试带检查的 `enable_auto_dbias`（本板被拒 `InternalRegulatorOff`）与 `_unchecked`，再用 `Pmu::run_from_internal_regulator` 把域交给片内稳压器、把 CPU 降到晶振后重新接管；两种状态下都做整数闭式校验 + 16 KB 内存比对，最后深睡定时唤醒验证 |
@@ -2799,6 +2800,61 @@ ecc.mod_mul(Curve::P256, ModBase::N, &a, &b, &mut out);
 
 实测（`ecc` 示例，三条曲线各 8 项、共 24 项全过，期望值由主机上的曲线实现生成）：一次
 `k*G`（常数时间开）在 100 MHz 下 P-192 13.5 ms、P-256 28.3 ms、P-384 90.5 ms。
+
+## eFuse
+
+[`efuse::Efuse`](../esp32p4-hal/src/efuse.rs) 只读打开控制器就能拿到全部 11 个块：芯片版本、
+MAC、Flash/PSRAM 参数，以及安全相关的熔丝。
+
+```rust
+let mut efuse = Efuse::init(dp.EFUSE);
+efuse.chip_version();                 // v3.2 / rev 302 / CPLL 400 MHz
+efuse.block(5);                       // BLOCK5（KEY1）的八个字
+efuse.key_purpose(1);                 // 这块密钥是给谁用的
+efuse.secure_boot_enabled();          // 以及 flash 加密、RD_DIS/WR_DIS、JTAG 开关……
+efuse.block_readable(5);              // 读保护的块读回来是全 0，和"没烧过"一样，要问这个
+```
+
+**读保护的坑**：`RD_DIS` 覆盖的块（BLOCK4–BLOCK10）读回来是全零，与"空块"无法区分，所以
+`block_readable()` 才是判据。
+
+### 烧写路径：两道开关，默认一道都不开
+
+eFuse 只能 0→1，烧错不可逆。所以写路径被两道独立的开关挡着：
+
+1. **编译期**：`esp32p4-hal` 的 `efuse-burn` feature。不开时，镜像、烧写序列、RS 校验和、
+   `burn()` 全都不存在（`efuse_burn` 示例也声明了 `required-features`）。
+2. **运行期**：`Efuse::arm_hardware_burn(&mut self)`，每次复位都回到 `false`。不调用它，
+   `burn()` 只把数据写进 `PGM_DATA`、算 RS 校验和、更新 RAM 镜像，**永不写 `PGM_CMD`** ——
+   与 IDF 的 `CONFIG_EFUSE_VIRTUAL` 同一个形状。
+
+```rust
+// feature 打开、但没有 arm：模拟
+let mut efuse = Efuse::init(dp.EFUSE);
+efuse.burn_key_purpose(1, KeyPurpose::HmacUp)?;   // Ok(Burn::Simulated)
+efuse.burn(5, key_bytes)?;                        // 只动镜像
+efuse.block_hardware(5) == before;                // 硬件读寄存器一个字节没变
+
+// 真的烧（本仓库至今没有在真片上执行过）：
+efuse.arm_hardware_burn();
+efuse.burn(5, key_bytes)?;                        // Ok(Burn::Hardware)，并读回校验
+```
+
+读一律走镜像（feature 打开时），所以"烧完再读"看到的是模拟值；`refill_from_hardware()`
+把镜像丢回硬件值，`block_hardware()` 永远绕过镜像。
+
+序列本身与 IDF 的 `efuse_hal_program` 一致：`CONF.OP_CODE = 0x5a5a` → `CMD = (块号 << 2)
+| PGM_CMD` → 轮询 `PGM_CMD` 归零 → 清 `PGM_DATA`/`PGM_CHECK_VALUE` → 重新 `READ_CMD` 两次
+（手册提到的硬件勘误）。BLOCK1–BLOCK10 的 12 字节 Reed-Solomon 校验和由 ROM 的
+`ets_efuse_rs_calculate` 现算（IDF 也是这么做的），BLOCK0 没有编码。
+
+`burn()` 还会拦两类错误：数据把已有的 1 写回 0（`BurnError::NotOnlyZeros`），以及密钥块的
+用途字段已被 `WR_DIS` 锁死（`BurnError::Protected`）。
+
+实测（`efuse_burn` 示例，`--features efuse-burn`，**未 arm**）：用途改成 `HmacUp`、BLOCK5
+写入 0xA5 图案，镜像都能读回；清位请求被 `NotOnlyZeros` 拒；11 个块的硬件读寄存器逐字比对
+**完全未变**，`refill_from_hardware()` 之后又回到 `User`/空块；`espflash board-info` 同时
+确认 `Flags 0x00000000`、六块 purpose 全 0、安全启动/Flash 加密仍关闭。
 
 ## 模拟电压比较器（ANACOM）
 
