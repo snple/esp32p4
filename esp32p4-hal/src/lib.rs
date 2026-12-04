@@ -215,6 +215,7 @@ pub mod regi2c;
 pub mod reset;
 pub mod rmt;
 pub mod rng;
+pub mod rsa;
 pub mod sdhost;
 pub mod sha;
 pub mod spi;

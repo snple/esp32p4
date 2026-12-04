@@ -55,10 +55,13 @@ md5、按 `otadata` 选 OTA 槽、按键回 `factory` 也已上板验证，剩�
 
 **安全与加密**（TLS、安全启动的前提）：
 
-| 模块 | PAC 块 |
-|------|--------|
-| RSA、DS、ECC、ECDSA、HMAC | `RSA` / `DS` / `ECC` / `ECDSA` / `HMAC` |
-| key manager | `LP_HUK` |
+| 模块 | PAC 块 | 前置条件 |
+|------|--------|----------|
+| DS、ECDSA、HMAC | `DS` / `ECDSA` / `HMAC` | 密钥只能来自 eFuse 或 key manager，eFuse 烧写那条链路先要有 |
+| ECC | `ECC` | 无，参数可来自软件 |
+| key manager | `LP_HUK` | 同上：HUK 在 eFuse 里 |
+
+`RSA`（大数乘法/模乘/模幂）已可用，见 [usage.md](usage.md) 的「RSA 加速器」一节。
 
 **通信与存储**：
 

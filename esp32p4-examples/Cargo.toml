@@ -319,6 +319,10 @@ path = "src/ledc.rs"
 required-features = ["defmt"]
 
 [[bin]]
+name = "rsa"
+path = "src/rsa.rs"
+
+[[bin]]
 name = "rng"
 path = "src/rng.rs"
 required-features = ["defmt"]
